@@ -62,7 +62,7 @@ jobs:
             echo "Error: ANDROID_KEYSTORE_BASE64 secret is missing"
             exit 1
           fi
-          echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > android/app/release.keystore
+          node -e 'require("fs").writeFileSync("android/app/release.keystore", Buffer.from(process.env.ANDROID_KEYSTORE_BASE64.replace(/\s+/g, ""), "base64"))'
           keytool -list -keystore android/app/release.keystore -storepass "$ANDROID_KEYSTORE_PASSWORD"
           node scripts/configure-android-signing.js
 
