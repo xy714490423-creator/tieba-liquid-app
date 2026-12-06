@@ -1,0 +1,133 @@
+name: Build Android Release APK
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Optional GitHub Release tag (e.g. v1.0.2)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  build-android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Gradle cache
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run TypeScript check and unit tests
+        run: |
+          npm run typecheck
+          npm test
+
+      - name: Prebuild native Android project
+        env:
+          EXPO_NO_TELEMETRY: '1'
+        run: npx expo prebuild --platform android --clean --non-interactive
+
+      - name: Configure release signing keystore
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -z "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "Error: ANDROID_KEYSTORE_BASE64 secret is missing"
+            exit 1
+          fi
+          echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > android/app/release.keystore
+          node -e '
+            const fs = require("fs");
+            const p = "android/app/build.gradle";
+            let g = fs.readFileSync(p, "utf8");
+            const releaseSigning = `
+        release {
+            storeFile file("release.keystore")
+            storePassword System.getenv("ANDROID_KEYSTORE_PASSWORD")
+            keyAlias System.getenv("ANDROID_KEY_ALIAS")
+            keyPassword System.getenv("ANDROID_KEY_PASSWORD")
+        }`;
+            if (!g.includes("storeFile file(\"release.keystore\")")) {
+              g = g.replace(/signingConfigs\s*\{/, "signingConfigs {" + releaseSigning);
+            }
+            g = g.replace(
+              /(release\s*\{[\s\S]*?)signingConfig\s+signingConfigs\.debug/,
+              "$1signingConfig signingConfigs.release"
+            );
+            fs.writeFileSync(p, g);
+            console.log("Configured release signing in android/app/build.gradle");
+          '
+
+      - name: Assemble signed Release APK
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          NODE_OPTIONS: '--max-old-space-size=6144'
+        run: |
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleRelease --no-daemon --max-workers=4
+
+      - name: Prepare versioned APK artifact
+        id: pkg
+        run: |
+          VERSION=$(node -p "require('./app.json').expo.version")
+          APK_NAME="tieba-liquid-app-v${VERSION}.apk"
+          SRC_APK="android/app/build/outputs/apk/release/app-release.apk"
+          cp "$SRC_APK" "$APK_NAME"
+          ls -lh "$APK_NAME"
+          sha256sum "$APK_NAME"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "apk_name=$APK_NAME" >> "$GITHUB_OUTPUT"
+
+      - name: Upload APK build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tieba-liquid-app-v${{ steps.pkg.outputs.version }}
+          path: ${{ steps.pkg.outputs.apk_name }}
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ github.event.inputs.release_tag }}"
+          if [ -z "$TAG" ]; then
+            TAG="v${{ steps.pkg.outputs.version }}"
+          fi
+          APK="${{ steps.pkg.outputs.apk_name }}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$APK" --clobber
+          else
+            gh release create "$TAG" "$APK" \
+              --title "百度贴吧纯净版 ${TAG}" \
+              --notes "由 GitHub Actions 自动编译签名的 Android Release APK（包名 \`cn.tieba.liquidglass\`）。"
+          fi
