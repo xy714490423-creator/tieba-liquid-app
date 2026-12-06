@@ -9,6 +9,7 @@ import { GlacierBackdrop } from '@/components/GlacierBackdrop';
 import { ANDROID_SAFE_TEXT_PROPS } from '@/constants/textSafety';
 import { getCardShadow } from '@/constants/tiebaTheme';
 import { useApp } from '@/context/AppContext';
+import { TabBarProvider, useTabBar } from '@/context/TabBarContext';
 
 type CustomTabBarProps = Parameters<NonNullable<React.ComponentProps<typeof Tabs>['tabBar']>>[0];
 
@@ -33,6 +34,7 @@ function GlacierGlassTabBar({
   blurTargetRef,
 }: CustomTabBarProps & { blurTargetRef: React.RefObject<React.ComponentRef<typeof View> | null> }) {
   const { palette, isDark, unreadMsgCount } = useApp();
+  const { tabBarVisible, tabBarAnim, setTabBarShown } = useTabBar();
   const safeInsets = useSafeAreaInsets();
   const bottomOffset = Math.max(10, Math.max(tabInsets.bottom, safeInsets.bottom) + 6);
   const [rowWidth, setRowWidth] = useState(0);
@@ -73,10 +75,31 @@ function GlacierGlassTabBar({
     });
   }, [state.index, itemWidth, pillX]);
 
+  useEffect(() => {
+    setTabBarShown(true);
+  }, [state.index, setTabBarShown]);
+
   const badgeLabel = unreadMsgCount > 99 ? '99+' : String(unreadMsgCount);
 
   return (
-    <View pointerEvents="box-none" style={[styles.dockFloatingWrap, { bottom: bottomOffset }]}>
+    <Animated.View
+      pointerEvents={tabBarVisible ? 'box-none' : 'none'}
+      style={[
+        styles.dockFloatingWrap,
+        {
+          bottom: bottomOffset,
+          opacity: tabBarAnim,
+          transform: [
+            {
+              translateY: tabBarAnim.interpolate({
+                inputRange: [0, 1],
+                outputRange: [110, 0],
+              }),
+            },
+          ],
+        },
+      ]}
+    >
       <View
         style={[
           styles.dockGlassShell,
@@ -194,7 +217,7 @@ function GlacierGlassTabBar({
           })}
         </View>
       </View>
-    </View>
+    </Animated.View>
   );
 }
 
@@ -217,30 +240,32 @@ export default function TabsLayout() {
   const [barProps, setBarProps] = useState<CustomTabBarProps | null>(null);
 
   return (
-    <View style={{ flex: 1 }}>
-      <BlurTargetView ref={blurTargetRef} style={{ flex: 1 }}>
-        <GlacierBackdrop />
-        <Tabs
-          tabBar={(props) => <TabBarBridge barProps={props} onSync={setBarProps} />}
-          screenOptions={{
-            animation: 'none',
-            sceneStyle: { backgroundColor: 'transparent' },
-            headerStyle: { backgroundColor: palette.surface },
-            headerTintColor: palette.text,
-            headerTitleStyle: { fontWeight: '700', fontSize: 18 },
-            headerShadowVisible: false,
-          }}
-        >
-          <Tabs.Screen name="index" options={{ title: '推荐', headerShown: false }} />
-          <Tabs.Screen name="bars" options={{ title: '进吧', headerShown: false }} />
-          <Tabs.Screen name="history" options={{ title: '历史', headerTitle: '历史浏览' }} />
-          <Tabs.Screen name="messages" options={{ title: '消息', headerTitle: '回复与提醒' }} />
-          <Tabs.Screen name="profile" options={{ title: '我的', headerTitle: '账号与主题' }} />
-        </Tabs>
-      </BlurTargetView>
+    <TabBarProvider>
+      <View style={{ flex: 1 }}>
+        <BlurTargetView ref={blurTargetRef} style={{ flex: 1 }}>
+          <GlacierBackdrop />
+          <Tabs
+            tabBar={(props) => <TabBarBridge barProps={props} onSync={setBarProps} />}
+            screenOptions={{
+              animation: 'none',
+              sceneStyle: { backgroundColor: 'transparent' },
+              headerStyle: { backgroundColor: palette.surface },
+              headerTintColor: palette.text,
+              headerTitleStyle: { fontWeight: '700', fontSize: 18 },
+              headerShadowVisible: false,
+            }}
+          >
+            <Tabs.Screen name="index" options={{ title: '推荐', headerShown: false }} />
+            <Tabs.Screen name="bars" options={{ title: '进吧', headerShown: false }} />
+            <Tabs.Screen name="history" options={{ title: '历史', headerTitle: '历史浏览' }} />
+            <Tabs.Screen name="messages" options={{ title: '消息', headerTitle: '回复与提醒' }} />
+            <Tabs.Screen name="profile" options={{ title: '我的', headerTitle: '账号与主题' }} />
+          </Tabs>
+        </BlurTargetView>
 
-      {barProps ? <GlacierGlassTabBar {...barProps} blurTargetRef={blurTargetRef} /> : null}
-    </View>
+        {barProps ? <GlacierGlassTabBar {...barProps} blurTargetRef={blurTargetRef} /> : null}
+      </View>
+    </TabBarProvider>
   );
 }
 

@@ -16,11 +16,13 @@ import {
 import { ANDROID_SAFE_TEXT_PROPS } from '@/constants/textSafety';
 import { getCardShadow } from '@/constants/tiebaTheme';
 import { useApp } from '@/context/AppContext';
+import { useTabBarScroll } from '@/context/TabBarContext';
 import { formatTiebaTime } from '@/services/tiebaHelpers';
 
 export default function HistoryScreen() {
   const router = useRouter();
   const { history, removeHistory, clearHistory, palette } = useApp();
+  const { onScroll: handleTabBarScroll } = useTabBarScroll();
   const [filter, setFilter] = useState('');
 
   useFocusEffect(
@@ -103,6 +105,8 @@ export default function HistoryScreen() {
         data={filtered}
         keyExtractor={(item) => item.tid}
         contentContainerStyle={filtered.length === 0 ? styles.emptyContainer : styles.listContent}
+        onScroll={handleTabBarScroll}
+        scrollEventThrottle={16}
         renderItem={({ item }) => (
           <Pressable
             onPress={() =>

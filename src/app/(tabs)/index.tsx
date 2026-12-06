@@ -25,6 +25,7 @@ import { TiebaThreadCard } from '@/components/TiebaThreadCard';
 import { ANDROID_SAFE_TEXT_PROPS } from '@/constants/textSafety';
 import { getCardShadow } from '@/constants/tiebaTheme';
 import { useApp } from '@/context/AppContext';
+import { useTabBarScroll } from '@/context/TabBarContext';
 import { tiebaApi } from '@/services/tiebaApi';
 import {
   formatCount,
@@ -43,6 +44,7 @@ const TABS: Array<{ key: FeedTab; label: string }> = [
 export default function RecommendFeedScreen() {
   const router = useRouter();
   const insets = useSafeAreaInsets();
+  const { onScroll: handleTabBarScroll } = useTabBarScroll();
   const {
     palette,
     session,
@@ -384,6 +386,8 @@ export default function RecommendFeedScreen() {
               keyExtractor={(item, idx) => `${item.tid}_${idx}`}
               contentContainerStyle={visibleThreads.length === 0 ? styles.emptyList : styles.listContent}
               overScrollMode="always"
+              onScroll={handleTabBarScroll}
+              scrollEventThrottle={16}
               refreshControl={
                 <GHRefreshControl
                   refreshing={refreshing}
@@ -462,6 +466,8 @@ export default function RecommendFeedScreen() {
               keyExtractor={(item, idx) => `${item.topicId}_${idx}`}
               contentContainerStyle={hotTopics.length === 0 ? styles.emptyList : styles.listContent}
               overScrollMode="always"
+              onScroll={handleTabBarScroll}
+              scrollEventThrottle={16}
               refreshControl={
                 <GHRefreshControl
                   refreshing={refreshing}

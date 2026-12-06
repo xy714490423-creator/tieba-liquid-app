@@ -369,7 +369,8 @@ export function parsePbPagePayload(payload: Record<string, unknown>, fallbackTid
       };
     });
 
-    const floorNum = Number(row.floor || 1) || 1;
+    const rawFloor = row.floor !== undefined && row.floor !== null ? Number(row.floor) : 0;
+    const floorNum = Number.isFinite(rawFloor) ? rawFloor : 0;
     const isLz = Boolean(lzAuthorId && authorId === lzAuthorId) || floorNum === 1;
 
     return {
@@ -943,8 +944,19 @@ export const tiebaApi = {
     page?: number;
     lzOnly?: boolean;
     reverse?: boolean;
+    sortMode?: 'hot' | 'asc' | 'desc';
     session?: TiebaSession | null;
   }): Promise<TiebaThreadDetail> {
+    const rParam =
+      params.sortMode === 'hot'
+        ? 2
+        : params.sortMode === 'desc'
+          ? 1
+          : params.sortMode === 'asc'
+            ? 0
+            : params.reverse
+              ? 1
+              : 0;
     const payload = await postTiebaClient(
       '/c/f/pb/page',
       {
@@ -953,7 +965,7 @@ export const tiebaApi = {
         pn: params.page || 1,
         rn: 25,
         lz: params.lzOnly ? 1 : 0,
-        r: params.reverse ? 1 : 0,
+        r: rParam,
         with_floor: 1,
         floor_rn: 4,
       },

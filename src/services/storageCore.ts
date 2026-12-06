@@ -34,6 +34,7 @@ const KEYS = {
   BLOCKED_AUTHORS: 'tieba_blocked_authors_v1',
   DISLIKED_TIDS: 'tieba_disliked_tids_v1',
   MSG_READ_TS: 'tieba_msg_read_ts_v1',
+  UPDATE_CUSTOM_MIRROR: 'tieba_update_custom_mirror_v1',
 };
 
 function safeJsonParse<T>(raw: string | null, fallback: T): T {
@@ -193,6 +194,18 @@ export function createTiebaStorage(kv: KeyValueStorage) {
     },
     async saveMsgReadTs(ts: number): Promise<void> {
       await kv.setItem(KEYS.MSG_READ_TS, String(ts));
+    },
+
+    async loadCustomUpdateMirror(): Promise<string> {
+      return ((await kv.getItem(KEYS.UPDATE_CUSTOM_MIRROR)) || '').trim();
+    },
+    async saveCustomUpdateMirror(mirror: string): Promise<void> {
+      const clean = mirror.trim();
+      if (!clean) {
+        await kv.removeItem(KEYS.UPDATE_CUSTOM_MIRROR);
+        return;
+      }
+      await kv.setItem(KEYS.UPDATE_CUSTOM_MIRROR, clean);
     },
   };
 }

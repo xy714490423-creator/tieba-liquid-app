@@ -20,6 +20,7 @@ import {
 } from 'react-native';
 
 import { BUILTIN_WALLPAPERS } from '@/components/GlacierBackdrop';
+import { getLocalAppVersionInfo, UpdateModal } from '@/components/UpdateModal';
 import { ANDROID_SAFE_TEXT_PROPS } from '@/constants/textSafety';
 import {
   clampCardOpacity,
@@ -30,7 +31,9 @@ import {
   SOLID_WALLPAPER_PRESETS,
 } from '@/constants/tiebaTheme';
 import { useApp } from '@/context/AppContext';
+import { useTabBarScroll } from '@/context/TabBarContext';
 import { getBjtDayKey } from '@/services/tiebaHelpers';
+import type { UpdateCheckResult } from '@/services/updater';
 
 if (Platform.OS === 'android' && UIManager.setLayoutAnimationEnabledExperimental) {
   UIManager.setLayoutAnimationEnabledExperimental(true);
@@ -201,8 +204,18 @@ export default function ProfileScreen() {
         SOLID_WALLPAPER_PRESETS.find((s) => s.id === backgroundPref.id)?.label ||
         '海风晴蓝';
 
+  const [updateModalVisible, setUpdateModalVisible] = useState(false);
+  const [latestUpdateInfo, setLatestUpdateInfo] = useState<UpdateCheckResult | null>(null);
+  const localVersionInfo = getLocalAppVersionInfo();
+  const { onScroll: handleTabBarScroll } = useTabBarScroll();
+
   return (
-    <ScrollView contentContainerStyle={styles.scrollContent} showsVerticalScrollIndicator={false}>
+    <ScrollView
+      contentContainerStyle={styles.scrollContent}
+      showsVerticalScrollIndicator={false}
+      onScroll={handleTabBarScroll}
+      scrollEventThrottle={16}
+    >
       {/* Account Card */}
       <View
         style={[
@@ -692,12 +705,61 @@ export default function ProfileScreen() {
         ) : null}
       </Pressable>
 
+      {/* In-App China-Accelerated Online Updater Card */}
+      <Pressable
+        onPress={() => setUpdateModalVisible(true)}
+        style={[
+          styles.card,
+          getCardShadow(palette, 'sm'),
+          { backgroundColor: palette.card, borderColor: palette.glassBorder },
+        ]}
+      >
+        <View style={styles.collapseHeader}>
+          <View style={styles.collapseLeft}>
+            <View style={[styles.iconBadge, { backgroundColor: palette.accentSoft }]}>
+              <Ionicons name="cloud-download-outline" size={18} color={palette.accent} />
+            </View>
+            <View style={{ flex: 1 }}>
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.sectionTitle, { color: palette.text }]}>
+                  检查应用更新
+                </Text>
+                {latestUpdateInfo?.hasUpdate ? (
+                  <View style={{ backgroundColor: palette.accent, paddingHorizontal: 6, paddingVertical: 1.5, borderRadius: 6 }}>
+                    <Text style={{ fontSize: 10, fontWeight: '800', color: palette.accentText }}>
+                      NEW
+                    </Text>
+                  </View>
+                ) : null}
+              </View>
+              <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.rowSub, { color: palette.textMuted }]}>
+                {latestUpdateInfo?.hasUpdate
+                  ? `发现新版本 v${latestUpdateInfo.latest.version} · 点击国内加速原位升级`
+                  : `当前版本 v${localVersionInfo.version} · 支持国内多线路在线更新`}
+              </Text>
+            </View>
+          </View>
+          <View style={[styles.expandBadge, { backgroundColor: palette.surfaceAlt, borderColor: palette.glassBorder }]}>
+            <Text style={{ fontSize: 11.5, fontWeight: '700', color: palette.textSecondary }}>
+              检查
+            </Text>
+            <Ionicons name="chevron-forward" size={14} color={palette.textSecondary} />
+          </View>
+        </View>
+      </Pressable>
+
       {/* About Footer */}
       <View style={styles.footerInfo}>
         <Text style={{ fontSize: 12, color: palette.textMuted }}>
-          百度贴吧纯净版 · Liquid Glass v1.0.3（护眼双色系 & 纯图文无短视频）
+          百度贴吧纯净版 · Liquid Glass v{localVersionInfo.version}（护眼双色系 & 纯图文无短视频）
         </Text>
       </View>
+
+      <UpdateModal
+        visible={updateModalVisible}
+        onClose={() => setUpdateModalVisible(false)}
+        onChecked={(res) => setLatestUpdateInfo(res)}
+      />
     </ScrollView>
   );
 }

@@ -21,6 +21,7 @@ import { POPULAR_BAR_GROUPS } from '@/constants/defaultBars';
 import { ANDROID_SAFE_TEXT_PROPS } from '@/constants/textSafety';
 import { getCardShadow } from '@/constants/tiebaTheme';
 import { useApp } from '@/context/AppContext';
+import { useTabBarScroll } from '@/context/TabBarContext';
 import { tiebaApi } from '@/services/tiebaApi';
 import { extractTidFromInput, formatCount, getBjtDayKey } from '@/services/tiebaHelpers';
 import type { TiebaBarInfo } from '@/types/tieba';
@@ -28,6 +29,7 @@ import type { TiebaBarInfo } from '@/types/tieba';
 export default function BarsDirectoryScreen() {
   const router = useRouter();
   const insets = useSafeAreaInsets();
+  const { onScroll: handleTabBarScroll } = useTabBarScroll();
   const {
     palette,
     session,
@@ -218,6 +220,8 @@ export default function BarsDirectoryScreen() {
         contentContainerStyle={styles.scrollContent}
         keyboardShouldPersistTaps="handled"
         showsVerticalScrollIndicator={false}
+        onScroll={handleTabBarScroll}
+        scrollEventThrottle={16}
         refreshControl={
           <RefreshControl
             refreshing={refreshing}

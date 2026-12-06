@@ -16,6 +16,7 @@ permissions:
 
 jobs:
   build-android:
+    if: "!contains(github.event.head_commit.message, '[skip ci]')"
     runs-on: ubuntu-latest
     timeout-minutes: 30
 
@@ -81,13 +82,19 @@ jobs:
         id: pkg
         run: |
           VERSION=$(node -p "require('./app.json').expo.version")
+          VERSION_CODE=$(node -p "require('./app.json').expo.android.versionCode")
           APK_NAME="tieba-liquid-app-v${VERSION}.apk"
           SRC_APK="android/app/build/outputs/apk/release/app-release.apk"
           cp "$SRC_APK" "$APK_NAME"
+          APK_SIZE=$(stat -c%s "$APK_NAME")
+          APK_SHA256=$(sha256sum "$APK_NAME" | awk '{print toupper($1)}')
           ls -lh "$APK_NAME"
-          sha256sum "$APK_NAME"
+          echo "SHA256: $APK_SHA256"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "version_code=$VERSION_CODE" >> "$GITHUB_OUTPUT"
           echo "apk_name=$APK_NAME" >> "$GITHUB_OUTPUT"
+          echo "apk_size=$APK_SIZE" >> "$GITHUB_OUTPUT"
+          echo "apk_sha256=$APK_SHA256" >> "$GITHUB_OUTPUT"
 
       - name: Upload APK build artifact
         uses: actions/upload-artifact@v4
@@ -105,10 +112,31 @@ jobs:
             TAG="v${{ steps.pkg.outputs.version }}"
           fi
           APK="${{ steps.pkg.outputs.apk_name }}"
+          NOTES="由 GitHub Actions 自动编译签名的 Android Release APK（arm64-v8a，包名 cn.tieba.liquidglass）。\n\nSHA-256: \`${{ steps.pkg.outputs.apk_sha256 }}\`"
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "$APK" --clobber
           else
             gh release create "$TAG" "$APK" \
               --title "百度贴吧纯净版 ${TAG}" \
-              --notes "由 GitHub Actions 自动编译签名的 Android Release APK（包名 cn.tieba.liquidglass）。"
+              --notes "$(printf '%b' "$NOTES")"
+          fi
+
+      - name: Update release-manifest.json for China CDN in-app updater
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MANIFEST_VERSION: ${{ steps.pkg.outputs.version }}
+          MANIFEST_VERSION_CODE: ${{ steps.pkg.outputs.version_code }}
+          MANIFEST_APK_NAME: ${{ steps.pkg.outputs.apk_name }}
+          MANIFEST_APK_SIZE: ${{ steps.pkg.outputs.apk_size }}
+          MANIFEST_SHA256: ${{ steps.pkg.outputs.apk_sha256 }}
+          MANIFEST_REPO: ${{ github.repository }}
+        run: |
+          node scripts/update-release-manifest.js
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add release-manifest.json
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: update release-manifest.json for v${MANIFEST_VERSION} [skip ci]"
+            git pull --rebase origin main || true
+            git push origin HEAD:main || true
           fi

@@ -20,6 +20,7 @@
     "src/services/tiebaHelpers.ts",
     "src/services/tiebaApi.ts",
     "src/services/storageCore.ts",
+    "src/services/updater.ts",
     "tests/**/*.ts"
   ]
 }

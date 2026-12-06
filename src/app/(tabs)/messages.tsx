@@ -21,6 +21,7 @@ import {
 import { ANDROID_SAFE_TEXT_PROPS } from '@/constants/textSafety';
 import { getCardShadow } from '@/constants/tiebaTheme';
 import { useApp } from '@/context/AppContext';
+import { useTabBarScroll } from '@/context/TabBarContext';
 import { tiebaApi } from '@/services/tiebaApi';
 import { formatTiebaTime, resolveCyclicSwipeIndex } from '@/services/tiebaHelpers';
 import type { TiebaMessageItem } from '@/types/tieba';
@@ -35,6 +36,7 @@ const MSG_TABS: Array<{ key: MsgTab; label: string }> = [
 export default function MessagesScreen() {
   const router = useRouter();
   const { palette, session, msgReadTs, markMessagesRead, syncUnreadFromTimestamps } = useApp();
+  const { onScroll: handleTabBarScroll } = useTabBarScroll();
 
   const [activeTab, setActiveTab] = useState<MsgTab>('reply');
   const [items, setItems] = useState<TiebaMessageItem[]>([]);
@@ -305,6 +307,8 @@ export default function MessagesScreen() {
               keyExtractor={(item) => item.id}
               contentContainerStyle={items.length === 0 ? styles.emptyList : styles.listContent}
               overScrollMode="always"
+              onScroll={handleTabBarScroll}
+              scrollEventThrottle={16}
               refreshControl={
                 <GHRefreshControl
                   refreshing={refreshing}

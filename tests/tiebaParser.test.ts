@@ -29,6 +29,12 @@ import {
   resolveSwipePageTarget,
   resolveTiebaEmojiUrl,
 } from '../src/services/tiebaHelpers';
+import {
+  buildAcceleratedUrl,
+  compareSemver,
+  isNewerRelease,
+  parseManifestPayload,
+} from '../src/services/updater';
 
 test('pure-TS md5Hex matches Node crypto MD5 for ASCII and UTF-8 Chinese strings', () => {
   for (const s of ['', 'hello', 'kw=黑神话pn=1tiebaclient!!!', 'steam_test_1234567890']) {
@@ -339,4 +345,44 @@ test('v1.0.2 internal Tieba link parser and official getTopicRelateThread JSON p
   ]);
   assert.equal(subSegs[0].type, 'image');
   assert.equal(subSegs[0].imageUrl, 'https://tiebapic.baidu.com/meme.jpg');
+});
+
+test('v1.0.4 hot sort preserves floor=0 without mislabeling LZ and China updater parses manifest accurately', () => {
+  const hotDetail = parsePbPagePayload(
+    {
+      thread: { id: '11253057982', title: '热评测试帖', author: { id: '100' }, reply_num: 120 },
+      forum: { id: '1', name: '魔兽玩家' },
+      page: { current_page: 1, total_page: 5, has_more: 1 },
+      user_list: [
+        { id: '100', name_show: '楼主大大', level_id: 12 },
+        { id: '200', name_show: '热评吧友', level_id: 8 },
+      ],
+      post_list: [
+        { id: '1', floor: 1, author_id: '100', time: 1796550000, content: [{ type: 0, text: '主楼正文' }] },
+        { id: '2', floor: 0, author_id: '200', time: 1796550100, agree: { agree_num: 42 }, content: [{ type: 0, text: '热评回复' }] },
+      ],
+    },
+    '11253057982'
+  );
+  assert.equal(hotDetail.posts[0].floor, 1);
+  assert.equal(hotDetail.posts[0].isLz, true);
+  assert.equal(hotDetail.posts[1].floor, 0);
+  assert.equal(hotDetail.posts[1].isLz, false);
+  assert.equal(hotDetail.posts[1].agreeNum, 42);
+
+  assert.equal(compareSemver('1.0.5', '1.0.4'), 1);
+  assert.equal(isNewerRelease({ version: '1.0.4', versionCode: 6 }, { version: '1.0.4', versionCode: 5 }), true);
+  assert.equal(isNewerRelease({ version: '1.0.4', versionCode: 5 }, { version: '1.0.4', versionCode: 5 }), false);
+  const url = 'https://github.com/xy714490423-creator/tieba-liquid-app/releases/download/v1.0.5/tieba-liquid-app-v1.0.5.apk';
+  assert.equal(buildAcceleratedUrl(url, 'ghproxy_org'), `https://gh-proxy.org/${url}`);
+  const parsed = parseManifestPayload({
+    version: '1.0.5',
+    versionCode: 6,
+    apkName: 'tieba-liquid-app-v1.0.5.apk',
+    apkSize: 42000000,
+    sha256: 'deadbeef',
+    githubUrl: url,
+  });
+  assert.ok(parsed);
+  assert.equal(parsed.sha256, 'DEADBEEF');
 });

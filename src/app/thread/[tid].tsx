@@ -11,6 +11,7 @@ import {
   FlatList,
   Modal,
   Pressable,
+  Share,
   StyleSheet,
   Text,
   View,
@@ -229,6 +230,40 @@ function SegmentContent({
   );
 }
 
+type TiebaSortMode = 'hot' | 'asc' | 'desc';
+
+const SORT_OPTIONS: Array<{ key: TiebaSortMode; label: string }> = [
+  { key: 'hot', label: '热门' },
+  { key: 'asc', label: '正序' },
+  { key: 'desc', label: '倒序' },
+];
+
+interface InlineSubFloorState {
+  posts: TiebaSubPost[];
+  page: number;
+  totalPage: number;
+  loading: boolean;
+}
+
+function getSubPostPlainText(sp: TiebaSubPost): string {
+  return sp.content
+    .map((s) => {
+      if (s.type === 'emoji') return `[${s.emojiLabel || '表情'}]`;
+      if (s.type === 'image') return '[图片]';
+      return s.text || '';
+    })
+    .join('');
+}
+
+function isLongSubPost(sp: TiebaSubPost): boolean {
+  const hasImage = sp.content.some((s) => s.type === 'image');
+  if (hasImage) return false;
+  const txt = getSubPostPlainText(sp);
+  if (txt.length > 110) return true;
+  const lineBreaks = (txt.match(/\n/g) || []).length;
+  return lineBreaks >= 4;
+}
+
 export default function ThreadDetailScreen() {
   const params = useLocalSearchParams<{ tid: string; page?: string; title?: string; kw?: string }>();
   const router = useRouter();
@@ -241,12 +276,16 @@ export default function ThreadDetailScreen() {
   const [detail, setDetail] = useState<TiebaThreadDetail | null>(null);
   const [page, setPage] = useState(initialPage);
   const [lzOnly, setLzOnly] = useState(false);
-  const [reverse, setReverse] = useState(false);
+  const [sortMode, setSortMode] = useState<TiebaSortMode>('hot');
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [viewerUrl, setViewerUrl] = useState<string | null>(null);
   const [dialVisible, setDialVisible] = useState(false);
+
+  // In-place tree-nested sub-floor expansion state + long sub-post text toggle
+  const [inlineSubMap, setInlineSubMap] = useState<Record<string, InlineSubFloorState>>({});
+  const [expandedLongSubMap, setExpandedLongSubMap] = useState<Record<string, boolean>>({});
 
   // Full Sub-Floor Modal (楼中楼)
   const [subModalFloor, setSubModalFloor] = useState<TiebaPostFloor | null>(null);
@@ -277,11 +316,13 @@ export default function ThreadDetailScreen() {
           tid,
           page: targetPage,
           lzOnly,
-          reverse,
+          sortMode,
           session,
         });
         setDetail(res);
         setPage(res.currentPage);
+        setInlineSubMap({});
+        setExpandedLongSubMap({});
         recordHistory({
           tid: res.tid,
           title: res.title || params.title || `帖子 #${tid}`,
@@ -302,12 +343,18 @@ export default function ThreadDetailScreen() {
         setLoading(false);
       }
     },
-    [tid, lzOnly, reverse, session, recordHistory, params.title, params.kw]
+    [tid, lzOnly, sortMode, session, recordHistory, params.title, params.kw]
   );
 
+  const didInitRef = useRef(false);
   useEffect(() => {
-    loadPage(page, false);
-  }, [lzOnly, reverse]);
+    if (!didInitRef.current) {
+      didInitRef.current = true;
+      loadPage(initialPage, false);
+      return;
+    }
+    loadPage(1, false);
+  }, [lzOnly, sortMode]);
 
   const goPage = useCallback(
     (nextPage: number) => {
@@ -513,6 +560,72 @@ export default function ThreadDetailScreen() {
     }, 2200);
   }, []);
 
+  const expandInlineSubFloor = useCallback(
+    async (floor: TiebaPostFloor, nextPage = 1) => {
+      const pid = floor.pid;
+      setInlineSubMap((prev) => {
+        const cur = prev[pid];
+        return {
+          ...prev,
+          [pid]: {
+            posts: cur?.posts || floor.subPosts,
+            page: cur?.page || 0,
+            totalPage: cur?.totalPage || 1,
+            loading: true,
+          },
+        };
+      });
+      try {
+        const res = await tiebaApi.fetchSubFloor({
+          tid,
+          pid,
+          page: nextPage,
+          session,
+        });
+        setInlineSubMap((prev) => {
+          const prevPosts = nextPage === 1 ? [] : prev[pid]?.posts || [];
+          const seen = new Set(prevPosts.map((x) => x.spid));
+          const merged = [...prevPosts];
+          for (const sp of res.subPosts) {
+            if (!seen.has(sp.spid)) {
+              seen.add(sp.spid);
+              merged.push(sp);
+            }
+          }
+          return {
+            ...prev,
+            [pid]: {
+              posts: merged,
+              page: res.currentPage,
+              totalPage: res.totalPage,
+              loading: false,
+            },
+          };
+        });
+      } catch (err) {
+        setInlineSubMap((prev) => {
+          const next = { ...prev };
+          if (nextPage === 1) {
+            delete next[pid];
+          } else if (next[pid]) {
+            next[pid] = { ...next[pid], loading: false };
+          }
+          return next;
+        });
+        showToast(err instanceof Error ? err.message : '展开楼中楼失败');
+      }
+    },
+    [tid, session, showToast]
+  );
+
+  const collapseInlineSubFloor = useCallback((pid: string) => {
+    setInlineSubMap((prev) => {
+      const next = { ...prev };
+      delete next[pid];
+      return next;
+    });
+  }, []);
+
   const openSubFloor = async (floor: TiebaPostFloor, targetPage = 1) => {
     const isSameFloor = subModalFloor?.pid === floor.pid;
     setSubModalFloor(floor);
@@ -624,46 +737,6 @@ export default function ThreadDetailScreen() {
           ),
           headerRight: () => (
             <View style={styles.headerActions}>
-              <Pressable
-                onPress={() => {
-                  setLzOnly((v) => !v);
-                  setPage(1);
-                }}
-                style={[
-                  styles.headerPill,
-                  { backgroundColor: lzOnly ? palette.accent : palette.surfaceAlt },
-                ]}
-              >
-                <Text
-                  style={{
-                    fontSize: 11.5,
-                    fontWeight: '700',
-                    color: lzOnly ? palette.accentText : palette.textSecondary,
-                  }}
-                >
-                  只看楼主
-                </Text>
-              </Pressable>
-              <Pressable
-                onPress={() => {
-                  setReverse((v) => !v);
-                  setPage(1);
-                }}
-                style={[
-                  styles.headerPill,
-                  { backgroundColor: reverse ? palette.cyan : palette.surfaceAlt },
-                ]}
-              >
-                <Text
-                  style={{
-                    fontSize: 11.5,
-                    fontWeight: '700',
-                    color: reverse ? '#FFFFFF' : palette.textSecondary,
-                  }}
-                >
-                  {reverse ? '倒序' : '正序'}
-                </Text>
-              </Pressable>
               <Pressable onPress={handleToggleSave} hitSlop={8}>
                 <Ionicons
                   name={saved ? 'bookmark' : 'bookmark-outline'}
@@ -748,6 +821,101 @@ export default function ThreadDetailScreen() {
                         {detail.replyNum} 回复 · 第 {detail.currentPage}/{detail.totalPage} 页
                       </Text>
                     </View>
+
+                    {/* Flat Linear Horizontal Sort & Filter Bar (No dropdown/fold!) */}
+                    <View style={[styles.sortBar, { borderTopColor: palette.divider }]}>
+                      <View style={styles.filterTabGroup}>
+                        <Pressable
+                          onPress={() => {
+                            if (lzOnly) {
+                              setLzOnly(false);
+                              setPage(1);
+                            }
+                          }}
+                          hitSlop={6}
+                          style={styles.filterTabBtn}
+                        >
+                          <Text
+                            {...ANDROID_SAFE_TEXT_PROPS}
+                            style={[
+                              styles.filterTabText,
+                              {
+                                color: !lzOnly ? palette.text : palette.textMuted,
+                                fontWeight: !lzOnly ? '800' : '500',
+                              },
+                            ]}
+                          >
+                            全部回复
+                          </Text>
+                        </Pressable>
+                        <Pressable
+                          onPress={() => {
+                            if (!lzOnly) {
+                              setLzOnly(true);
+                              setPage(1);
+                            }
+                          }}
+                          hitSlop={6}
+                          style={styles.filterTabBtn}
+                        >
+                          <Text
+                            {...ANDROID_SAFE_TEXT_PROPS}
+                            style={[
+                              styles.filterTabText,
+                              {
+                                color: lzOnly ? palette.accent : palette.textMuted,
+                                fontWeight: lzOnly ? '800' : '500',
+                              },
+                            ]}
+                          >
+                            只看楼主
+                          </Text>
+                        </Pressable>
+                      </View>
+
+                      <View
+                        style={[
+                          styles.sortLinearPill,
+                          { backgroundColor: palette.surfaceAlt, borderColor: palette.glassBorder },
+                        ]}
+                      >
+                        {SORT_OPTIONS.map((opt) => {
+                          const active = sortMode === opt.key;
+                          return (
+                            <Pressable
+                              key={opt.key}
+                              onPress={() => {
+                                if (sortMode !== opt.key) {
+                                  setSortMode(opt.key);
+                                  setPage(1);
+                                }
+                              }}
+                              style={[
+                                styles.sortLinearBtn,
+                                active
+                                  ? {
+                                      backgroundColor: palette.accent,
+                                    }
+                                  : null,
+                              ]}
+                            >
+                              <Text
+                                {...ANDROID_SAFE_TEXT_PROPS}
+                                style={[
+                                  styles.sortLinearText,
+                                  {
+                                    color: active ? palette.accentText : palette.textSecondary,
+                                    fontWeight: active ? '800' : '600',
+                                  },
+                                ]}
+                              >
+                                {opt.label}
+                              </Text>
+                            </Pressable>
+                          );
+                        })}
+                      </View>
+                    </View>
                   </View>
                 ) : undefined
               }
@@ -794,9 +962,23 @@ export default function ThreadDetailScreen() {
                       </Text>
                     </View>
 
-                    <View style={[styles.floorPill, { backgroundColor: palette.surfaceAlt }]}>
-                      <Text style={{ fontSize: 11, fontWeight: '700', color: palette.textSecondary }}>
-                        {item.floor === 1 ? '主楼' : `${item.floor}楼`}
+                    <View
+                      style={[
+                        styles.floorPill,
+                        {
+                          backgroundColor:
+                            item.floor === 0 ? palette.accentSoft : palette.surfaceAlt,
+                        },
+                      ]}
+                    >
+                      <Text
+                        style={{
+                          fontSize: 11,
+                          fontWeight: '700',
+                          color: item.floor === 0 ? palette.accent : palette.textSecondary,
+                        }}
+                      >
+                        {item.floor === 1 ? '主楼' : item.floor > 1 ? `${item.floor}楼` : '热评'}
                       </Text>
                     </View>
                   </View>
@@ -809,50 +991,225 @@ export default function ThreadDetailScreen() {
                     />
                   </View>
 
-                  {/* Floor-in-Floor Preview (楼中楼) */}
-                  {item.subPostCount > 0 ? (
-                    <Pressable
-                      onPress={() => openSubFloor(item, 1)}
-                      style={[
-                        styles.subBox,
-                        { backgroundColor: palette.quoteBg, borderColor: palette.border },
-                      ]}
-                    >
-                      {item.subPosts.slice(0, 3).map((sp) => (
-                        <View key={sp.spid} style={styles.subItem}>
-                          <View style={styles.subAuthorInline}>
+                  {/* Tree-Nested Floor-in-Floor Replies (First 4 inline, long-text auto-folded, in-place expand after 4) */}
+                  {item.subPostCount > 0 ? (() => {
+                    const inlineState = inlineSubMap[item.pid];
+                    const isInlineExpanded = Boolean(inlineState && inlineState.page > 0);
+                    const displayedSubs = inlineState
+                      ? inlineState.posts
+                      : item.subPosts.slice(0, 4);
+                    const remainingCount = Math.max(0, item.subPostCount - displayedSubs.length);
+                    const hasMorePages =
+                      Boolean(inlineState && inlineState.page < inlineState.totalPage) ||
+                      remainingCount > 0;
+
+                    return (
+                      <View
+                        style={[
+                          styles.nestedSubWrap,
+                          { borderLeftColor: palette.divider },
+                        ]}
+                      >
+                        {displayedSubs.map((sp) => {
+                          const isLong = isLongSubPost(sp);
+                          const isTextExpanded = Boolean(expandedLongSubMap[sp.spid]);
+                          const isSubLz = Boolean(
+                            detail?.lzAuthorId && sp.authorId === detail.lzAuthorId
+                          );
+                          const plainSnippet = getSubPostPlainText(sp).slice(0, 80);
+
+                          return (
+                            <View key={sp.spid} style={styles.nestedSubRow}>
+                              {sp.authorAvatar ? (
+                                <ExpoImage
+                                  source={{ uri: sp.authorAvatar }}
+                                  style={styles.nestedSubAvatar}
+                                  contentFit="cover"
+                                />
+                              ) : (
+                                <View
+                                  style={[
+                                    styles.nestedSubAvatarFallback,
+                                    { backgroundColor: palette.surfaceAlt },
+                                  ]}
+                                >
+                                  <Text
+                                    style={{
+                                      fontSize: 10,
+                                      fontWeight: '700',
+                                      color: palette.textSecondary,
+                                    }}
+                                  >
+                                    {sp.authorName.slice(0, 1)}
+                                  </Text>
+                                </View>
+                              )}
+
+                              <View style={styles.nestedSubBody}>
+                                <View style={styles.nestedSubHeader}>
+                                  <Text
+                                    {...ANDROID_SAFE_TEXT_PROPS}
+                                    style={[styles.nestedSubAuthor, { color: palette.textSecondary }]}
+                                    numberOfLines={1}
+                                  >
+                                    {sp.authorName}
+                                  </Text>
+                                  {isSubLz ? (
+                                    <View style={[styles.subLzBadge, { backgroundColor: palette.accent }]}>
+                                      <Text style={styles.subLzBadgeText}>楼主</Text>
+                                    </View>
+                                  ) : null}
+                                  {sp.authorLevel ? (
+                                    <View style={[styles.subLvBadge, { backgroundColor: palette.cyanSoft }]}>
+                                      <Text style={{ fontSize: 9, fontWeight: '700', color: palette.cyan }}>
+                                        Lv.{sp.authorLevel}
+                                      </Text>
+                                    </View>
+                                  ) : null}
+                                </View>
+
+                                {isLong && !isTextExpanded ? (
+                                  <View>
+                                    <Text
+                                      {...ANDROID_SAFE_TEXT_PROPS}
+                                      numberOfLines={4}
+                                      style={[styles.subPostText, { color: palette.text }]}
+                                    >
+                                      {getSubPostPlainText(sp)}
+                                    </Text>
+                                    <Pressable
+                                      onPress={() =>
+                                        setExpandedLongSubMap((prev) => ({
+                                          ...prev,
+                                          [sp.spid]: true,
+                                        }))
+                                      }
+                                      hitSlop={6}
+                                      style={{ alignSelf: 'flex-start', marginTop: 2 }}
+                                    >
+                                      <Text style={{ fontSize: 12, fontWeight: '700', color: palette.accent }}>
+                                        展开全文
+                                      </Text>
+                                    </Pressable>
+                                  </View>
+                                ) : (
+                                  <View>
+                                    <SegmentContent
+                                      segments={sp.content}
+                                      onImagePress={setViewerUrl}
+                                      onLinkPress={handleLinkPress}
+                                      compact
+                                    />
+                                    {isLong && isTextExpanded ? (
+                                      <Pressable
+                                        onPress={() =>
+                                          setExpandedLongSubMap((prev) => ({
+                                            ...prev,
+                                            [sp.spid]: false,
+                                          }))
+                                        }
+                                        hitSlop={6}
+                                        style={{ alignSelf: 'flex-start', marginTop: 2 }}
+                                      >
+                                        <Text style={{ fontSize: 11.5, fontWeight: '600', color: palette.textMuted }}>
+                                          收起全文
+                                        </Text>
+                                      </Pressable>
+                                    ) : null}
+                                  </View>
+                                )}
+
+                                <View style={styles.nestedSubMetaRow}>
+                                  <Text style={{ fontSize: 11, color: palette.textMuted }}>
+                                    {formatTiebaTime(sp.time)}
+                                  </Text>
+                                  <Pressable
+                                    onPress={() =>
+                                      openCompose({
+                                        mode: 'subreply',
+                                        quotePid: item.pid,
+                                        replySpid: sp.spid,
+                                        replyToAuthor: sp.authorName,
+                                        quotePreview: plainSnippet || `${sp.authorName}的回复`,
+                                      })
+                                    }
+                                    hitSlop={8}
+                                  >
+                                    <Text style={{ fontSize: 11.5, fontWeight: '700', color: palette.textSecondary }}>
+                                      回复
+                                    </Text>
+                                  </Pressable>
+                                </View>
+                              </View>
+                            </View>
+                          );
+                        })}
+
+                        {/* Expand / Collapse Controls ONLY when total sub-posts > 4 (or more unshown) */}
+                        {inlineState?.loading ? (
+                          <View style={styles.nestedExpandRow}>
+                            <ActivityIndicator size="small" color={palette.accent} />
+                            <Text style={{ fontSize: 12, color: palette.textMuted }}>正在展开回复…</Text>
+                          </View>
+                        ) : !isInlineExpanded && item.subPostCount > 4 && remainingCount > 0 ? (
+                          <Pressable
+                            onPress={() => expandInlineSubFloor(item, 1)}
+                            hitSlop={6}
+                            style={styles.nestedExpandRow}
+                          >
                             <Text
                               {...ANDROID_SAFE_TEXT_PROPS}
-                              style={[styles.subAuthor, { color: palette.accent }]}
+                              style={[styles.nestedExpandText, { color: palette.accent }]}
                             >
-                              {sp.authorName}
+                              展开 {remainingCount} 条回复
                             </Text>
-                            {sp.authorLevel ? (
-                              <View style={[styles.subLvBadge, { backgroundColor: palette.cyanSoft }]}>
-                                <Text style={{ fontSize: 9, fontWeight: '700', color: palette.cyan }}>
-                                  Lv.{sp.authorLevel}
+                            <Ionicons name="chevron-down" size={14} color={palette.accent} />
+                          </Pressable>
+                        ) : isInlineExpanded ? (
+                          <View style={styles.nestedExpandedActions}>
+                            {hasMorePages ? (
+                              <Pressable
+                                onPress={() =>
+                                  expandInlineSubFloor(item, (inlineState?.page || 1) + 1)
+                                }
+                                hitSlop={6}
+                                style={styles.nestedExpandRow}
+                              >
+                                <Text
+                                  {...ANDROID_SAFE_TEXT_PROPS}
+                                  style={[styles.nestedExpandText, { color: palette.accent }]}
+                                >
+                                  展开更多回复{remainingCount > 0 ? ` (剩 ${remainingCount} 条)` : ''}
                                 </Text>
-                              </View>
+                                <Ionicons name="chevron-down" size={14} color={palette.accent} />
+                              </Pressable>
                             ) : null}
-                            <Text style={[styles.subAuthor, { color: palette.accent }]}>：</Text>
+                            {item.subPostCount > 15 ? (
+                              <Pressable
+                                onPress={() => openSubFloor(item, 1)}
+                                hitSlop={6}
+                                style={styles.nestedExpandRow}
+                              >
+                                <Text style={{ fontSize: 12, fontWeight: '600', color: palette.textSecondary }}>
+                                  全部楼中楼
+                                </Text>
+                              </Pressable>
+                            ) : null}
+                            <Pressable
+                              onPress={() => collapseInlineSubFloor(item.pid)}
+                              hitSlop={6}
+                              style={styles.nestedExpandRow}
+                            >
+                              <Text style={{ fontSize: 12, fontWeight: '600', color: palette.textMuted }}>
+                                收起
+                              </Text>
+                              <Ionicons name="chevron-up" size={13} color={palette.textMuted} />
+                            </Pressable>
                           </View>
-                          <View style={{ flex: 1 }}>
-                            <SegmentContent
-                              segments={sp.content}
-                              onImagePress={setViewerUrl}
-                              onLinkPress={handleLinkPress}
-                              compact
-                            />
-                          </View>
-                        </View>
-                      ))}
-                      <Text style={[styles.subMoreText, { color: palette.accent }]}>
-                        {item.subPostCount > 3
-                          ? `查看全部 ${item.subPostCount} 条楼中楼回复 ›`
-                          : `共 ${item.subPostCount} 条楼中楼 · 点击展开 ›`}
-                      </Text>
-                    </Pressable>
-                  ) : null}
+                        ) : null}
+                      </View>
+                    );
+                  })() : null}
 
                   {/* Floor Bottom Action Row */}
                   <View style={styles.floorActionRow}>
@@ -975,7 +1332,16 @@ export default function ThreadDetailScreen() {
             </Pressable>
 
             <Pressable
-              onPress={() =>
+              onPress={() => {
+                const shareUrl = `https://tieba.baidu.com/p/${tid}`;
+                const shareTitle = (detail.title || params.title || `贴吧帖子 #${tid}`).trim();
+                Share.share({
+                  title: shareTitle,
+                  message: `${shareTitle}\n${shareUrl}`,
+                  url: shareUrl,
+                }).catch(() => undefined);
+              }}
+              onLongPress={() =>
                 router.push({
                   pathname: '/web-view',
                   params: {
@@ -986,7 +1352,7 @@ export default function ThreadDetailScreen() {
               }
               style={styles.webReplyBtn}
             >
-              <Ionicons name="globe-outline" size={15} color={palette.textSecondary} />
+              <Ionicons name="share-social-outline" size={16} color={palette.textSecondary} />
             </Pressable>
           </View>
         </Animated.View>
@@ -1435,6 +1801,114 @@ const styles = StyleSheet.create({
     fontSize: 12,
     fontWeight: '700',
     marginTop: 2,
+  },
+  sortBar: {
+    marginTop: 8,
+    paddingTop: 10,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 10,
+  },
+  filterTabGroup: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 14,
+  },
+  filterTabBtn: {
+    paddingVertical: 4,
+  },
+  filterTabText: {
+    fontSize: 13.5,
+  },
+  sortLinearPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    borderRadius: 14,
+    borderWidth: StyleSheet.hairlineWidth,
+    padding: 2.5,
+    gap: 2,
+  },
+  sortLinearBtn: {
+    paddingHorizontal: 10,
+    paddingVertical: 4.5,
+    borderRadius: 11,
+  },
+  sortLinearText: {
+    fontSize: 12,
+  },
+  nestedSubWrap: {
+    marginLeft: 24,
+    paddingLeft: 10,
+    borderLeftWidth: 1.5,
+    gap: 10,
+    marginTop: 2,
+  },
+  nestedSubRow: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 8,
+  },
+  nestedSubAvatar: {
+    width: 22,
+    height: 22,
+    borderRadius: 11,
+    marginTop: 2,
+  },
+  nestedSubAvatarFallback: {
+    width: 22,
+    height: 22,
+    borderRadius: 11,
+    marginTop: 2,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  nestedSubBody: {
+    flex: 1,
+    gap: 3,
+  },
+  nestedSubHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+  },
+  nestedSubAuthor: {
+    fontSize: 12.5,
+    fontWeight: '700',
+    flexShrink: 1,
+  },
+  subLzBadge: {
+    paddingHorizontal: 5,
+    paddingVertical: 1,
+    borderRadius: 5,
+  },
+  subLzBadgeText: {
+    color: '#FFFFFF',
+    fontSize: 9,
+    fontWeight: '700',
+  },
+  nestedSubMetaRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    marginTop: 1,
+  },
+  nestedExpandRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingVertical: 3,
+  },
+  nestedExpandText: {
+    fontSize: 12.5,
+    fontWeight: '700',
+  },
+  nestedExpandedActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    flexWrap: 'wrap',
+    gap: 14,
   },
   floorActionRow: {
     flexDirection: 'row',
