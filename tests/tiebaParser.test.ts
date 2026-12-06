@@ -11,6 +11,7 @@ import {
   parseContentSegments,
   parseFrsPagePayload,
   parseHotTopicHtmlThreads,
+  parseHotTopicRelateThreads,
   parseHotTopicsPayload,
   parsePbPagePayload,
   parseSubFloorPayload,
@@ -21,6 +22,7 @@ import {
   formatCount,
   matchesBlockedKeyword,
   parseBaiduCookie,
+  parseTiebaInternalLink,
   resolveCyclicSwipeIndex,
   resolvePortraitUrl,
   resolveSwipePageTarget,
@@ -240,4 +242,62 @@ test('v1.0.1 warm themes, translucent shadow fix, cloud bookmarks, and hot topic
   assert.equal(parsedHot[0].tid, '1122334455');
   assert.equal(parsedHot[0].forumName, '航空');
   assert.equal(parsedHot[1].tid, '9988776655');
+});
+
+test('v1.0.2 internal Tieba link parser and official getTopicRelateThread JSON parser', () => {
+  assert.deepEqual(parseTiebaInternalLink('https://tieba.baidu.com/p/9876543210?pn=2'), {
+    kind: 'thread',
+    tid: '9876543210',
+    page: 2,
+  });
+  assert.deepEqual(
+    parseTiebaInternalLink(
+      'https://tieba.baidu.com/mo/q/checkurl?url=https%3A%2F%2Ftieba.baidu.com%2Fp%2F1122334455'
+    ),
+    { kind: 'thread', tid: '1122334455', page: undefined }
+  );
+  assert.deepEqual(parseTiebaInternalLink('https://tieba.baidu.com/f?kw=sillytavern&ie=utf-8'), {
+    kind: 'bar',
+    kw: 'sillytavern',
+  });
+  assert.deepEqual(
+    parseTiebaInternalLink(
+      'https://tieba.baidu.com/hottopic/browse/hottopic?topic_id=28373284&topic_name=%E9%A9%AC%E8%88%AA'
+    ),
+    { kind: 'topic', topicId: '28373284', topicName: '马航' }
+  );
+  assert.equal(parseTiebaInternalLink('https://github.com/example/repo'), null);
+
+  const relate = parseHotTopicRelateThreads(
+    {
+      data: {
+        page: { current_page: 1, total_page: 5, has_more: 1 },
+        thread_list: [
+          {
+            tid: 2910251354,
+            title: '马航客机失联！',
+            forum_name: '库隆峰吧',
+            reply_num: 206,
+            last_time_int: 1796546168,
+            abstract: '共有239名乘客，中国乘客153人/台湾1人。',
+            author: { id: 395312344, name_show: '苍狼晓月', avatar: 'https://a.com/av.jpg' },
+            media: [{ type: 3, src_pic: 'https://a.com/1.jpg' }],
+          },
+          {
+            tid: 9999999999,
+            title: '短视频广告',
+            forum_name: '广告',
+            media: [{ type: 5 }],
+          },
+        ],
+      },
+    },
+    '马航MH370重启搜寻'
+  );
+  assert.equal(relate.hasMore, true);
+  assert.equal(relate.threads.length, 1);
+  assert.equal(relate.threads[0].tid, '2910251354');
+  assert.equal(relate.threads[0].replyNum, 206);
+  assert.equal(relate.threads[0].forumName, '库隆峰吧');
+  assert.equal(relate.threads[0].previewImages[0], 'https://a.com/1.jpg');
 });

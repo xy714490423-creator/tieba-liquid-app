@@ -41,6 +41,7 @@ export default function HotTopicDetailScreen() {
   const discussCount = Number(discussNum || 0) || 0;
 
   const [threads, setThreads] = useState<TiebaThreadItem[]>([]);
+  const [sortType, setSortType] = useState<0 | 1>(0);
   const [page, setPage] = useState(1);
   const [hasMore, setHasMore] = useState(true);
   const [loading, setLoading] = useState(true);
@@ -48,7 +49,8 @@ export default function HotTopicDetailScreen() {
   const [loadingMore, setLoadingMore] = useState(false);
 
   const loadTopicThreads = useCallback(
-    async (targetPage = 1, isRefresh = false) => {
+    async (targetPage = 1, isRefresh = false, sortOverride?: 0 | 1) => {
+      const activeSort = sortOverride !== undefined ? sortOverride : sortType;
       if (targetPage === 1) {
         if (isRefresh) setRefreshing(true);
         else setLoading(true);
@@ -57,22 +59,23 @@ export default function HotTopicDetailScreen() {
       }
 
       try {
-        const list = await tiebaApi.fetchHotTopicThreads({
+        const res = await tiebaApi.fetchHotTopicThreads({
           topicId,
           topicName,
           page: targetPage,
+          sortType: activeSort,
           session,
         });
         if (targetPage === 1) {
-          setThreads(list);
+          setThreads(res.threads);
         } else {
           setThreads((prev) => {
             const seen = new Set(prev.map((x) => x.tid));
-            return [...prev, ...list.filter((x) => !seen.has(x.tid))];
+            return [...prev, ...res.threads.filter((x) => !seen.has(x.tid))];
           });
         }
         setPage(targetPage);
-        setHasMore(list.length >= 6);
+        setHasMore(res.hasMore);
       } catch {
         if (targetPage === 1) setThreads([]);
         setHasMore(false);
@@ -82,7 +85,7 @@ export default function HotTopicDetailScreen() {
         setLoadingMore(false);
       }
     },
-    [topicId, topicName, session]
+    [topicId, topicName, sortType, session]
   );
 
   useEffect(() => {
@@ -159,50 +162,90 @@ export default function HotTopicDetailScreen() {
           }}
           onEndReachedThreshold={0.35}
           ListHeaderComponent={
-            <View
-              style={[
-                styles.heroCard,
-                getCardShadow(palette, 'sm'),
-                { backgroundColor: palette.card, borderColor: palette.glassBorder },
-              ]}
-            >
-              <View style={{ flex: 1, gap: 6 }}>
-                <View style={styles.topicTagRow}>
-                  <View style={[styles.hotPill, { backgroundColor: palette.badgeTopSoft }]}>
-                    <Ionicons name="flame" size={12} color={palette.badgeTop} />
-                    <Text style={{ fontSize: 11, fontWeight: '700', color: palette.badgeTop }}>
-                      贴吧热议
-                    </Text>
+            <View style={{ gap: 10, marginBottom: 4 }}>
+              <View
+                style={[
+                  styles.heroCard,
+                  getCardShadow(palette, 'sm'),
+                  { backgroundColor: palette.card, borderColor: palette.glassBorder, marginBottom: 0 },
+                ]}
+              >
+                <View style={{ flex: 1, gap: 6 }}>
+                  <View style={styles.topicTagRow}>
+                    <View style={[styles.hotPill, { backgroundColor: palette.badgeTopSoft }]}>
+                      <Ionicons name="flame" size={12} color={palette.badgeTop} />
+                      <Text style={{ fontSize: 11, fontWeight: '700', color: palette.badgeTop }}>
+                        贴吧热议
+                      </Text>
+                    </View>
+                    {discussCount > 0 ? (
+                      <Text style={{ fontSize: 12, color: palette.textMuted }}>
+                        {formatCount(discussCount)} 实时讨论
+                      </Text>
+                    ) : null}
                   </View>
-                  {discussCount > 0 ? (
-                    <Text style={{ fontSize: 12, color: palette.textMuted }}>
-                      {formatCount(discussCount)} 实时讨论
+                  <Text
+                    {...ANDROID_SAFE_TEXT_PROPS}
+                    style={{ fontSize: 17.5, fontWeight: '800', color: palette.text, lineHeight: 24 }}
+                  >
+                    {topicName}
+                  </Text>
+                  {topicDesc ? (
+                    <Text
+                      {...ANDROID_SAFE_TEXT_PROPS}
+                      style={{ fontSize: 13, color: palette.textSecondary, lineHeight: 19 }}
+                    >
+                      {topicDesc}
                     </Text>
                   ) : null}
                 </View>
-                <Text
-                  {...ANDROID_SAFE_TEXT_PROPS}
-                  style={{ fontSize: 17.5, fontWeight: '800', color: palette.text, lineHeight: 24 }}
-                >
-                  {topicName}
-                </Text>
-                {topicDesc ? (
-                  <Text
-                    {...ANDROID_SAFE_TEXT_PROPS}
-                    style={{ fontSize: 13, color: palette.textSecondary, lineHeight: 19 }}
-                  >
-                    {topicDesc}
-                  </Text>
+                {topicPic ? (
+                  <ExpoImage
+                    source={{ uri: topicPic }}
+                    style={styles.heroThumb}
+                    contentFit="cover"
+                    cachePolicy="memory-disk"
+                  />
                 ) : null}
               </View>
-              {topicPic ? (
-                <ExpoImage
-                  source={{ uri: topicPic }}
-                  style={styles.heroThumb}
-                  contentFit="cover"
-                  cachePolicy="memory-disk"
-                />
-              ) : null}
+
+              <View style={styles.sortRow}>
+                {(
+                  [
+                    { value: 0 as const, label: '热门讨论' },
+                    { value: 1 as const, label: '最新发布' },
+                  ]
+                ).map((opt) => {
+                  const active = sortType === opt.value;
+                  return (
+                    <Pressable
+                      key={opt.value}
+                      onPress={() => {
+                        if (sortType === opt.value) return;
+                        setSortType(opt.value);
+                        loadTopicThreads(1, false, opt.value);
+                      }}
+                      style={[
+                        styles.sortChip,
+                        {
+                          backgroundColor: active ? palette.accent : palette.card,
+                          borderColor: active ? palette.accent : palette.glassBorder,
+                        },
+                      ]}
+                    >
+                      <Text
+                        style={{
+                          fontSize: 12.5,
+                          fontWeight: '700',
+                          color: active ? palette.accentText : palette.textSecondary,
+                        }}
+                      >
+                        {opt.label}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
             </View>
           }
           renderItem={({ item }) => (
@@ -298,6 +341,17 @@ const styles = StyleSheet.create({
     width: 78,
     height: 78,
     borderRadius: 14,
+  },
+  sortRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  sortChip: {
+    paddingHorizontal: 14,
+    paddingVertical: 6.5,
+    borderRadius: 16,
+    borderWidth: 1,
   },
   emptyBox: {
     alignItems: 'center',

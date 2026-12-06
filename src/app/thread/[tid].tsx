@@ -33,6 +33,7 @@ import { useApp } from '@/context/AppContext';
 import { tiebaApi } from '@/services/tiebaApi';
 import {
   formatTiebaTime,
+  parseTiebaInternalLink,
   resolveSwipePageTarget,
   resolveTiebaEmojiUrl,
 } from '@/services/tiebaHelpers';
@@ -46,10 +47,12 @@ import type {
 function SegmentContent({
   segments,
   onImagePress,
+  onLinkPress,
   compact = false,
 }: {
   segments: TiebaContentSegment[];
   onImagePress: (url: string) => void;
+  onLinkPress: (url: string) => void;
   compact?: boolean;
 }) {
   const { palette } = useApp();
@@ -142,7 +145,7 @@ function SegmentContent({
                     <Text
                       key={si}
                       style={{ color: palette.link }}
-                      onPress={() => seg.link && WebBrowser.openBrowserAsync(seg.link)}
+                      onPress={() => seg.link && onLinkPress(seg.link)}
                     >
                       {seg.text}
                     </Text>
@@ -203,7 +206,7 @@ function SegmentContent({
                   ]}
                   onPress={
                     seg.type === 'link' && seg.link
-                      ? () => WebBrowser.openBrowserAsync(seg.link!)
+                      ? () => onLinkPress(seg.link!)
                       : undefined
                   }
                 >
@@ -282,6 +285,8 @@ export default function ThreadDetailScreen() {
         }).catch(() => undefined);
         if (!isRefresh) {
           listRef.current?.scrollToOffset({ offset: 0, animated: false });
+          lastScrollYRef.current = 0;
+          setHudShown(true);
         }
       } catch (err) {
         setErrorMsg(err instanceof Error ? err.message : '加载帖子失败');
@@ -371,6 +376,127 @@ export default function ThreadDetailScreen() {
 
   const subListRef = useRef<React.ComponentRef<typeof FlatList<TiebaSubPost>> | null>(null);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
+
+  // NGA-style auto-hiding floating pagination & reply HUD on scroll
+  const [hudVisible, setHudVisible] = useState(true);
+  const hudVisibleRef = useRef(true);
+  const hudAnim = useRef(new Animated.Value(1)).current;
+  const lastScrollYRef = useRef(0);
+
+  const setHudShown = useCallback(
+    (visible: boolean) => {
+      if (hudVisibleRef.current === visible) return;
+      hudVisibleRef.current = visible;
+      setHudVisible(visible);
+      Animated.timing(hudAnim, {
+        toValue: visible ? 1 : 0,
+        duration: 180,
+        useNativeDriver: true,
+      }).start();
+    },
+    [hudAnim]
+  );
+
+  const handleListScroll = useCallback(
+    (e: {
+      nativeEvent: {
+        contentOffset: { y: number };
+        layoutMeasurement: { height: number };
+        contentSize: { height: number };
+      };
+    }) => {
+      const y = Math.max(0, e.nativeEvent.contentOffset.y);
+      const layoutH = e.nativeEvent.layoutMeasurement.height;
+      const contentH = e.nativeEvent.contentSize.height;
+      const dy = y - lastScrollYRef.current;
+      lastScrollYRef.current = y;
+
+      if (y <= 32 || (contentH > layoutH && y + layoutH >= contentH - 48)) {
+        setHudShown(true);
+        return;
+      }
+      if (dy >= 14 && y > 52) {
+        setHudShown(false);
+      } else if (dy <= -10) {
+        setHudShown(true);
+      }
+    },
+    [setHudShown]
+  );
+
+  const navigateInternalLink = useCallback(
+    (internal: NonNullable<ReturnType<typeof parseTiebaInternalLink>>) => {
+      setSubModalFloor(null);
+      if (internal.kind === 'thread') {
+        router.push({
+          pathname: '/thread/[tid]',
+          params: {
+            tid: internal.tid,
+            page: internal.page ? String(internal.page) : '',
+          },
+        });
+        return;
+      }
+      if (internal.kind === 'bar') {
+        router.push({
+          pathname: '/bar/[kw]',
+          params: { kw: internal.kw },
+        });
+        return;
+      }
+      router.push({
+        pathname: '/topic/[id]',
+        params: { id: internal.topicId, name: internal.topicName },
+      });
+    },
+    [router]
+  );
+
+  const handleLinkPress = useCallback(
+    async (rawUrl: string) => {
+      const direct = parseTiebaInternalLink(rawUrl);
+      if (direct) {
+        navigateInternalLink(direct);
+        return;
+      }
+
+      // Resolve Baidu safecheck / Tieba redirect wrappers (e.g. jump2.bdimg.com/safecheck/index?url=...)
+      if (/jump2\.bdimg\.com|tieba\.baidu\.com\/mo\/q\/checkurl|tb\.cn/i.test(rawUrl)) {
+        try {
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), 3500);
+          const res = await fetch(rawUrl, {
+            method: 'GET',
+            redirect: 'follow',
+            signal: controller.signal,
+            headers: { 'User-Agent': 'Mozilla/5.0' },
+          });
+          clearTimeout(timer);
+          const resolvedFromUrl = parseTiebaInternalLink(res.url);
+          if (resolvedFromUrl) {
+            navigateInternalLink(resolvedFromUrl);
+            return;
+          }
+          const html = await res.text();
+          const embeddedMatch = html.match(
+            /https?:\/\/(?:tieba|c\.tieba|tiebac)\.baidu\.com\/(?:p\/\d{6,14}[^"'<\s]*|f\?[^"'<\s]*kw=[^"'<\s]+)/i
+          );
+          if (embeddedMatch?.[0]) {
+            const resolvedFromBody = parseTiebaInternalLink(embeddedMatch[0]);
+            if (resolvedFromBody) {
+              navigateInternalLink(resolvedFromBody);
+              return;
+            }
+          }
+        } catch {
+          // Fall back cleanly to browser
+        }
+      }
+
+      WebBrowser.openBrowserAsync(rawUrl).catch(() => undefined);
+    },
+    [navigateInternalLink]
+  );
 
   const showToast = useCallback((msg: string) => {
     setToastMsg(msg);
@@ -571,6 +697,8 @@ export default function ThreadDetailScreen() {
               keyExtractor={(item, idx) => `${item.pid}_${idx}`}
               contentContainerStyle={styles.listContent}
               overScrollMode="always"
+              scrollEventThrottle={16}
+              onScroll={handleListScroll}
               refreshControl={
                 <GHRefreshControl
                   refreshing={refreshing}
@@ -666,7 +794,11 @@ export default function ThreadDetailScreen() {
                   </View>
 
                   <View style={styles.floorBody}>
-                    <SegmentContent segments={item.content} onImagePress={setViewerUrl} />
+                    <SegmentContent
+                      segments={item.content}
+                      onImagePress={setViewerUrl}
+                      onLinkPress={handleLinkPress}
+                    />
                   </View>
 
                   {/* Floor-in-Floor Preview (楼中楼) */}
@@ -697,7 +829,12 @@ export default function ThreadDetailScreen() {
                             <Text style={[styles.subAuthor, { color: palette.accent }]}>：</Text>
                           </View>
                           <View style={{ flex: 1 }}>
-                            <SegmentContent segments={sp.content} onImagePress={setViewerUrl} compact />
+                            <SegmentContent
+                              segments={sp.content}
+                              onImagePress={setViewerUrl}
+                              onLinkPress={handleLinkPress}
+                              compact
+                            />
                           </View>
                         </View>
                       ))}
@@ -758,11 +895,31 @@ export default function ThreadDetailScreen() {
         </View>
       ) : null}
 
-      {/* Floating Bottom Liquid Glass Pager + Native Reply + In-App Web */}
+      {/* Auto-Hiding Floating Bottom Liquid Glass Pager + Native Reply + In-App Web */}
       {detail ? (
-        <View
-          pointerEvents="box-none"
-          style={[styles.bottomHudWrap, { bottom: Math.max(12, insets.bottom + 8) }]}
+        <Animated.View
+          pointerEvents={hudVisible ? 'box-none' : 'none'}
+          style={[
+            styles.bottomHudWrap,
+            {
+              bottom: Math.max(12, insets.bottom + 8),
+              opacity: hudAnim,
+              transform: [
+                {
+                  translateY: hudAnim.interpolate({
+                    inputRange: [0, 1],
+                    outputRange: [34, 0],
+                  }),
+                },
+                {
+                  scale: hudAnim.interpolate({
+                    inputRange: [0, 1],
+                    outputRange: [0.95, 1],
+                  }),
+                },
+              ],
+            },
+          ]}
         >
           <View
             style={[
@@ -824,7 +981,7 @@ export default function ThreadDetailScreen() {
               <Ionicons name="globe-outline" size={15} color={palette.textSecondary} />
             </Pressable>
           </View>
-        </View>
+        </Animated.View>
       ) : null}
 
       {/* Swipe Paging Feedback */}
@@ -927,60 +1084,70 @@ export default function ThreadDetailScreen() {
                   overScrollMode="always"
                   showsVerticalScrollIndicator
                   contentContainerStyle={styles.subListContent}
-                  renderItem={({ item: sp }) => (
-                    <View
-                      style={[styles.modalSubRow, { borderBottomColor: palette.divider }]}
-                    >
-                      <View style={styles.modalSubAuthorRow}>
-                        <View style={styles.modalSubAuthorLeft}>
-                          <Text
-                            {...ANDROID_SAFE_TEXT_PROPS}
-                            style={{ fontSize: 13, fontWeight: '700', color: palette.accent }}
-                            numberOfLines={1}
-                          >
-                            {sp.authorName}
-                          </Text>
-                          {sp.authorLevel ? (
-                            <View style={[styles.subLvBadge, { backgroundColor: palette.cyanSoft }]}>
-                              <Text style={{ fontSize: 9.5, fontWeight: '700', color: palette.cyan }}>
-                                Lv.{sp.authorLevel}
-                              </Text>
-                            </View>
-                          ) : null}
-                        </View>
-                        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-                          <Text style={{ fontSize: 11, color: palette.textMuted }}>
-                            {formatTiebaTime(sp.time)}
-                          </Text>
-                          {subModalFloor ? (
-                            <Pressable
-                              hitSlop={6}
-                              onPress={() => {
-                                const preview = sp.content
-                                  .filter((s) => s.type === 'text')
-                                  .map((s) => s.text || '')
-                                  .join('')
-                                  .slice(0, 70);
-                                openCompose({
-                                  mode: 'subreply',
-                                  quotePid: subModalFloor.pid,
-                                  replySpid: sp.spid,
-                                  replyToAuthor: sp.authorName,
-                                  quotePreview: preview,
-                                  floor: subModalFloor.floor,
-                                });
-                              }}
+                  renderItem={({ item: sp }) => {
+                    const triggerSubReply = () => {
+                      if (!subModalFloor) return;
+                      const preview = sp.content
+                        .filter((s) => s.type === 'text')
+                        .map((s) => s.text || '')
+                        .join('')
+                        .slice(0, 70);
+                      openCompose({
+                        mode: 'subreply',
+                        quotePid: subModalFloor.pid,
+                        replySpid: sp.spid,
+                        replyToAuthor: sp.authorName,
+                        quotePreview: preview,
+                        floor: subModalFloor.floor,
+                      });
+                    };
+
+                    return (
+                      <Pressable
+                        onPress={triggerSubReply}
+                        style={({ pressed }) => [
+                          styles.modalSubRow,
+                          {
+                            borderBottomColor: palette.divider,
+                            backgroundColor: pressed ? palette.surfaceAlt : 'transparent',
+                          },
+                        ]}
+                      >
+                        <View style={styles.modalSubAuthorRow}>
+                          <View style={styles.modalSubAuthorLeft}>
+                            <Text
+                              {...ANDROID_SAFE_TEXT_PROPS}
+                              style={{ fontSize: 13, fontWeight: '700', color: palette.accent }}
+                              numberOfLines={1}
                             >
-                              <Text style={{ fontSize: 11.5, fontWeight: '700', color: palette.accent }}>
-                                回复
-                              </Text>
-                            </Pressable>
-                          ) : null}
+                              {sp.authorName}
+                            </Text>
+                            {sp.authorLevel ? (
+                              <View style={[styles.subLvBadge, { backgroundColor: palette.cyanSoft }]}>
+                                <Text style={{ fontSize: 9.5, fontWeight: '700', color: palette.cyan }}>
+                                  Lv.{sp.authorLevel}
+                                </Text>
+                              </View>
+                            ) : null}
+                          </View>
+                          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                            <Text style={{ fontSize: 11, color: palette.textMuted }}>
+                              {formatTiebaTime(sp.time)}
+                            </Text>
+                            <Text style={{ fontSize: 11.5, fontWeight: '700', color: palette.accent }}>
+                              回复
+                            </Text>
+                          </View>
                         </View>
-                      </View>
-                      <SegmentContent segments={sp.content} onImagePress={setViewerUrl} compact />
-                    </View>
-                  )}
+                        <SegmentContent
+                          segments={sp.content}
+                          onImagePress={setViewerUrl}
+                          onLinkPress={handleLinkPress}
+                          compact
+                        />
+                      </Pressable>
+                    );
+                  }}
                   ListEmptyComponent={
                     !subLoading ? (
                       <View style={{ paddingVertical: 32, alignItems: 'center' }}>
@@ -1411,7 +1578,10 @@ const styles = StyleSheet.create({
     borderRadius: 12,
   },
   modalSubRow: {
+    paddingHorizontal: 6,
+    paddingTop: 6,
     paddingBottom: 10,
+    borderRadius: 12,
     borderBottomWidth: StyleSheet.hairlineWidth,
   },
   modalSubAuthorRow: {

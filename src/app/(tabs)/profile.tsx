@@ -693,7 +693,7 @@ export default function ProfileScreen() {
       {/* About Footer */}
       <View style={styles.footerInfo}>
         <Text style={{ fontSize: 12, color: palette.textMuted }}>
-          百度贴吧纯净版 · Liquid Glass v1.0.1（护眼双色系 & 纯图文无短视频）
+          百度贴吧纯净版 · Liquid Glass v1.0.2（护眼双色系 & 纯图文无短视频）
         </Text>
       </View>
     </ScrollView>
