@@ -63,27 +63,8 @@ jobs:
             exit 1
           fi
           echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > android/app/release.keystore
-          node -e '
-            const fs = require("fs");
-            const p = "android/app/build.gradle";
-            let g = fs.readFileSync(p, "utf8");
-            const releaseSigning = `
-        release {
-            storeFile file("release.keystore")
-            storePassword System.getenv("ANDROID_KEYSTORE_PASSWORD")
-            keyAlias System.getenv("ANDROID_KEY_ALIAS")
-            keyPassword System.getenv("ANDROID_KEY_PASSWORD")
-        }`;
-            if (!g.includes("storeFile file(\"release.keystore\")")) {
-              g = g.replace(/signingConfigs\s*\{/, "signingConfigs {" + releaseSigning);
-            }
-            g = g.replace(
-              /(release\s*\{[\s\S]*?)signingConfig\s+signingConfigs\.debug/,
-              "$1signingConfig signingConfigs.release"
-            );
-            fs.writeFileSync(p, g);
-            console.log("Configured release signing in android/app/build.gradle");
-          '
+          keytool -list -keystore android/app/release.keystore -storepass "$ANDROID_KEYSTORE_PASSWORD"
+          node scripts/configure-android-signing.js
 
       - name: Assemble signed Release APK
         env:
@@ -129,5 +110,5 @@ jobs:
           else
             gh release create "$TAG" "$APK" \
               --title "百度贴吧纯净版 ${TAG}" \
-              --notes "由 GitHub Actions 自动编译签名的 Android Release APK（包名 \`cn.tieba.liquidglass\`）。"
+              --notes "由 GitHub Actions 自动编译签名的 Android Release APK（包名 cn.tieba.liquidglass）。"
           fi
