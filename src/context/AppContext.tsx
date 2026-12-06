@@ -52,6 +52,9 @@ interface AppContextValue {
   cloudSavedThreads: TiebaSavedThread[];
   cloudBookmarksLoading: boolean;
   blockedKeywords: string[];
+  blockedBars: string[];
+  blockedAuthors: string[];
+  dislikedTids: string[];
   msgReadTs: number;
   unreadMsgCount: number;
   setSession: (session: TiebaSession) => Promise<void>;
@@ -74,6 +77,12 @@ interface AppContextValue {
   isThreadSaved: (tid: string) => boolean;
   addBlockedKeyword: (kw: string) => Promise<void>;
   removeBlockedKeyword: (kw: string) => Promise<void>;
+  addBlockedBar: (barName: string, tid?: string, fid?: string) => Promise<void>;
+  removeBlockedBar: (barName: string) => Promise<void>;
+  addBlockedAuthor: (authorName: string, tid?: string, fid?: string) => Promise<void>;
+  removeBlockedAuthor: (authorName: string) => Promise<void>;
+  dislikeThread: (tid: string, fid?: string) => Promise<void>;
+  clearDislikedTids: () => Promise<void>;
   markMessagesRead: (latestTs?: number) => void;
   syncUnreadFromTimestamps: (timestamps: number[]) => void;
 }
@@ -99,6 +108,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [cloudSavedThreads, setCloudSavedThreads] = useState<TiebaSavedThread[]>([]);
   const [cloudBookmarksLoading, setCloudBookmarksLoading] = useState(false);
   const [blockedKeywords, setBlockedKeywords] = useState<string[]>([]);
+  const [blockedBars, setBlockedBars] = useState<string[]>([]);
+  const [blockedAuthors, setBlockedAuthors] = useState<string[]>([]);
+  const [dislikedTids, setDislikedTids] = useState<string[]>([]);
   const [msgReadTs, setMsgReadTs] = useState(0);
   const [unreadMsgCount, setUnreadMsgCount] = useState(0);
 
@@ -135,6 +147,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       tiebaStorage.loadHistory(),
       tiebaStorage.loadSavedThreads(),
       tiebaStorage.loadBlockedKeywords(),
+      tiebaStorage.loadBlockedBars(),
+      tiebaStorage.loadBlockedAuthors(),
+      tiebaStorage.loadDislikedTids(),
       tiebaStorage.loadMsgReadTs(),
     ])
       .then(
@@ -149,6 +164,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           savedHist,
           savedFavs,
           savedBlocked,
+          savedBlockedBars,
+          savedBlockedAuthors,
+          savedDislikedTids,
           savedReadTs,
         ]) => {
           if (!active) return;
@@ -162,6 +180,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           setHistory(savedHist);
           setSavedThreads(savedFavs);
           setBlockedKeywords(savedBlocked);
+          setBlockedBars(savedBlockedBars);
+          setBlockedAuthors(savedBlockedAuthors);
+          setDislikedTids(savedDislikedTids);
           setMsgReadTs(savedReadTs);
           setIsHydrated(true);
         }
@@ -432,6 +453,77 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     [blockedKeywords]
   );
 
+  const addBlockedBar = useCallback(
+    async (barName: string, tid?: string, fid?: string) => {
+      const clean = barName.trim();
+      if (!clean) return;
+      const next = [...new Set([clean, ...blockedBars])];
+      setBlockedBars(next);
+      await tiebaStorage.saveBlockedBars(next);
+      if (session?.bduss && tid) {
+        tiebaApi
+          .submitDislike({ session, tid, fid, reason: 'block_bar' })
+          .catch(() => undefined);
+      }
+    },
+    [blockedBars, session]
+  );
+
+  const removeBlockedBar = useCallback(
+    async (barName: string) => {
+      const next = blockedBars.filter((b) => b !== barName);
+      setBlockedBars(next);
+      await tiebaStorage.saveBlockedBars(next);
+    },
+    [blockedBars]
+  );
+
+  const addBlockedAuthor = useCallback(
+    async (authorName: string, tid?: string, fid?: string) => {
+      const clean = authorName.trim();
+      if (!clean) return;
+      const next = [...new Set([clean, ...blockedAuthors])];
+      setBlockedAuthors(next);
+      await tiebaStorage.saveBlockedAuthors(next);
+      if (session?.bduss && tid) {
+        tiebaApi
+          .submitDislike({ session, tid, fid, reason: 'block_author' })
+          .catch(() => undefined);
+      }
+    },
+    [blockedAuthors, session]
+  );
+
+  const removeBlockedAuthor = useCallback(
+    async (authorName: string) => {
+      const next = blockedAuthors.filter((a) => a !== authorName);
+      setBlockedAuthors(next);
+      await tiebaStorage.saveBlockedAuthors(next);
+    },
+    [blockedAuthors]
+  );
+
+  const dislikeThread = useCallback(
+    async (tid: string, fid?: string) => {
+      const clean = tid.trim();
+      if (!clean) return;
+      const next = [...new Set([clean, ...dislikedTids])].slice(0, 300);
+      setDislikedTids(next);
+      await tiebaStorage.saveDislikedTids(next);
+      if (session?.bduss) {
+        tiebaApi
+          .submitDislike({ session, tid: clean, fid, reason: 'dislike' })
+          .catch(() => undefined);
+      }
+    },
+    [dislikedTids, session]
+  );
+
+  const clearDislikedTids = useCallback(async () => {
+    setDislikedTids([]);
+    await tiebaStorage.saveDislikedTids([]);
+  }, []);
+
   const markMessagesRead = useCallback((latestTs?: number) => {
     const ts = latestTs && latestTs > 0 ? latestTs : Math.floor(Date.now() / 1000);
     setMsgReadTs(ts);
@@ -469,6 +561,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       cloudSavedThreads,
       cloudBookmarksLoading,
       blockedKeywords,
+      blockedBars,
+      blockedAuthors,
+      dislikedTids,
       msgReadTs,
       unreadMsgCount,
       setSession,
@@ -489,6 +584,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       isThreadSaved,
       addBlockedKeyword,
       removeBlockedKeyword,
+      addBlockedBar,
+      removeBlockedBar,
+      addBlockedAuthor,
+      removeBlockedAuthor,
+      dislikeThread,
+      clearDislikedTids,
       markMessagesRead,
       syncUnreadFromTimestamps,
     }),
@@ -513,6 +614,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       cloudSavedThreads,
       cloudBookmarksLoading,
       blockedKeywords,
+      blockedBars,
+      blockedAuthors,
+      dislikedTids,
       msgReadTs,
       unreadMsgCount,
       setSession,
@@ -533,6 +637,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       isThreadSaved,
       addBlockedKeyword,
       removeBlockedKeyword,
+      addBlockedBar,
+      removeBlockedBar,
+      addBlockedAuthor,
+      removeBlockedAuthor,
+      dislikeThread,
+      clearDislikedTids,
       markMessagesRead,
       syncUnreadFromTimestamps,
     ]

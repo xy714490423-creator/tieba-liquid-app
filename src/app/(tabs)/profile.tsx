@@ -155,6 +155,8 @@ export default function ProfileScreen() {
     refreshCloudBookmarks,
     toggleSavedThread,
     blockedKeywords,
+    blockedBars,
+    blockedAuthors,
     isDark,
   } = useApp();
 
@@ -656,10 +658,10 @@ export default function ProfileScreen() {
             </View>
             <View style={{ flex: 1 }}>
               <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.sectionTitle, { color: palette.text }]}>
-                纯净关键词屏蔽 ({blockedKeywords.length})
+                纯净屏蔽管理 ({blockedKeywords.length + blockedBars.length + blockedAuthors.length})
               </Text>
               <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.rowSub, { color: palette.textMuted }]}>
-                点此打开独立管理页添加/管理屏蔽词，不被输入法遮挡
+                关键词 {blockedKeywords.length} · 已屏蔽贴吧 {blockedBars.length} · 作者 {blockedAuthors.length}
               </Text>
             </View>
           </View>
@@ -693,7 +695,7 @@ export default function ProfileScreen() {
       {/* About Footer */}
       <View style={styles.footerInfo}>
         <Text style={{ fontSize: 12, color: palette.textMuted }}>
-          百度贴吧纯净版 · Liquid Glass v1.0.2（护眼双色系 & 纯图文无短视频）
+          百度贴吧纯净版 · Liquid Glass v1.0.3（护眼双色系 & 纯图文无短视频）
         </Text>
       </View>
     </ScrollView>

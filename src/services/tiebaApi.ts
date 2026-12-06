@@ -1302,6 +1302,35 @@ export const tiebaApi = {
     return { pid: payload.pid ? String(payload.pid) : undefined };
   },
 
+  /**
+   * Best-effort cloud dislike feedback to Baidu's personalized feed engine.
+   * Local hiding/blocking is always enforced immediately regardless of network outcome.
+   */
+  async submitDislike(params: {
+    session: TiebaSession;
+    tid: string;
+    fid?: string;
+    reason?: 'dislike' | 'block_bar' | 'block_author';
+  }): Promise<void> {
+    const dislikeIds = params.reason === 'block_bar' ? '2' : '1';
+    const dislikePayload = JSON.stringify([
+      {
+        tid: params.tid,
+        dislike_ids: dislikeIds,
+        fid: params.fid || '0',
+        click_time: Math.floor(Date.now() / 1000),
+      },
+    ]);
+    await postTiebaClient(
+      '/c/c/excellent/submitDislike',
+      {
+        dislike: dislikePayload,
+        dislike_from: 'homepage',
+      },
+      params.session
+    );
+  },
+
   async fetchMessages(
     session: TiebaSession,
     kind: 'reply' | 'at',

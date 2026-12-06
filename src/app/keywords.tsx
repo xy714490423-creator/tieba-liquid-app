@@ -28,7 +28,18 @@ const SUGGESTED_KEYWORDS = [
 ];
 
 export default function KeywordsScreen() {
-  const { palette, blockedKeywords, addBlockedKeyword, removeBlockedKeyword } = useApp();
+  const {
+    palette,
+    blockedKeywords,
+    addBlockedKeyword,
+    removeBlockedKeyword,
+    blockedBars,
+    removeBlockedBar,
+    blockedAuthors,
+    removeBlockedAuthor,
+    dislikedTids,
+    clearDislikedTids,
+  } = useApp();
   const [input, setInput] = useState('');
 
   const handleAdd = async () => {
@@ -38,10 +49,12 @@ export default function KeywordsScreen() {
     setInput('');
   };
 
+  const totalCount = blockedKeywords.length + blockedBars.length + blockedAuthors.length;
+
   return (
     <View style={styles.container}>
       <GlacierBackdrop />
-      <Stack.Screen options={{ title: `纯净关键词屏蔽 (${blockedKeywords.length})` }} />
+      <Stack.Screen options={{ title: `纯净屏蔽管理 (${totalCount})` }} />
 
       {/* Pinned top input bar — NEVER covered by Android keyboard */}
       <View
@@ -84,6 +97,89 @@ export default function KeywordsScreen() {
         contentContainerStyle={styles.scrollContent}
         keyboardShouldPersistTaps="handled"
       >
+        {/* Blocked Bars */}
+        <View
+          style={[
+            styles.card,
+            { backgroundColor: palette.card, borderColor: palette.glassBorder },
+          ]}
+        >
+          <Text
+            {...ANDROID_SAFE_TEXT_PROPS}
+            style={{ fontSize: 14.5, fontWeight: '700', color: palette.text }}
+          >
+            已屏蔽的贴吧（{blockedBars.length}）
+          </Text>
+          <Text
+            {...ANDROID_SAFE_TEXT_PROPS}
+            style={{ fontSize: 12, color: palette.textMuted, lineHeight: 18 }}
+          >
+            在推荐流帖子右上角点 × 即可屏蔽整个贴吧；点击下方标签可随时解除屏蔽。
+          </Text>
+
+          {blockedBars.length === 0 ? (
+            <Text style={{ fontSize: 12.5, color: palette.textMuted, paddingVertical: 4 }}>
+              暂未屏蔽任何贴吧
+            </Text>
+          ) : (
+            <View style={styles.chipGrid}>
+              {blockedBars.map((bar) => (
+                <Pressable
+                  key={bar}
+                  onPress={() => removeBlockedBar(bar)}
+                  style={[
+                    styles.activeChip,
+                    { backgroundColor: palette.badgeTopSoft, borderColor: palette.badgeTop },
+                  ]}
+                >
+                  <Text style={{ fontSize: 13, fontWeight: '600', color: palette.badgeTop }}>
+                    {bar}吧
+                  </Text>
+                  <Ionicons name="close" size={14} color={palette.badgeTop} />
+                </Pressable>
+              ))}
+            </View>
+          )}
+        </View>
+
+        {/* Blocked Authors */}
+        <View
+          style={[
+            styles.card,
+            { backgroundColor: palette.card, borderColor: palette.glassBorder },
+          ]}
+        >
+          <Text
+            {...ANDROID_SAFE_TEXT_PROPS}
+            style={{ fontSize: 14.5, fontWeight: '700', color: palette.text }}
+          >
+            已屏蔽的作者（{blockedAuthors.length}）
+          </Text>
+          {blockedAuthors.length === 0 ? (
+            <Text style={{ fontSize: 12.5, color: palette.textMuted, paddingVertical: 4 }}>
+              暂未屏蔽任何作者
+            </Text>
+          ) : (
+            <View style={styles.chipGrid}>
+              {blockedAuthors.map((author) => (
+                <Pressable
+                  key={author}
+                  onPress={() => removeBlockedAuthor(author)}
+                  style={[
+                    styles.activeChip,
+                    { backgroundColor: palette.goldSoft, borderColor: palette.gold },
+                  ]}
+                >
+                  <Text style={{ fontSize: 13, fontWeight: '600', color: palette.gold }}>
+                    {author}
+                  </Text>
+                  <Ionicons name="close" size={14} color={palette.gold} />
+                </Pressable>
+              ))}
+            </View>
+          )}
+        </View>
+
         {/* Active Keywords */}
         <View
           style={[
@@ -95,7 +191,7 @@ export default function KeywordsScreen() {
             {...ANDROID_SAFE_TEXT_PROPS}
             style={{ fontSize: 14.5, fontWeight: '700', color: palette.text }}
           >
-            生效中的屏蔽词（{blockedKeywords.length}）
+            生效中的屏蔽关键词（{blockedKeywords.length}）
           </Text>
           <Text
             {...ANDROID_SAFE_TEXT_PROPS}
@@ -181,6 +277,29 @@ export default function KeywordsScreen() {
             })}
           </View>
         </View>
+
+        {dislikedTids.length > 0 ? (
+          <View
+            style={[
+              styles.card,
+              styles.dislikedFooterRow,
+              { backgroundColor: palette.card, borderColor: palette.glassBorder },
+            ]}
+          >
+            <Text style={{ fontSize: 12.5, color: palette.textSecondary, flex: 1 }}>
+              已隐藏 {dislikedTids.length} 条点过「不喜欢」的推荐帖
+            </Text>
+            <Pressable
+              onPress={() => clearDislikedTids()}
+              style={[
+                styles.presetChip,
+                { backgroundColor: palette.surfaceAlt, borderColor: palette.glassBorder },
+              ]}
+            >
+              <Text style={{ fontSize: 12, fontWeight: '700', color: palette.accent }}>清空记录</Text>
+            </Pressable>
+          </View>
+        ) : null}
       </ScrollView>
     </View>
   );
@@ -220,6 +339,7 @@ const styles = StyleSheet.create({
   },
   scrollContent: {
     padding: 14,
+    paddingBottom: 32,
     gap: 12,
   },
   card: {
@@ -230,7 +350,7 @@ const styles = StyleSheet.create({
   },
   emptyWrap: {
     alignItems: 'center',
-    paddingVertical: 18,
+    paddingVertical: 14,
     gap: 8,
   },
   chipGrid: {
@@ -255,5 +375,10 @@ const styles = StyleSheet.create({
     paddingVertical: 6,
     borderRadius: 16,
     borderWidth: 1,
+  },
+  dislikedFooterRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
   },
 });

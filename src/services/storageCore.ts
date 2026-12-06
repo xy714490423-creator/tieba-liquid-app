@@ -30,6 +30,9 @@ const KEYS = {
   HISTORY: 'tieba_history_v1',
   SAVED_THREADS: 'tieba_saved_threads_v1',
   BLOCKED_KEYWORDS: 'tieba_blocked_kw_v1',
+  BLOCKED_BARS: 'tieba_blocked_bars_v1',
+  BLOCKED_AUTHORS: 'tieba_blocked_authors_v1',
+  DISLIKED_TIDS: 'tieba_disliked_tids_v1',
   MSG_READ_TS: 'tieba_msg_read_ts_v1',
 };
 
@@ -158,6 +161,30 @@ export function createTiebaStorage(kv: KeyValueStorage) {
     async saveBlockedKeywords(keywords: string[]): Promise<void> {
       const clean = [...new Set(keywords.map((k) => k.trim()).filter(Boolean))];
       await kv.setItem(KEYS.BLOCKED_KEYWORDS, JSON.stringify(clean));
+    },
+
+    async loadBlockedBars(): Promise<string[]> {
+      return safeJsonParse<string[]>(await kv.getItem(KEYS.BLOCKED_BARS), []);
+    },
+    async saveBlockedBars(bars: string[]): Promise<void> {
+      const clean = [...new Set(bars.map((b) => b.trim()).filter(Boolean))];
+      await kv.setItem(KEYS.BLOCKED_BARS, JSON.stringify(clean));
+    },
+
+    async loadBlockedAuthors(): Promise<string[]> {
+      return safeJsonParse<string[]>(await kv.getItem(KEYS.BLOCKED_AUTHORS), []);
+    },
+    async saveBlockedAuthors(authors: string[]): Promise<void> {
+      const clean = [...new Set(authors.map((a) => a.trim()).filter(Boolean))];
+      await kv.setItem(KEYS.BLOCKED_AUTHORS, JSON.stringify(clean));
+    },
+
+    async loadDislikedTids(): Promise<string[]> {
+      return safeJsonParse<string[]>(await kv.getItem(KEYS.DISLIKED_TIDS), []);
+    },
+    async saveDislikedTids(tids: string[]): Promise<void> {
+      const clean = [...new Set(tids.map((t) => t.trim()).filter(Boolean))].slice(0, 300);
+      await kv.setItem(KEYS.DISLIKED_TIDS, JSON.stringify(clean));
     },
 
     async loadMsgReadTs(): Promise<number> {

@@ -14,6 +14,7 @@ interface TiebaThreadCardProps {
   showBarBadge?: boolean;
   onPress: () => void;
   onBarPress?: (kw: string) => void;
+  onDislikePress?: () => void;
 }
 
 export function TiebaThreadCard({
@@ -21,6 +22,7 @@ export function TiebaThreadCard({
   showBarBadge = true,
   onPress,
   onBarPress,
+  onDislikePress,
 }: TiebaThreadCardProps) {
   const { palette } = useApp();
   const isHot = item.replyNum >= 100;
@@ -88,9 +90,23 @@ export function TiebaThreadCard({
           ) : null}
         </View>
 
-        <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.timeText, { color: palette.textMuted }]}>
-          {formatTiebaTime(item.lastTime || item.createTime)}
-        </Text>
+        <View style={styles.topRight}>
+          <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.timeText, { color: palette.textMuted }]}>
+            {formatTiebaTime(item.lastTime || item.createTime)}
+          </Text>
+          {onDislikePress ? (
+            <Pressable
+              onPress={(e) => {
+                e.stopPropagation();
+                onDislikePress();
+              }}
+              hitSlop={8}
+              style={styles.dislikeBtn}
+            >
+              <Ionicons name="close" size={14} color={palette.textMuted} />
+            </Pressable>
+          ) : null}
+        </View>
       </View>
 
       {/* Title */}
@@ -269,6 +285,18 @@ const styles = StyleSheet.create({
     fontSize: 10,
     fontWeight: '700',
     paddingRight: 1,
+  },
+  topRight: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  dislikeBtn: {
+    width: 22,
+    height: 22,
+    borderRadius: 11,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   timeText: {
     fontSize: 11,

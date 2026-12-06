@@ -6,6 +6,7 @@ import {
   ActivityIndicator,
   Animated,
   Dimensions,
+  Modal,
   Pressable,
   StyleSheet,
   Text,
@@ -19,6 +20,7 @@ import {
 } from 'react-native-gesture-handler';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
+import { GlassSurface } from '@/components/GlassSurface';
 import { TiebaThreadCard } from '@/components/TiebaThreadCard';
 import { ANDROID_SAFE_TEXT_PROPS } from '@/constants/textSafety';
 import { getCardShadow } from '@/constants/tiebaTheme';
@@ -41,7 +43,28 @@ const TABS: Array<{ key: FeedTab; label: string }> = [
 export default function RecommendFeedScreen() {
   const router = useRouter();
   const insets = useSafeAreaInsets();
-  const { palette, session, followedBars, blockedKeywords } = useApp();
+  const {
+    palette,
+    session,
+    followedBars,
+    blockedKeywords,
+    blockedBars,
+    blockedAuthors,
+    dislikedTids,
+    dislikeThread,
+    addBlockedBar,
+    addBlockedAuthor,
+  } = useApp();
+
+  const [dislikeTarget, setDislikeTarget] = useState<TiebaThreadItem | null>(null);
+  const [toastMsg, setToastMsg] = useState<string | null>(null);
+
+  const showToast = useCallback((msg: string) => {
+    setToastMsg(msg);
+    setTimeout(() => {
+      setToastMsg((cur) => (cur === msg ? null : cur));
+    }, 2200);
+  }, []);
 
   const [activeTab, setActiveTab] = useState<FeedTab>('recommend');
   const [threads, setThreads] = useState<TiebaThreadItem[]>([]);
@@ -222,10 +245,14 @@ export default function RecommendFeedScreen() {
     () =>
       threads.filter(
         (t) =>
+          !dislikedTids.includes(t.tid) &&
+          !(t.forumName && blockedBars.includes(t.forumName)) &&
+          !(t.authorName && blockedAuthors.includes(t.authorName)) &&
           !matchesBlockedKeyword(t.title, blockedKeywords) &&
-          !matchesBlockedKeyword(t.abstractText || '', blockedKeywords)
+          !matchesBlockedKeyword(t.abstractText || '', blockedKeywords) &&
+          !matchesBlockedKeyword(t.forumName || '', blockedKeywords)
       ),
-    [threads, blockedKeywords]
+    [threads, blockedKeywords, blockedBars, blockedAuthors, dislikedTids]
   );
 
   return (
@@ -377,6 +404,7 @@ export default function RecommendFeedScreen() {
                   onBarPress={(kw) =>
                     router.push({ pathname: '/bar/[kw]', params: { kw } })
                   }
+                  onDislikePress={() => setDislikeTarget(item)}
                   onPress={() =>
                     router.push({
                       pathname: '/thread/[tid]',
@@ -551,6 +579,135 @@ export default function RecommendFeedScreen() {
           </View>
         </View>
       ) : null}
+
+      {/* Floating Feedback Toast */}
+      {toastMsg ? (
+        <View pointerEvents="none" style={styles.toastWrap}>
+          <View
+            style={[
+              styles.toastPill,
+              { backgroundColor: palette.modalBg, borderColor: palette.glassBorder },
+            ]}
+          >
+            <Text style={{ fontSize: 12.5, fontWeight: '700', color: palette.text }}>{toastMsg}</Text>
+          </View>
+        </View>
+      ) : null}
+
+      {/* Dislike / Block Bar / Block Author Liquid Glass Modal */}
+      <Modal
+        visible={Boolean(dislikeTarget)}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setDislikeTarget(null)}
+      >
+        <View style={styles.dislikeModalRoot}>
+          <Pressable
+            style={styles.dislikeModalBackdrop}
+            onPress={() => setDislikeTarget(null)}
+          />
+          {dislikeTarget ? (
+            <View style={styles.dislikeModalCardWrap}>
+              <GlassSurface
+                variant="floating"
+                opaque
+                noSheen
+                borderRadius={22}
+                contentStyle={styles.dislikeModalInner}
+              >
+                <View style={styles.dislikeHeaderRow}>
+                  <Text
+                    {...ANDROID_SAFE_TEXT_PROPS}
+                    style={{ fontSize: 15.5, fontWeight: '700', color: palette.text, flex: 1 }}
+                  >
+                    对这条内容不太满意？
+                  </Text>
+                  <Pressable onPress={() => setDislikeTarget(null)} hitSlop={8}>
+                    <Ionicons name="close" size={20} color={palette.textMuted} />
+                  </Pressable>
+                </View>
+
+                <Text
+                  {...ANDROID_SAFE_TEXT_PROPS}
+                  numberOfLines={1}
+                  style={{ fontSize: 12, color: palette.textMuted }}
+                >
+                  {dislikeTarget.title}
+                </Text>
+
+                <View style={styles.dislikeActionRow}>
+                  <Pressable
+                    onPress={async () => {
+                      const t = dislikeTarget;
+                      setDislikeTarget(null);
+                      await dislikeThread(t.tid, t.fid);
+                      showToast('已隐藏此帖，将减少同类推荐');
+                    }}
+                    style={[
+                      styles.dislikeHalfBtn,
+                      { backgroundColor: palette.surfaceAlt, borderColor: palette.glassBorder },
+                    ]}
+                  >
+                    <Ionicons name="thumbs-down-outline" size={15} color={palette.textSecondary} />
+                    <Text
+                      {...ANDROID_SAFE_TEXT_PROPS}
+                      style={{ fontSize: 13, fontWeight: '700', color: palette.text }}
+                    >
+                      不喜欢此帖
+                    </Text>
+                  </Pressable>
+
+                  <Pressable
+                    onPress={async () => {
+                      const t = dislikeTarget;
+                      setDislikeTarget(null);
+                      await addBlockedAuthor(t.authorName, t.tid, t.fid);
+                      showToast(`已屏蔽作者：${t.authorName}`);
+                    }}
+                    style={[
+                      styles.dislikeHalfBtn,
+                      { backgroundColor: palette.surfaceAlt, borderColor: palette.glassBorder },
+                    ]}
+                  >
+                    <Ionicons name="person-remove-outline" size={15} color={palette.textSecondary} />
+                    <Text
+                      {...ANDROID_SAFE_TEXT_PROPS}
+                      numberOfLines={1}
+                      style={{ fontSize: 13, fontWeight: '700', color: palette.text, flexShrink: 1 }}
+                    >
+                      屏蔽作者
+                    </Text>
+                  </Pressable>
+                </View>
+
+                {dislikeTarget.forumName ? (
+                  <Pressable
+                    onPress={async () => {
+                      const t = dislikeTarget;
+                      setDislikeTarget(null);
+                      await addBlockedBar(t.forumName, t.tid, t.fid);
+                      showToast(`已永久屏蔽：${t.forumName}吧（可在我的-屏蔽管理恢复）`);
+                    }}
+                    style={[
+                      styles.dislikeWideBtn,
+                      { backgroundColor: palette.dangerSoft, borderColor: palette.danger },
+                    ]}
+                  >
+                    <Ionicons name="ban-outline" size={16} color={palette.danger} />
+                    <Text
+                      {...ANDROID_SAFE_TEXT_PROPS}
+                      numberOfLines={1}
+                      style={{ fontSize: 13.5, fontWeight: '700', color: palette.danger }}
+                    >
+                      屏蔽：{dislikeTarget.forumName}吧
+                    </Text>
+                  </Pressable>
+                ) : null}
+              </GlassSurface>
+            </View>
+          ) : null}
+        </View>
+      </Modal>
     </View>
   );
 }
@@ -747,5 +904,72 @@ const styles = StyleSheet.create({
     fontSize: 12.5,
     fontWeight: '700',
     paddingHorizontal: 2,
+  },
+  toastWrap: {
+    position: 'absolute',
+    bottom: 92,
+    left: 16,
+    right: 16,
+    alignItems: 'center',
+    zIndex: 35,
+  },
+  toastPill: {
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+    borderRadius: 16,
+    borderWidth: 1,
+  },
+  dislikeModalRoot: {
+    flex: 1,
+    justifyContent: 'center',
+    alignItems: 'center',
+    paddingHorizontal: 20,
+  },
+  dislikeModalBackdrop: {
+    position: 'absolute',
+    top: 0,
+    left: 0,
+    right: 0,
+    bottom: 0,
+    backgroundColor: 'rgba(8, 16, 30, 0.52)',
+  },
+  dislikeModalCardWrap: {
+    width: '100%',
+    maxWidth: 360,
+  },
+  dislikeModalInner: {
+    padding: 18,
+    gap: 12,
+  },
+  dislikeHeaderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  dislikeActionRow: {
+    flexDirection: 'row',
+    gap: 10,
+  },
+  dislikeHalfBtn: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    paddingVertical: 11,
+    paddingHorizontal: 10,
+    borderRadius: 14,
+    borderWidth: 1,
+  },
+  dislikeWideBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    paddingVertical: 12,
+    paddingHorizontal: 14,
+    borderRadius: 14,
+    borderWidth: StyleSheet.hairlineWidth,
   },
 });

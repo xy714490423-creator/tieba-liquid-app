@@ -66,7 +66,7 @@ jobs:
           keytool -list -keystore android/app/release.keystore -storepass "$ANDROID_KEYSTORE_PASSWORD"
           node scripts/configure-android-signing.js
 
-      - name: Assemble signed Release APK
+      - name: Assemble signed Release APK (arm64-v8a)
         env:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
@@ -75,7 +75,7 @@ jobs:
         run: |
           cd android
           chmod +x gradlew
-          ./gradlew assembleRelease --no-daemon --max-workers=4
+          ./gradlew assembleRelease -PreactNativeArchitectures=arm64-v8a --no-daemon --max-workers=4
 
       - name: Prepare versioned APK artifact
         id: pkg

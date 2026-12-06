@@ -202,6 +202,12 @@ test('helpers, cookie parsing, hot topics, blocked keywords, swipe gestures, and
   assert.equal(await storage.loadThemeMode(), 'warm-dark');
   await storage.saveThemeMode('warm-light');
   assert.equal(await storage.loadThemeMode(), 'warm-light');
+  await storage.saveBlockedBars(['asoul', '  ', 'asoul']);
+  assert.deepEqual(await storage.loadBlockedBars(), ['asoul']);
+  await storage.saveBlockedAuthors(['引战号A']);
+  assert.deepEqual(await storage.loadBlockedAuthors(), ['引战号A']);
+  await storage.saveDislikedTids(['123456', '123456']);
+  assert.deepEqual(await storage.loadDislikedTids(), ['123456']);
 });
 
 test('v1.0.1 warm themes, translucent shadow fix, cloud bookmarks, and hot topic HTML parsing', () => {

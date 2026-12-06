@@ -32,7 +32,14 @@ export default function HotTopicDetailScreen() {
   }>();
   const router = useRouter();
   const insets = useSafeAreaInsets();
-  const { palette, session, blockedKeywords } = useApp();
+  const {
+    palette,
+    session,
+    blockedKeywords,
+    blockedBars,
+    blockedAuthors,
+    dislikedTids,
+  } = useApp();
 
   const topicId = decodeURIComponent(id || '');
   const topicName = decodeURIComponent(name || topicId || '贴吧热议');
@@ -96,12 +103,15 @@ export default function HotTopicDetailScreen() {
     () =>
       threads.filter(
         (t) =>
+          !dislikedTids.includes(t.tid) &&
+          !(t.forumName && blockedBars.includes(t.forumName)) &&
+          !(t.authorName && blockedAuthors.includes(t.authorName)) &&
           !matchesBlockedKeyword(
             `${t.title} ${t.abstractText || ''} ${t.forumName}`,
             blockedKeywords
           )
       ),
-    [threads, blockedKeywords]
+    [threads, blockedKeywords, blockedBars, blockedAuthors, dislikedTids]
   );
 
   return (
