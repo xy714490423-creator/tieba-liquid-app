@@ -5,11 +5,12 @@ import * as WebBrowser from 'expo-web-browser';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
+  Alert,
   Animated,
   Dimensions,
+  FlatList,
   Modal,
   Pressable,
-  ScrollView,
   StyleSheet,
   Text,
   View,
@@ -368,8 +369,22 @@ export default function ThreadDetailScreen() {
 
   const swipeGesture = usePanGesture(swipePanConfig);
 
+  const subListRef = useRef<React.ComponentRef<typeof FlatList<TiebaSubPost>> | null>(null);
+  const [toastMsg, setToastMsg] = useState<string | null>(null);
+
+  const showToast = useCallback((msg: string) => {
+    setToastMsg(msg);
+    setTimeout(() => {
+      setToastMsg((cur) => (cur === msg ? null : cur));
+    }, 2200);
+  }, []);
+
   const openSubFloor = async (floor: TiebaPostFloor, targetPage = 1) => {
+    const isSameFloor = subModalFloor?.pid === floor.pid;
     setSubModalFloor(floor);
+    if (!isSameFloor && floor.subPosts.length > 0 && targetPage === 1) {
+      setSubPosts(floor.subPosts);
+    }
     setSubLoading(true);
     try {
       const res = await tiebaApi.fetchSubFloor({
@@ -381,20 +396,66 @@ export default function ThreadDetailScreen() {
       setSubPosts(res.subPosts);
       setSubPage(res.currentPage);
       setSubTotalPage(res.totalPage);
+      requestAnimationFrame(() => {
+        subListRef.current?.scrollToOffset({ offset: 0, animated: false });
+      });
     } catch {
-      setSubPosts(floor.subPosts);
+      if (!isSameFloor) setSubPosts(floor.subPosts);
     } finally {
       setSubLoading(false);
     }
   };
 
   const handleToggleSave = async () => {
-    await toggleSavedThread({
+    const res = await toggleSavedThread({
       tid,
       title: detail?.title || params.title || `帖子 #${tid}`,
       forumName: detail?.forumName || params.kw || '',
       authorName: detail?.posts[0]?.authorName || '楼主',
+      lastPostPid: detail?.posts[0]?.pid || '0',
       savedAt: Date.now(),
+    });
+    if (res.syncedCloud) {
+      showToast(res.saved ? '已同步到贴吧云端收藏' : '已取消云端收藏');
+    } else if (res.error) {
+      showToast(res.saved ? '云端暂不可用，已保存到本地收藏' : '已从本地收藏移除');
+    } else {
+      showToast(res.saved ? '已添加到本地收藏' : '已取消收藏');
+    }
+  };
+
+  const resolvedBarName = detail?.forumName || params.kw || '';
+
+  const openCompose = (opts: {
+    mode: 'reply' | 'subreply';
+    quotePid?: string;
+    replySpid?: string;
+    replyToAuthor?: string;
+    quotePreview?: string;
+    floor?: number;
+  }) => {
+    if (!session) {
+      Alert.alert('请先登录', '回帖和回复楼中楼需要登录百度贴吧账号。', [
+        { text: '取消', style: 'cancel' },
+        { text: '去登录', onPress: () => router.push('/login') },
+      ]);
+      return;
+    }
+    setSubModalFloor(null);
+    router.push({
+      pathname: '/compose',
+      params: {
+        mode: opts.mode,
+        kw: resolvedBarName,
+        fid: detail?.forumId || '',
+        tid,
+        threadTitle: detail?.title || params.title || '',
+        quotePid: opts.quotePid || '',
+        replySpid: opts.replySpid || '',
+        replyToAuthor: opts.replyToAuthor || '',
+        quotePreview: opts.quotePreview || '',
+        floor: opts.floor ? String(opts.floor) : '',
+      },
     });
   };
 
@@ -403,7 +464,30 @@ export default function ThreadDetailScreen() {
       <GlacierBackdrop />
       <Stack.Screen
         options={{
-          title: detail?.forumName ? `${detail.forumName}吧` : params.kw ? `${params.kw}吧` : '帖子详情',
+          title: resolvedBarName ? `${resolvedBarName}吧` : '帖子详情',
+          headerTitle: () => (
+            <Pressable
+              disabled={!resolvedBarName}
+              onPress={() => {
+                if (resolvedBarName) {
+                  router.push({ pathname: '/bar/[kw]', params: { kw: resolvedBarName } });
+                }
+              }}
+              hitSlop={8}
+              style={styles.headerTitleBtn}
+            >
+              <Text
+                {...ANDROID_SAFE_TEXT_PROPS}
+                numberOfLines={1}
+                style={[styles.headerTitleText, { color: palette.text }]}
+              >
+                {resolvedBarName ? `${resolvedBarName}吧` : '帖子详情'}
+              </Text>
+              {resolvedBarName ? (
+                <Ionicons name="chevron-forward" size={16} color={palette.textMuted} />
+              ) : null}
+            </Pressable>
+          ),
           headerRight: () => (
             <View style={styles.headerActions}>
               <Pressable
@@ -416,7 +500,13 @@ export default function ThreadDetailScreen() {
                   { backgroundColor: lzOnly ? palette.accent : palette.surfaceAlt },
                 ]}
               >
-                <Text style={{ fontSize: 11.5, fontWeight: '700', color: lzOnly ? '#FFFFFF' : palette.textSecondary }}>
+                <Text
+                  style={{
+                    fontSize: 11.5,
+                    fontWeight: '700',
+                    color: lzOnly ? palette.accentText : palette.textSecondary,
+                  }}
+                >
                   只看楼主
                 </Text>
               </Pressable>
@@ -430,7 +520,13 @@ export default function ThreadDetailScreen() {
                   { backgroundColor: reverse ? palette.cyan : palette.surfaceAlt },
                 ]}
               >
-                <Text style={{ fontSize: 11.5, fontWeight: '700', color: reverse ? '#FFFFFF' : palette.textSecondary }}>
+                <Text
+                  style={{
+                    fontSize: 11.5,
+                    fontWeight: '700',
+                    color: reverse ? '#FFFFFF' : palette.textSecondary,
+                  }}
+                >
                   {reverse ? '倒序' : '正序'}
                 </Text>
               </Pressable>
@@ -584,9 +680,22 @@ export default function ThreadDetailScreen() {
                     >
                       {item.subPosts.slice(0, 3).map((sp) => (
                         <View key={sp.spid} style={styles.subItem}>
-                          <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.subAuthor, { color: palette.accent }]}>
-                            {sp.authorName}：
-                          </Text>
+                          <View style={styles.subAuthorInline}>
+                            <Text
+                              {...ANDROID_SAFE_TEXT_PROPS}
+                              style={[styles.subAuthor, { color: palette.accent }]}
+                            >
+                              {sp.authorName}
+                            </Text>
+                            {sp.authorLevel ? (
+                              <View style={[styles.subLvBadge, { backgroundColor: palette.cyanSoft }]}>
+                                <Text style={{ fontSize: 9, fontWeight: '700', color: palette.cyan }}>
+                                  Lv.{sp.authorLevel}
+                                </Text>
+                              </View>
+                            ) : null}
+                            <Text style={[styles.subAuthor, { color: palette.accent }]}>：</Text>
+                          </View>
                           <View style={{ flex: 1 }}>
                             <SegmentContent segments={sp.content} onImagePress={setViewerUrl} compact />
                           </View>
@@ -599,6 +708,32 @@ export default function ThreadDetailScreen() {
                       </Text>
                     </Pressable>
                   ) : null}
+
+                  {/* Floor Bottom Action Row */}
+                  <View style={styles.floorActionRow}>
+                    <Pressable
+                      onPress={() => {
+                        const snippet = item.content
+                          .filter((s) => s.type === 'text')
+                          .map((s) => s.text || '')
+                          .join('')
+                          .slice(0, 80);
+                        openCompose({
+                          mode: 'subreply',
+                          quotePid: item.pid,
+                          replyToAuthor: item.authorName,
+                          quotePreview: snippet || `${item.floor}楼回复`,
+                          floor: item.floor,
+                        });
+                      }}
+                      style={[styles.floorReplyBtn, { backgroundColor: palette.accentSoft }]}
+                    >
+                      <Ionicons name="chatbubble-ellipses-outline" size={13} color={palette.accent} />
+                      <Text style={{ fontSize: 11.5, fontWeight: '700', color: palette.accent }}>
+                        回复 {item.floor === 1 ? '楼主' : `${item.floor}楼`}
+                      </Text>
+                    </Pressable>
+                  </View>
                 </View>
               )}
             />
@@ -606,7 +741,24 @@ export default function ThreadDetailScreen() {
         </GestureDetector>
       )}
 
-      {/* Floating Bottom Liquid Glass Pager + Safe Web Reply */}
+      {/* Subtle Floating Toast */}
+      {toastMsg ? (
+        <View
+          pointerEvents="none"
+          style={[styles.toastWrap, { bottom: Math.max(72, insets.bottom + 66) }]}
+        >
+          <View
+            style={[
+              styles.toastPill,
+              { backgroundColor: palette.modalBg, borderColor: palette.glassBorder },
+            ]}
+          >
+            <Text style={{ fontSize: 12.5, fontWeight: '700', color: palette.text }}>{toastMsg}</Text>
+          </View>
+        </View>
+      ) : null}
+
+      {/* Floating Bottom Liquid Glass Pager + Native Reply + In-App Web */}
       {detail ? (
         <View
           pointerEvents="box-none"
@@ -645,13 +797,31 @@ export default function ThreadDetailScreen() {
             <View style={[styles.hudSep, { backgroundColor: palette.divider }]} />
 
             <Pressable
-              onPress={() => WebBrowser.openBrowserAsync(`https://tieba.baidu.com/p/${tid}`)}
+              onPress={() => openCompose({ mode: 'reply' })}
+              style={[styles.nativeReplyBtn, { backgroundColor: palette.accent }]}
+            >
+              <Ionicons name="create-outline" size={14} color={palette.accentText} />
+              <Text
+                {...ANDROID_SAFE_TEXT_PROPS}
+                style={{ fontSize: 12, fontWeight: '700', color: palette.accentText }}
+              >
+                回帖
+              </Text>
+            </Pressable>
+
+            <Pressable
+              onPress={() =>
+                router.push({
+                  pathname: '/web-view',
+                  params: {
+                    url: `https://tieba.baidu.com/p/${tid}`,
+                    title: detail.title || '贴吧原帖',
+                  },
+                })
+              }
               style={styles.webReplyBtn}
             >
-              <Ionicons name="globe-outline" size={15} color={palette.accent} />
-              <Text {...ANDROID_SAFE_TEXT_PROPS} style={{ fontSize: 12, fontWeight: '700', color: palette.accent }}>
-                网页原帖
-              </Text>
+              <Ionicons name="globe-outline" size={15} color={palette.textSecondary} />
             </Pressable>
           </View>
         </View>
@@ -687,74 +857,196 @@ export default function ThreadDetailScreen() {
         </View>
       ) : null}
 
-      {/* Full Sub-Floor Modal */}
+      {/* Full Sub-Floor Modal — Tall 82% Bottom Sheet, Always-Mounted FlatList (Zero Scroll Lock) */}
       <Modal
         visible={Boolean(subModalFloor)}
         transparent
         animationType="slide"
         onRequestClose={() => setSubModalFloor(null)}
       >
-        <Pressable style={styles.modalBackdrop} onPress={() => setSubModalFloor(null)}>
-          <Pressable onPress={() => undefined} style={styles.modalSheet}>
-            <GlassSurface variant="floating" borderRadius={24} contentStyle={styles.modalInner}>
-              <View style={styles.modalHeader}>
-                <Text {...ANDROID_SAFE_TEXT_PROPS} style={{ fontSize: 15.5, fontWeight: '700', color: palette.text }}>
-                  {subModalFloor?.floor}楼 · 楼中楼 ({subModalFloor?.subPostCount || 0})
-                </Text>
-                <Pressable onPress={() => setSubModalFloor(null)} hitSlop={8}>
-                  <Ionicons name="close" size={20} color={palette.textSecondary} />
-                </Pressable>
+        <View style={styles.modalRoot}>
+          <Pressable
+            style={styles.modalDimBackdrop}
+            onPress={() => setSubModalFloor(null)}
+          />
+          <View style={styles.modalSheet}>
+            <GlassSurface
+              variant="floating"
+              opaque
+              noSheen
+              borderRadius={24}
+              style={styles.modalGlassShell}
+              contentStyle={[
+                styles.modalInner,
+                { paddingBottom: Math.max(14, insets.bottom + 8) },
+              ]}
+            >
+              <View style={styles.modalHandleWrap}>
+                <View style={[styles.modalHandle, { backgroundColor: palette.divider }]} />
               </View>
 
-              {subLoading ? (
-                <View style={{ padding: 30, alignItems: 'center' }}>
-                  <ActivityIndicator color={palette.accent} />
+              <View style={styles.modalHeader}>
+                <Text
+                  {...ANDROID_SAFE_TEXT_PROPS}
+                  style={{ fontSize: 15.5, fontWeight: '700', color: palette.text, flex: 1 }}
+                  numberOfLines={1}
+                >
+                  {subModalFloor?.floor}楼 · 楼中楼 ({subModalFloor?.subPostCount || 0})
+                </Text>
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
+                  {subModalFloor ? (
+                    <Pressable
+                      onPress={() =>
+                        openCompose({
+                          mode: 'subreply',
+                          quotePid: subModalFloor.pid,
+                          replyToAuthor: subModalFloor.authorName,
+                          floor: subModalFloor.floor,
+                        })
+                      }
+                      style={[styles.subModalReplyPill, { backgroundColor: palette.accentSoft }]}
+                    >
+                      <Ionicons name="create-outline" size={13} color={palette.accent} />
+                      <Text style={{ fontSize: 12, fontWeight: '700', color: palette.accent }}>
+                        回复
+                      </Text>
+                    </Pressable>
+                  ) : null}
+                  <Pressable onPress={() => setSubModalFloor(null)} hitSlop={8}>
+                    <Ionicons name="close" size={22} color={palette.textSecondary} />
+                  </Pressable>
                 </View>
-              ) : (
-                <ScrollView style={{ maxHeight: 380 }} contentContainerStyle={{ gap: 10 }}>
-                  {subPosts.map((sp) => (
+              </View>
+
+              <View style={styles.subListWrap}>
+                <FlatList
+                  ref={subListRef}
+                  data={subPosts}
+                  keyExtractor={(sp, idx) => `${sp.spid || idx}_${subPage}`}
+                  nestedScrollEnabled
+                  overScrollMode="always"
+                  showsVerticalScrollIndicator
+                  contentContainerStyle={styles.subListContent}
+                  renderItem={({ item: sp }) => (
                     <View
-                      key={sp.spid}
                       style={[styles.modalSubRow, { borderBottomColor: palette.divider }]}
                     >
-                      <View style={{ flexDirection: 'row', justifyContent: 'space-between', marginBottom: 4 }}>
-                        <Text style={{ fontSize: 12.5, fontWeight: '700', color: palette.accent }}>
-                          {sp.authorName}
-                        </Text>
-                        <Text style={{ fontSize: 11, color: palette.textMuted }}>
-                          {formatTiebaTime(sp.time)}
-                        </Text>
+                      <View style={styles.modalSubAuthorRow}>
+                        <View style={styles.modalSubAuthorLeft}>
+                          <Text
+                            {...ANDROID_SAFE_TEXT_PROPS}
+                            style={{ fontSize: 13, fontWeight: '700', color: palette.accent }}
+                            numberOfLines={1}
+                          >
+                            {sp.authorName}
+                          </Text>
+                          {sp.authorLevel ? (
+                            <View style={[styles.subLvBadge, { backgroundColor: palette.cyanSoft }]}>
+                              <Text style={{ fontSize: 9.5, fontWeight: '700', color: palette.cyan }}>
+                                Lv.{sp.authorLevel}
+                              </Text>
+                            </View>
+                          ) : null}
+                        </View>
+                        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                          <Text style={{ fontSize: 11, color: palette.textMuted }}>
+                            {formatTiebaTime(sp.time)}
+                          </Text>
+                          {subModalFloor ? (
+                            <Pressable
+                              hitSlop={6}
+                              onPress={() => {
+                                const preview = sp.content
+                                  .filter((s) => s.type === 'text')
+                                  .map((s) => s.text || '')
+                                  .join('')
+                                  .slice(0, 70);
+                                openCompose({
+                                  mode: 'subreply',
+                                  quotePid: subModalFloor.pid,
+                                  replySpid: sp.spid,
+                                  replyToAuthor: sp.authorName,
+                                  quotePreview: preview,
+                                  floor: subModalFloor.floor,
+                                });
+                              }}
+                            >
+                              <Text style={{ fontSize: 11.5, fontWeight: '700', color: palette.accent }}>
+                                回复
+                              </Text>
+                            </Pressable>
+                          ) : null}
+                        </View>
                       </View>
                       <SegmentContent segments={sp.content} onImagePress={setViewerUrl} compact />
                     </View>
-                  ))}
-                </ScrollView>
-              )}
+                  )}
+                  ListEmptyComponent={
+                    !subLoading ? (
+                      <View style={{ paddingVertical: 32, alignItems: 'center' }}>
+                        <Text style={{ color: palette.textMuted, fontSize: 13 }}>
+                          暂无楼中楼回复
+                        </Text>
+                      </View>
+                    ) : undefined
+                  }
+                />
+
+                {subLoading ? (
+                  <View
+                    pointerEvents="none"
+                    style={[
+                      styles.subLoadingOverlay,
+                      { backgroundColor: palette.isDark ? 'rgba(12,16,24,0.45)' : 'rgba(255,255,255,0.55)' },
+                    ]}
+                  >
+                    <ActivityIndicator size="small" color={palette.accent} />
+                  </View>
+                ) : null}
+              </View>
 
               {subTotalPage > 1 && subModalFloor ? (
-                <View style={styles.subPagerRow}>
+                <View style={[styles.subPagerRow, { borderTopColor: palette.divider }]}>
                   <Pressable
-                    disabled={subPage <= 1}
+                    disabled={subPage <= 1 || subLoading}
                     onPress={() => openSubFloor(subModalFloor, subPage - 1)}
-                    style={[styles.subPageBtn, { opacity: subPage <= 1 ? 0.35 : 1, borderColor: palette.glassBorder }]}
+                    style={[
+                      styles.subPageBtn,
+                      {
+                        opacity: subPage <= 1 || subLoading ? 0.35 : 1,
+                        borderColor: palette.glassBorder,
+                        backgroundColor: palette.surfaceAlt,
+                      },
+                    ]}
                   >
-                    <Text style={{ color: palette.text, fontSize: 12 }}>上一页</Text>
+                    <Text style={{ color: palette.text, fontSize: 12.5, fontWeight: '600' }}>
+                      上一页
+                    </Text>
                   </Pressable>
-                  <Text style={{ color: palette.textMuted, fontSize: 12 }}>
+                  <Text style={{ color: palette.textSecondary, fontSize: 12.5, fontWeight: '700' }}>
                     {subPage} / {subTotalPage}
                   </Text>
                   <Pressable
-                    disabled={subPage >= subTotalPage}
+                    disabled={subPage >= subTotalPage || subLoading}
                     onPress={() => openSubFloor(subModalFloor, subPage + 1)}
-                    style={[styles.subPageBtn, { opacity: subPage >= subTotalPage ? 0.35 : 1, borderColor: palette.glassBorder }]}
+                    style={[
+                      styles.subPageBtn,
+                      {
+                        opacity: subPage >= subTotalPage || subLoading ? 0.35 : 1,
+                        borderColor: palette.glassBorder,
+                        backgroundColor: palette.surfaceAlt,
+                      },
+                    ]}
                   >
-                    <Text style={{ color: palette.text, fontSize: 12 }}>下一页</Text>
+                    <Text style={{ color: palette.text, fontSize: 12.5, fontWeight: '600' }}>
+                      下一页
+                    </Text>
                   </Pressable>
                 </View>
               ) : null}
             </GlassSurface>
-          </Pressable>
-        </Pressable>
+          </View>
+        </View>
       </Modal>
 
       <PageDialModal
@@ -772,6 +1064,17 @@ export default function ThreadDetailScreen() {
 
 const styles = StyleSheet.create({
   container: { flex: 1 },
+  headerTitleBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 2,
+    maxWidth: 165,
+  },
+  headerTitleText: {
+    fontSize: 17,
+    fontWeight: '700',
+    flexShrink: 1,
+  },
   headerActions: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -931,6 +1234,18 @@ const styles = StyleSheet.create({
   subItem: {
     flexDirection: 'row',
     alignItems: 'flex-start',
+    flexWrap: 'wrap',
+  },
+  subAuthorInline: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    marginRight: 2,
+  },
+  subLvBadge: {
+    paddingHorizontal: 4,
+    paddingVertical: 1,
+    borderRadius: 5,
   },
   subAuthor: {
     fontSize: 13,
@@ -940,6 +1255,32 @@ const styles = StyleSheet.create({
     fontSize: 12,
     fontWeight: '700',
     marginTop: 2,
+  },
+  floorActionRow: {
+    flexDirection: 'row',
+    justifyContent: 'flex-end',
+    marginTop: 2,
+  },
+  floorReplyBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 10,
+    paddingVertical: 4.5,
+    borderRadius: 12,
+  },
+  toastWrap: {
+    position: 'absolute',
+    left: 0,
+    right: 0,
+    alignItems: 'center',
+    zIndex: 30,
+  },
+  toastPill: {
+    paddingHorizontal: 14,
+    paddingVertical: 7,
+    borderRadius: 16,
+    borderWidth: 1,
   },
   bottomHudWrap: {
     position: 'absolute',
@@ -973,11 +1314,19 @@ const styles = StyleSheet.create({
     height: 16,
     marginHorizontal: 4,
   },
-  webReplyBtn: {
+  nativeReplyBtn: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 4,
-    paddingHorizontal: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderRadius: 16,
+  },
+  webReplyBtn: {
+    width: 32,
+    height: 30,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   swipeHintOverlay: {
     position: 'absolute',
@@ -993,38 +1342,102 @@ const styles = StyleSheet.create({
     borderRadius: 20,
     borderWidth: 1.2,
   },
-  modalBackdrop: {
+  modalRoot: {
     flex: 1,
-    backgroundColor: 'rgba(8, 16, 30, 0.45)',
     justifyContent: 'flex-end',
-    padding: 12,
+  },
+  modalDimBackdrop: {
+    position: 'absolute',
+    top: 0,
+    left: 0,
+    right: 0,
+    bottom: 0,
+    backgroundColor: 'rgba(8, 16, 30, 0.48)',
   },
   modalSheet: {
     width: '100%',
+    height: '82%',
+    paddingHorizontal: 8,
+    paddingBottom: 6,
+  },
+  modalGlassShell: {
+    flex: 1,
   },
   modalInner: {
-    padding: 16,
+    flex: 1,
+    paddingHorizontal: 16,
+    paddingTop: 8,
     gap: 10,
+  },
+  modalHandleWrap: {
+    alignItems: 'center',
+    paddingBottom: 2,
+  },
+  modalHandle: {
+    width: 38,
+    height: 4,
+    borderRadius: 2,
   },
   modalHeader: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
+    gap: 8,
+  },
+  subModalReplyPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 14,
+  },
+  subListWrap: {
+    flex: 1,
+    position: 'relative',
+  },
+  subListContent: {
+    gap: 10,
+    paddingBottom: 12,
+  },
+  subLoadingOverlay: {
+    position: 'absolute',
+    top: 0,
+    left: 0,
+    right: 0,
+    bottom: 0,
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderRadius: 12,
   },
   modalSubRow: {
-    paddingBottom: 9,
+    paddingBottom: 10,
     borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  modalSubAuthorRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: 4,
+    gap: 8,
+  },
+  modalSubAuthorLeft: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    flex: 1,
   },
   subPagerRow: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    paddingTop: 4,
+    paddingTop: 8,
+    borderTopWidth: StyleSheet.hairlineWidth,
   },
   subPageBtn: {
-    paddingHorizontal: 14,
-    paddingVertical: 6,
-    borderRadius: 12,
+    paddingHorizontal: 16,
+    paddingVertical: 7,
+    borderRadius: 14,
     borderWidth: 1,
   },
 });

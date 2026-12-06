@@ -2,13 +2,15 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import test from 'node:test';
 
-import { buildTiebaPalette, clampCardOpacity } from '../src/constants/tiebaTheme';
+import { buildTiebaPalette, clampCardOpacity, getCardShadow } from '../src/constants/tiebaTheme';
 import { md5Hex, signTiebaParams } from '../src/services/md5';
 import { createTiebaStorage, type KeyValueStorage } from '../src/services/storageCore';
 import {
   isPureTextImageThread,
+  parseCloudBookmarksPayload,
   parseContentSegments,
   parseFrsPagePayload,
+  parseHotTopicHtmlThreads,
   parseHotTopicsPayload,
   parsePbPagePayload,
   parseSubFloorPayload,
@@ -142,12 +144,14 @@ test('parsePbPagePayload & parseSubFloorPayload parse rich content, emoji, image
   assert.equal(detail.posts[0].isLz, true);
   assert.equal(detail.posts[0].content.length, 3);
   assert.equal(detail.posts[0].subPosts[0].authorName, '吧友乙');
+  assert.equal(detail.posts[0].subPosts[0].authorLevel, 7);
 
   const fl = parseSubFloorPayload({
     page: { current_page: 1, total_page: 1, total_count: 1 },
-    subpost_list: [{ id: 8001, author: { id: 202, name_show: '吧友乙' }, time: 1796550100, content: [{ type: 0, text: '展开楼中楼' }] }],
+    subpost_list: [{ id: 8001, author: { id: 202, name_show: '吧友乙', level_id: 9 }, time: 1796550100, content: [{ type: 0, text: '展开楼中楼' }] }],
   });
   assert.equal(fl.subPosts.length, 1);
+  assert.equal(fl.subPosts[0].authorLevel, 9);
   assert.equal(fl.subPosts[0].content[0].text, '展开楼中楼');
 });
 
@@ -191,4 +195,49 @@ test('helpers, cookie parsing, hot topics, blocked keywords, swipe gestures, and
   assert.deepEqual(await storage.loadBlockedKeywords(), ['引战']);
   await storage.saveCardOpacity(0.82);
   assert.equal(await storage.loadCardOpacity(), 0.82);
+  await storage.saveThemeMode('warm-dark');
+  assert.equal(await storage.loadThemeMode(), 'warm-dark');
+  await storage.saveThemeMode('warm-light');
+  assert.equal(await storage.loadThemeMode(), 'warm-light');
+});
+
+test('v1.0.1 warm themes, translucent shadow fix, cloud bookmarks, and hot topic HTML parsing', () => {
+  const warmLight = buildTiebaPalette('warm-light', 0.74);
+  assert.equal(warmLight.isWarm, true);
+  assert.equal(warmLight.isDark, false);
+  assert.equal(getCardShadow(warmLight, 'sm').elevation, 0);
+  assert.equal(getCardShadow(warmLight, 'glass').elevation, 0);
+
+  const warmDark = buildTiebaPalette('warm-dark', 0.98);
+  assert.equal(warmDark.isWarm, true);
+  assert.equal(warmDark.isDark, true);
+  assert.ok(getCardShadow(warmDark, 'md').elevation > 0);
+
+  const cloud = parseCloudBookmarksPayload({
+    store_thread: [
+      {
+        thread_id: '9876543210',
+        title: 'Steam 夏促必买神作清单',
+        forum_name: 'steam',
+        author: { name_show: '热心吧友' },
+        mark_status: 1,
+        last_pid: '555666',
+      },
+    ],
+  });
+  assert.equal(cloud.length, 1);
+  assert.equal(cloud[0].tid, '9876543210');
+  assert.equal(cloud[0].isCloud, true);
+  assert.equal(cloud[0].hasNewReply, true);
+  assert.equal(cloud[0].lastPostPid, '555666');
+
+  const hotHtml = `
+    <script>window.__STATE__={"tid":"1122334455","title":"MH370最新搜寻进展汇总","forum_name":"航空","reply_num":320,"name_show":"观察员"};</script>
+    <a href="/p/9988776655">另一篇深度分析贴吧讨论</a>
+  `;
+  const parsedHot = parseHotTopicHtmlThreads(hotHtml, '马航MH370重启搜寻');
+  assert.equal(parsedHot.length, 2);
+  assert.equal(parsedHot[0].tid, '1122334455');
+  assert.equal(parsedHot[0].forumName, '航空');
+  assert.equal(parsedHot[1].tid, '9988776655');
 });

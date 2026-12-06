@@ -136,9 +136,31 @@ export default function BarDetailScreen() {
     } else if (res === 'already') {
       setSignedHere(true);
       Alert.alert('今日已签', `今天已经在「${barInfo?.name || kw}吧」签过到啦。`);
+    } else if (res === 'ratelimit') {
+      Alert.alert('频率保护提醒', '贴吧接口提示操作频繁或需要验证，请稍后再试。');
+    } else if (res === 'auth') {
+      Alert.alert('登录状态失效', '请重新登录百度贴吧账号后再签到。');
     } else {
       Alert.alert('签到未成功', '可能需要先关注该吧或稍后再试。');
     }
+  };
+
+  const handleOpenNewThread = () => {
+    if (!session) {
+      Alert.alert('请先登录', '发新帖需要登录百度贴吧账号。', [
+        { text: '取消', style: 'cancel' },
+        { text: '去登录', onPress: () => router.push('/login') },
+      ]);
+      return;
+    }
+    router.push({
+      pathname: '/compose',
+      params: {
+        mode: 'thread',
+        kw: barInfo?.name || kw,
+        fid: barInfo?.id || '',
+      },
+    });
   };
 
   const visibleThreads = useMemo(
@@ -158,32 +180,54 @@ export default function BarDetailScreen() {
         options={{
           title: `${barInfo?.name || kw}吧`,
           headerRight: () => (
-            <Pressable
-              onPress={handleSignBar}
-              disabled={signing}
-              style={[
-                styles.headerSignBtn,
-                {
-                  backgroundColor: signedHere ? palette.surfaceAlt : palette.accent,
-                  borderColor: signedHere ? palette.glassBorder : palette.accent,
-                },
-              ]}
-            >
-              {signing ? (
-                <ActivityIndicator size="small" color={signedHere ? palette.accent : '#FFFFFF'} />
-              ) : (
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 7 }}>
+              <Pressable
+                onPress={handleOpenNewThread}
+                style={[
+                  styles.headerSignBtn,
+                  {
+                    backgroundColor: palette.accentSoft,
+                    borderColor: palette.accent,
+                  },
+                ]}
+              >
                 <Text
                   {...ANDROID_SAFE_TEXT_PROPS}
-                  style={{
-                    fontSize: 12,
-                    fontWeight: '700',
-                    color: signedHere ? palette.textSecondary : '#FFFFFF',
-                  }}
+                  style={{ fontSize: 12, fontWeight: '700', color: palette.accent }}
                 >
-                  {signedHere ? '已签' : '签到'}
+                  发帖
                 </Text>
-              )}
-            </Pressable>
+              </Pressable>
+              <Pressable
+                onPress={handleSignBar}
+                disabled={signing}
+                style={[
+                  styles.headerSignBtn,
+                  {
+                    backgroundColor: signedHere ? palette.surfaceAlt : palette.accent,
+                    borderColor: signedHere ? palette.glassBorder : palette.accent,
+                  },
+                ]}
+              >
+                {signing ? (
+                  <ActivityIndicator
+                    size="small"
+                    color={signedHere ? palette.accent : palette.accentText}
+                  />
+                ) : (
+                  <Text
+                    {...ANDROID_SAFE_TEXT_PROPS}
+                    style={{
+                      fontSize: 12,
+                      fontWeight: '700',
+                      color: signedHere ? palette.textSecondary : palette.accentText,
+                    }}
+                  >
+                    {signedHere ? '已签' : '签到'}
+                  </Text>
+                )}
+              </Pressable>
+            </View>
           ),
         }}
       />

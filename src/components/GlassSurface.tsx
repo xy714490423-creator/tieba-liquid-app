@@ -10,38 +10,49 @@ export function GlassSurface({
   contentStyle,
   borderRadius = 20,
   variant = 'card',
+  noSheen = false,
+  opaque = false,
 }: {
   children: React.ReactNode;
   style?: StyleProp<ViewStyle>;
   contentStyle?: StyleProp<ViewStyle>;
   borderRadius?: number;
   variant?: 'card' | 'floating';
+  noSheen?: boolean;
+  opaque?: boolean;
 }) {
   const { palette } = useApp();
+  const bg = opaque
+    ? palette.modalBg
+    : variant === 'floating'
+      ? palette.glassStrongBg
+      : palette.card;
   return (
     <View
       style={[
         styles.shell,
-        getCardShadow(palette, variant === 'floating' ? 'glass' : 'sm'),
+        opaque ? null : getCardShadow(palette, variant === 'floating' ? 'glass' : 'sm'),
         {
           borderRadius,
-          backgroundColor: variant === 'floating' ? palette.glassStrongBg : palette.card,
+          backgroundColor: bg,
           borderColor: palette.glassBorder,
         },
         style,
       ]}
     >
-      <View
-        pointerEvents="none"
-        style={[
-          styles.sheen,
-          {
-            backgroundColor: palette.glassSheen,
-            borderTopLeftRadius: borderRadius,
-            borderTopRightRadius: borderRadius,
-          },
-        ]}
-      />
+      {!noSheen ? (
+        <View
+          pointerEvents="none"
+          style={[
+            styles.sheen,
+            {
+              backgroundColor: palette.glassSheen,
+              borderTopLeftRadius: borderRadius,
+              borderTopRightRadius: borderRadius,
+            },
+          ]}
+        />
+      ) : null}
       <View style={contentStyle}>{children}</View>
     </View>
   );

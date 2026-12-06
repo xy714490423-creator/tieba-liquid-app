@@ -451,8 +451,14 @@ export default function RecommendFeedScreen() {
                 <Pressable
                   onPress={() =>
                     router.push({
-                      pathname: '/bar/[kw]',
-                      params: { kw: item.topicName.slice(0, 14), search: item.topicName },
+                      pathname: '/topic/[id]',
+                      params: {
+                        id: item.topicId || item.topicName,
+                        name: item.topicName,
+                        desc: item.topicDesc || '',
+                        discussNum: String(item.discussNum || 0),
+                        pic: item.topicPic || '',
+                      },
                     })
                   }
                   style={({ pressed }) => [

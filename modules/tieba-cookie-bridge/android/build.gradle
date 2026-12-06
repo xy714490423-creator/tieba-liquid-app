@@ -1,0 +1,15 @@
+plugins {
+  id 'com.android.library'
+  id 'expo-module-gradle-plugin'
+}
+
+group = 'cn.tieba.liquidglass'
+version = '1.0.1'
+
+android {
+  namespace "cn.tieba.liquidglass.cookiebridge"
+  defaultConfig {
+    versionCode 1
+    versionName '1.0.1'
+  }
+}

@@ -12,11 +12,24 @@ export const BUILTIN_WALLPAPERS: Array<{
   id: WallpaperPresetId;
   label: string;
   source: number;
+  isWarm?: boolean;
 }> = [
   { id: 'wall-glacier', label: '海风晴蓝', source: require('../../assets/images/wall-glacier.jpg') },
   { id: 'wall-starlight', label: '星夜窗畔', source: require('../../assets/images/wall-starlight.jpg') },
   { id: 'wall-cyber', label: '赛博霓虹', source: require('../../assets/images/wall-cyber.jpg') },
   { id: 'wall-cozy', label: '星空慵懒', source: require('../../assets/images/wall-cozy.jpg') },
+  {
+    id: 'wall-warm-sunset',
+    label: '落日余晖',
+    source: require('../../assets/images/wall-warm-sunset.jpg'),
+    isWarm: true,
+  },
+  {
+    id: 'wall-warm-amber',
+    label: '暖灯夜读',
+    source: require('../../assets/images/wall-warm-amber.jpg'),
+    isWarm: true,
+  },
 ];
 
 export function GlacierBackdrop() {

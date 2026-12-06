@@ -15,7 +15,6 @@ import {
   StyleSheet,
   Switch,
   Text,
-  TextInput,
   UIManager,
   View,
 } from 'react-native';
@@ -148,20 +147,22 @@ export default function ProfileScreen() {
     setAutoSignEnabled,
     signSummary,
     signingAll,
+    signProgressText,
     runSignAllBars,
     savedThreads,
+    cloudSavedThreads,
+    cloudBookmarksLoading,
+    refreshCloudBookmarks,
     toggleSavedThread,
     blockedKeywords,
-    addBlockedKeyword,
-    removeBlockedKeyword,
     isDark,
   } = useApp();
 
   const [themeExpanded, setThemeExpanded] = useState(false);
   const [savedExpanded, setSavedExpanded] = useState(false);
-  const [kwInput, setKwInput] = useState('');
 
   const signedToday = signSummary?.dayKey === getBjtDayKey();
+  const displaySavedThreads = session ? cloudSavedThreads : savedThreads;
 
   const toggleThemeSection = () => {
     LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
@@ -257,8 +258,8 @@ export default function ProfileScreen() {
             </Text>
             <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.rowSub, { color: palette.textMuted }]}>
               {signedToday && signSummary
-                ? `今日已完成（新签 ${signSummary.signed} / 已签 ${signSummary.alreadySigned}）`
-                : '每日首次进入自动为关注的贴吧节流签到'}
+                ? `今日已完成（新签 ${signSummary.signed} / 已签 ${signSummary.alreadySigned}${signSummary.stoppedReason ? ' · 已触发保护中止' : ''}）`
+                : '本机拟人随机延时（0.9–1.6秒）+ 自动跳过已签 + 风控熔断'}
             </Text>
           </View>
           <Switch
@@ -274,7 +275,13 @@ export default function ProfileScreen() {
             onPress={async () => {
               const s = await runSignAllBars(false);
               if (s) {
-                Alert.alert('全吧签到完成', `新签到 ${s.signed} 个，今日已签 ${s.alreadySigned} 个。`);
+                const detailLine = s.stoppedReason
+                  ? `\n\n保护提示：${s.stoppedReason}`
+                  : '';
+                Alert.alert(
+                  '全吧安全签到完成',
+                  `新签到 ${s.signed} 个，今日已签 ${s.alreadySigned} 个${s.skippedAlready ? `（自动跳过 ${s.skippedAlready} 个已签贴吧）` : ''}。${detailLine}`
+                );
               }
             }}
             disabled={signingAll}
@@ -289,7 +296,11 @@ export default function ProfileScreen() {
               <Ionicons name="checkmark-circle-outline" size={16} color={palette.accent} />
             )}
             <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.signWideText, { color: palette.accent }]}>
-              {signingAll ? '正在批量签到…' : signedToday ? '重新检查并补签关注贴吧' : '立即一键全吧签到'}
+              {signingAll
+                ? signProgressText || '正在拟人安全签到…'
+                : signedToday
+                  ? '重新检查并补签关注贴吧'
+                  : '立即一键安全签到'}
             </Text>
           </Pressable>
         ) : null}
@@ -310,7 +321,7 @@ export default function ProfileScreen() {
             </View>
             <View style={{ flex: 1 }}>
               <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.sectionTitle, { color: palette.text }]}>
-                主题模式与冰蓝壁纸
+                主题模式与护眼壁纸
               </Text>
               <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.rowSub, { color: palette.textMuted }]} numberOfLines={1}>
                 {currentWallpaperLabel} · 不透明度 {Math.round(cardOpacity * 100)}%
@@ -335,8 +346,10 @@ export default function ProfileScreen() {
               {(
                 [
                   { id: 'system', label: '跟随系统', icon: 'phone-portrait-outline' },
-                  { id: 'light', label: '浅色冰蓝', icon: 'sunny-outline' },
+                  { id: 'light', label: '浅色冰蓝', icon: 'snow-outline' },
                   { id: 'dark', label: '深海夜间', icon: 'moon-outline' },
+                  { id: 'warm-light', label: '暖阳护眼', icon: 'sunny-outline' },
+                  { id: 'warm-dark', label: '琥珀夜读', icon: 'flame-outline' },
                 ] as const
               ).map((m) => {
                 const active = themeMode === m.id;
@@ -355,13 +368,13 @@ export default function ProfileScreen() {
                     <Ionicons
                       name={m.icon}
                       size={14}
-                      color={active ? '#FFFFFF' : palette.textSecondary}
+                      color={active ? palette.accentText : palette.textSecondary}
                     />
                     <Text
                       {...ANDROID_SAFE_TEXT_PROPS}
                       style={[
                         styles.themeChipText,
-                        { color: active ? '#FFFFFF' : palette.textSecondary },
+                        { color: active ? palette.accentText : palette.textSecondary },
                       ]}
                     >
                       {m.label}
@@ -483,7 +496,7 @@ export default function ProfileScreen() {
         ) : null}
       </View>
 
-      {/* Local Saved Threads Card */}
+      {/* Cloud + Local Bookmarks Card */}
       <View
         style={[
           styles.card,
@@ -495,19 +508,30 @@ export default function ProfileScreen() {
           onPress={() => {
             LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
             setSavedExpanded((v) => !v);
+            if (!savedExpanded && session) {
+              refreshCloudBookmarks().catch(() => undefined);
+            }
           }}
           style={styles.collapseHeader}
         >
           <View style={styles.collapseLeft}>
             <View style={[styles.iconBadge, { backgroundColor: palette.goldSoft }]}>
-              <Ionicons name="bookmark-outline" size={18} color={palette.gold} />
+              <Ionicons
+                name={session ? 'cloud-done-outline' : 'bookmark-outline'}
+                size={18}
+                color={palette.gold}
+              />
             </View>
             <View style={{ flex: 1 }}>
               <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.sectionTitle, { color: palette.text }]}>
-                本地收藏的好帖 ({savedThreads.length})
+                {session
+                  ? `贴吧云端收藏 (${cloudSavedThreads.length})`
+                  : `本地收藏的好帖 (${savedThreads.length})`}
               </Text>
               <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.rowSub, { color: palette.textMuted }]}>
-                看帖页右上角点星标收藏，零风控本地永久保存
+                {session
+                  ? '已同步百度贴吧官方账号收藏，看帖页点书签双向同步'
+                  : '未登录时保存在本机，登录百度账号后自动同步云端收藏'}
               </Text>
             </View>
           </View>
@@ -520,12 +544,31 @@ export default function ProfileScreen() {
 
         {savedExpanded ? (
           <View style={{ gap: 8, marginTop: 6 }}>
-            {savedThreads.length === 0 ? (
+            {session ? (
+              <View style={{ flexDirection: 'row', justifyContent: 'flex-end' }}>
+                <Pressable
+                  disabled={cloudBookmarksLoading}
+                  onPress={() => refreshCloudBookmarks()}
+                  style={[styles.uploadBtn, { borderColor: palette.accent, backgroundColor: palette.accentSoft }]}
+                >
+                  {cloudBookmarksLoading ? (
+                    <ActivityIndicator size="small" color={palette.accent} />
+                  ) : (
+                    <Ionicons name="refresh-outline" size={13} color={palette.accent} />
+                  )}
+                  <Text style={{ fontSize: 11.5, fontWeight: '700', color: palette.accent }}>
+                    同步云端
+                  </Text>
+                </Pressable>
+              </View>
+            ) : null}
+
+            {displaySavedThreads.length === 0 ? (
               <Text style={{ color: palette.textMuted, fontSize: 12.5, textAlign: 'center', paddingVertical: 8 }}>
-                还没有收藏帖子
+                {cloudBookmarksLoading ? '正在同步云端收藏…' : '还没有收藏帖子'}
               </Text>
             ) : (
-              savedThreads.map((s) => (
+              displaySavedThreads.map((s) => (
                 <Pressable
                   key={s.tid}
                   onPress={() =>
@@ -537,11 +580,25 @@ export default function ProfileScreen() {
                   style={[styles.savedRow, { backgroundColor: palette.surfaceAlt }]}
                 >
                   <View style={{ flex: 1, gap: 2 }}>
-                    <Text {...ANDROID_SAFE_TEXT_PROPS} style={{ color: palette.text, fontSize: 13.5, fontWeight: '500' }} numberOfLines={2}>
-                      {s.title}
-                    </Text>
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                      <Text
+                        {...ANDROID_SAFE_TEXT_PROPS}
+                        style={{ color: palette.text, fontSize: 13.5, fontWeight: '500', flex: 1 }}
+                        numberOfLines={2}
+                      >
+                        {s.title}
+                      </Text>
+                      {s.hasNewReply ? (
+                        <View style={{ backgroundColor: palette.badgeTopSoft, paddingHorizontal: 6, paddingVertical: 1.5, borderRadius: 6 }}>
+                          <Text style={{ fontSize: 10, fontWeight: '700', color: palette.badgeTop }}>
+                            有更新
+                          </Text>
+                        </View>
+                      ) : null}
+                    </View>
                     <Text style={{ color: palette.textMuted, fontSize: 11 }}>
                       {s.forumName}吧 · {s.authorName}
+                      {s.isCloud ? ' · 云端' : ' · 本地'}
                     </Text>
                   </View>
                   <Pressable onPress={() => toggleSavedThread(s)} hitSlop={8}>
@@ -550,82 +607,93 @@ export default function ProfileScreen() {
                 </Pressable>
               ))
             )}
+
+            {session && savedThreads.length > 0 ? (
+              <View style={{ marginTop: 6, gap: 6 }}>
+                <Text style={{ fontSize: 11.5, fontWeight: '700', color: palette.textMuted }}>
+                  游客期本地暂存 ({savedThreads.length})
+                </Text>
+                {savedThreads.map((s) => (
+                  <Pressable
+                    key={`local_${s.tid}`}
+                    onPress={() =>
+                      router.push({
+                        pathname: '/thread/[tid]',
+                        params: { tid: s.tid, title: s.title, kw: s.forumName },
+                      })
+                    }
+                    style={[styles.savedRow, { backgroundColor: palette.surfaceAlt }]}
+                  >
+                    <View style={{ flex: 1, gap: 2 }}>
+                      <Text {...ANDROID_SAFE_TEXT_PROPS} style={{ color: palette.text, fontSize: 13 }} numberOfLines={1}>
+                        {s.title}
+                      </Text>
+                      <Text style={{ color: palette.textMuted, fontSize: 11 }}>
+                        {s.forumName}吧 · 本地保存
+                      </Text>
+                    </View>
+                  </Pressable>
+                ))}
+              </View>
+            ) : null}
           </View>
         ) : null}
       </View>
 
-      {/* Keyword Filter (Pure Reading Shield) */}
-      <View
+      {/* Keyword Filter — Navigates to Dedicated Full-Screen /keywords Manager */}
+      <Pressable
+        onPress={() => router.push('/keywords')}
         style={[
           styles.card,
           getCardShadow(palette, 'sm'),
           { backgroundColor: palette.card, borderColor: palette.glassBorder },
         ]}
       >
-        <View style={styles.collapseLeft}>
-          <View style={[styles.iconBadge, { backgroundColor: palette.cyanSoft }]}>
-            <Ionicons name="shield-checkmark-outline" size={18} color={palette.cyan} />
+        <View style={styles.collapseHeader}>
+          <View style={styles.collapseLeft}>
+            <View style={[styles.iconBadge, { backgroundColor: palette.cyanSoft }]}>
+              <Ionicons name="shield-checkmark-outline" size={18} color={palette.cyan} />
+            </View>
+            <View style={{ flex: 1 }}>
+              <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.sectionTitle, { color: palette.text }]}>
+                纯净关键词屏蔽 ({blockedKeywords.length})
+              </Text>
+              <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.rowSub, { color: palette.textMuted }]}>
+                点此打开独立管理页添加/管理屏蔽词，不被输入法遮挡
+              </Text>
+            </View>
           </View>
-          <View style={{ flex: 1 }}>
-            <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.sectionTitle, { color: palette.text }]}>
-              纯净关键词屏蔽
+          <View style={[styles.expandBadge, { backgroundColor: palette.surfaceAlt, borderColor: palette.glassBorder }]}>
+            <Text style={{ fontSize: 11.5, fontWeight: '700', color: palette.textSecondary }}>
+              管理
             </Text>
-            <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.rowSub, { color: palette.textMuted }]}>
-              自动隐藏标题或摘要中包含以下关键词的帖子
-            </Text>
+            <Ionicons name="chevron-forward" size={14} color={palette.textSecondary} />
           </View>
-        </View>
-
-        <View style={styles.kwInputRow}>
-          <TextInput
-            value={kwInput}
-            onChangeText={setKwInput}
-            placeholder="输入想屏蔽的词（如：引战、推广…）"
-            placeholderTextColor={palette.textMuted}
-            onSubmitEditing={() => {
-              if (kwInput.trim()) {
-                addBlockedKeyword(kwInput.trim());
-                setKwInput('');
-              }
-            }}
-            style={[
-              styles.kwInput,
-              { backgroundColor: palette.surfaceAlt, borderColor: palette.glassBorder, color: palette.text },
-            ]}
-          />
-          <Pressable
-            onPress={() => {
-              if (kwInput.trim()) {
-                addBlockedKeyword(kwInput.trim());
-                setKwInput('');
-              }
-            }}
-            style={[styles.primaryBtn, { backgroundColor: palette.accent }]}
-          >
-            <Text style={{ color: '#FFFFFF', fontSize: 12.5, fontWeight: '700' }}>添加</Text>
-          </Pressable>
         </View>
 
         {blockedKeywords.length > 0 ? (
           <View style={styles.kwWrap}>
-            {blockedKeywords.map((kw) => (
-              <Pressable
+            {blockedKeywords.slice(0, 6).map((kw) => (
+              <View
                 key={kw}
-                onPress={() => removeBlockedKeyword(kw)}
                 style={[styles.kwTag, { backgroundColor: palette.surfaceAlt, borderColor: palette.glassBorder }]}
               >
                 <Text style={{ fontSize: 12, color: palette.textSecondary }}>{kw}</Text>
-                <Ionicons name="close" size={13} color={palette.textMuted} />
-              </Pressable>
+              </View>
             ))}
+            {blockedKeywords.length > 6 ? (
+              <Text style={{ fontSize: 12, color: palette.textMuted, alignSelf: 'center' }}>
+                +{blockedKeywords.length - 6}
+              </Text>
+            ) : null}
           </View>
         ) : null}
-      </View>
+      </Pressable>
 
       {/* About Footer */}
       <View style={styles.footerInfo}>
         <Text style={{ fontSize: 12, color: palette.textMuted }}>
-          百度贴吧纯净版 · Liquid Glass v1.0.0（稳妥纯看帖 & 无短视频架构）
+          百度贴吧纯净版 · Liquid Glass v1.0.1（护眼双色系 & 纯图文无短视频）
         </Text>
       </View>
     </ScrollView>
@@ -747,14 +815,17 @@ const styles = StyleSheet.create({
   },
   themeRow: {
     flexDirection: 'row',
+    flexWrap: 'wrap',
     gap: 8,
   },
   themeChip: {
-    flex: 1,
+    minWidth: '30%',
+    flexGrow: 1,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
     gap: 4,
+    paddingHorizontal: 10,
     paddingVertical: 9,
     borderRadius: 12,
     borderWidth: 1,

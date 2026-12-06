@@ -62,6 +62,7 @@ export interface TiebaSubPost {
   authorId: string;
   authorName: string;
   authorAvatar?: string;
+  authorLevel?: number;
   content: TiebaContentSegment[];
   time: number;
 }
@@ -134,6 +135,9 @@ export interface TiebaSavedThread {
   authorName: string;
   previewImage?: string;
   savedAt: number;
+  isCloud?: boolean;
+  hasNewReply?: boolean;
+  lastPostPid?: string;
 }
 
 export interface TiebaSignSummary {
@@ -141,8 +145,10 @@ export interface TiebaSignSummary {
   signed: number;
   alreadySigned: number;
   failed: number;
+  skippedAlready?: number;
+  stoppedReason?: string;
   dayKey: string;
   updatedAt: number;
 }
 
-export type ThemeMode = 'system' | 'light' | 'dark';
+export type ThemeMode = 'system' | 'light' | 'dark' | 'warm-light' | 'warm-dark';

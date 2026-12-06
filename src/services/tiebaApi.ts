@@ -5,6 +5,7 @@ import type {
   TiebaHotTopic,
   TiebaMessageItem,
   TiebaPostFloor,
+  TiebaSavedThread,
   TiebaSession,
   TiebaSignSummary,
   TiebaSubPost,
@@ -22,12 +23,17 @@ const TIEBA_UA = `bdtb for Android ${TIEBA_CLIENT_VERSION}`;
 export class TiebaApiError extends Error {
   readonly code?: string;
   readonly isAuthError: boolean;
+  readonly needsWebVerify: boolean;
 
-  constructor(message: string, options?: { code?: string; isAuthError?: boolean }) {
+  constructor(
+    message: string,
+    options?: { code?: string; isAuthError?: boolean; needsWebVerify?: boolean }
+  ) {
     super(message);
     this.name = 'TiebaApiError';
     this.code = options?.code;
     this.isAuthError = Boolean(options?.isAuthError);
+    this.needsWebVerify = Boolean(options?.needsWebVerify);
   }
 }
 
@@ -288,6 +294,7 @@ export function parsePbPagePayload(payload: Record<string, unknown>, fallbackTid
       const subInline = asObj(sub.author) as RawUserRecord;
       const subUid = String(sub.author_id || subInline.id || '0');
       const subU = userMap.get(subUid);
+      const subLevelRaw = subInline.level_id ?? subU?.level_id;
       return {
         spid: String(sub.id || ''),
         authorId: subUid,
@@ -299,6 +306,7 @@ export function parsePbPagePayload(payload: Record<string, unknown>, fallbackTid
             `吧友 ${subUid.slice(-4)}`
         ),
         authorAvatar: resolvePortraitUrl(String(subInline.portrait || subU?.portrait || '')),
+        authorLevel: subLevelRaw !== undefined ? Number(subLevelRaw) || undefined : undefined,
         content: parseContentSegments(sub.content),
         time: Number(sub.time || 0) || 0,
       };
@@ -358,6 +366,7 @@ export function parseSubFloorPayload(payload: Record<string, unknown>): {
       authorId: uid,
       authorName: String(a.name_show || a.name || `吧友 ${uid.slice(-4)}`),
       authorAvatar: resolvePortraitUrl(String(a.portrait || '')),
+      authorLevel: a.level_id !== undefined ? Number(a.level_id) || undefined : undefined,
       content: parseContentSegments(sub.content),
       time: Number(sub.time || 0) || 0,
     };
@@ -368,6 +377,126 @@ export function parseSubFloorPayload(payload: Record<string, unknown>): {
     totalPage: Math.max(1, Number(p.total_page || 1) || 1),
     totalCount: Number(p.total_count || subPosts.length) || 0,
   };
+}
+
+export function parseCloudBookmarksPayload(payload: Record<string, unknown>): TiebaSavedThread[] {
+  const rawList = asArr<Record<string, unknown>>(payload.store_thread);
+  return rawList
+    .filter((item) => item && (item.thread_id || item.tid))
+    .map((item) => {
+      const tid = String(item.thread_id || item.tid || '');
+      const media = asArr<Record<string, unknown>>(item.media);
+      const firstPic = media.find((m) => Number(m?.type) === 3);
+      const previewImage =
+        upgradeHttps(
+          String(
+            firstPic?.src_pic ||
+              firstPic?.big_pic ||
+              item.media_pic ||
+              ''
+          )
+        ) || undefined;
+      const authorObj = asObj(item.author);
+      return {
+        tid,
+        title: String(item.title || '无标题').trim() || '无标题',
+        forumName: String(item.forum_name || item.fname || '贴吧'),
+        authorName: String(
+          authorObj.name_show || authorObj.name || item.author_name || '吧友'
+        ),
+        previewImage,
+        savedAt: (Number(item.last_time || item.create_time || 0) || Math.floor(Date.now() / 1000)) * 1000,
+        isCloud: true,
+        hasNewReply: Number(item.mark_status || 0) === 1 || Number(item.count || 0) > 0,
+        lastPostPid: String(item.last_pid || item.max_pid || item.mark_pid || ''),
+      };
+    });
+}
+
+function decodeHtmlText(raw: string): string {
+  return raw
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/<[^>]+>/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function parseHotTopicHtmlThreads(html: string, topicName: string): TiebaThreadItem[] {
+  const items: TiebaThreadItem[] = [];
+  const seen = new Set<string>();
+  if (!html) return items;
+
+  // 1. Try structured JSON thread blocks embedded in Tieba's hot topic page
+  const threadRegex =
+    /"tid"\s*:\s*"?(\d{6,14})"?[\s\S]{0,600}?"title"\s*:\s*"([^"]{2,180})"/g;
+  let m: RegExpExecArray | null;
+  while ((m = threadRegex.exec(html)) !== null && items.length < 30) {
+    const tid = m[1];
+    if (seen.has(tid)) continue;
+    const rawTitle = m[2].replace(/\\u([0-9a-fA-F]{4})/g, (_, h) =>
+      String.fromCharCode(parseInt(h, 16))
+    );
+    const title = decodeHtmlText(rawTitle.replace(/\\\//g, '/'));
+    if (!title || title.length < 2) continue;
+    seen.add(tid);
+    const snippet = html.slice(Math.max(0, m.index - 200), Math.min(html.length, m.index + 800));
+    const fnameMatch = snippet.match(/"(?:forum_name|fname)"\s*:\s*"([^"]{1,40})"/);
+    const fname = fnameMatch
+      ? fnameMatch[1].replace(/\\u([0-9a-fA-F]{4})/g, (_, h) =>
+          String.fromCharCode(parseInt(h, 16))
+        )
+      : topicName;
+    const replyMatch = snippet.match(/"reply_num"\s*:\s*"?(\d+)"?/);
+    const authorMatch = snippet.match(/"(?:name_show|author_name)"\s*:\s*"([^"]{1,40})"/);
+    const author = authorMatch
+      ? authorMatch[1].replace(/\\u([0-9a-fA-F]{4})/g, (_, h) =>
+          String.fromCharCode(parseInt(h, 16))
+        )
+      : '热议吧友';
+    items.push({
+      tid,
+      forumName: fname,
+      title,
+      authorId: '0',
+      authorName: author,
+      replyNum: replyMatch ? Number(replyMatch[1]) || 0 : 0,
+      agreeNum: 0,
+      createTime: 0,
+      lastTime: 0,
+      previewImages: [],
+      totalImageCount: 0,
+    });
+  }
+
+  // 2. Fallback: extract curated /p/<tid> anchor links from HTML markup
+  const anchorRegex =
+    /<a[^>]+href=["'](?:https?:\/\/tieba\.baidu\.com)?\/p\/(\d{6,14})[^"']*["'][^>]*>([\s\S]{2,260}?)<\/a>/gi;
+  while ((m = anchorRegex.exec(html)) !== null && items.length < 35) {
+    const tid = m[1];
+    if (seen.has(tid)) continue;
+    const title = decodeHtmlText(m[2]);
+    if (!title || title.length < 4 || /^\d+$/.test(title)) continue;
+    seen.add(tid);
+    items.push({
+      tid,
+      forumName: topicName,
+      title,
+      authorId: '0',
+      authorName: '热议吧友',
+      replyNum: 0,
+      agreeNum: 0,
+      createTime: 0,
+      lastTime: 0,
+      previewImages: [],
+      totalImageCount: 0,
+    });
+  }
+
+  return items;
 }
 
 export function parseHotTopicsPayload(payload: Record<string, unknown>): TiebaHotTopic[] {
@@ -441,7 +570,14 @@ async function postTiebaClient(
   if (errCode !== '0' && errCode !== '') {
     const errMsg = String(parsed.error_msg || `贴吧接口错误 (${errCode})`);
     const isAuthError = errCode === '1' || errCode === '6' || errMsg.includes('登录');
-    throw new TiebaApiError(errMsg, { code: errCode, isAuthError });
+    const needsWebVerify =
+      errCode === '5' ||
+      errCode === '220034' ||
+      errCode === '230308' ||
+      errCode === '340011' ||
+      /验证|滑块|安全|频繁|vcode/i.test(errMsg) ||
+      Boolean(asObj(parsed.info).need_vcode);
+    throw new TiebaApiError(errMsg, { code: errCode, isAuthError, needsWebVerify });
   }
   return parsed;
 }
@@ -579,6 +715,88 @@ export const tiebaApi = {
     return parseHotTopicsPayload(json);
   },
 
+  async fetchHotTopicThreads(params: {
+    topicId?: string;
+    topicName: string;
+    page?: number;
+    session?: TiebaSession | null;
+  }): Promise<TiebaThreadItem[]> {
+    const page = params.page || 1;
+    const seen = new Set<string>();
+    const merged: TiebaThreadItem[] = [];
+
+    const pushUnique = (list: TiebaThreadItem[]) => {
+      for (const item of list) {
+        if (item.tid && !seen.has(item.tid)) {
+          seen.add(item.tid);
+          merged.push(item);
+        }
+      }
+    };
+
+    // 1. On page 1, pull official curated threads from Tieba's hot topic page HTML
+    const tasks: Promise<TiebaThreadItem[]>[] = [];
+    if (page === 1 && (params.topicId || params.topicName)) {
+      const qs = new URLSearchParams();
+      if (params.topicId) qs.set('topic_id', params.topicId);
+      if (params.topicName) qs.set('topic_name', params.topicName);
+      tasks.push(
+        fetch(`${TIEBA_WEB_BASE}/hottopic/browse/hottopic?${qs.toString()}`, {
+          headers: {
+            'User-Agent':
+              'Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Mobile Safari/537.36',
+            'Cache-Control': 'no-cache',
+          },
+          cache: 'no-store',
+        })
+          .then((r) => (r.ok ? r.text() : ''))
+          .then((html) => parseHotTopicHtmlThreads(html, params.topicName))
+          .catch(() => [])
+      );
+    }
+
+    // 2. Global Tieba search across all bars (without kw) so every hot topic returns rich real threads
+    tasks.push(
+      postTiebaClient(
+        '/c/s/searchpost',
+        {
+          word: params.topicName.trim(),
+          pn: page,
+          rn: 20,
+          only_thread: 1,
+          sm: 1,
+        },
+        params.session
+      )
+        .then((payload) => {
+          const list = asArr<Record<string, unknown>>(payload.post_list);
+          return list
+            .filter((r) => r && r.tid && r.title)
+            .map((r) => ({
+              tid: String(r.tid),
+              forumName: String(r.fname || '贴吧热议'),
+              title: String(r.title || '无标题').replace(/<\/?em>/gi, '').trim(),
+              abstractText: String(r.content || '').replace(/<\/?em>/gi, '').trim() || undefined,
+              authorId: '0',
+              authorName: String(asObj(r.author).name_show || asObj(r.author).name || '吧友'),
+              replyNum: Number(r.reply_num || 0) || 0,
+              agreeNum: 0,
+              createTime: Number(r.time || 0) || 0,
+              lastTime: Number(r.time || 0) || 0,
+              previewImages: [],
+              totalImageCount: 0,
+            }));
+        })
+        .catch(() => [])
+    );
+
+    const results = await Promise.all(tasks);
+    for (const batch of results) {
+      pushUnique(batch);
+    }
+    return merged;
+  },
+
   async searchBars(keyword: string): Promise<TiebaBarInfo[]> {
     const q = keyword.trim();
     if (!q) return [];
@@ -693,6 +911,7 @@ export const tiebaApi = {
           levelName: String(f.level_name || '').trim() || undefined,
           curScore: Number(f.cur_score || 0) || 0,
           isLiked: true,
+          isSigned: Number(f.is_sign || 0) === 1,
         });
       }
       if (Number(payload.has_more || 0) !== 1) break;
@@ -717,7 +936,7 @@ export const tiebaApi = {
     session: TiebaSession,
     kw: string,
     tbs?: string
-  ): Promise<'signed' | 'already' | 'failed'> {
+  ): Promise<'signed' | 'already' | 'ratelimit' | 'auth' | 'failed'> {
     try {
       const resolvedTbs = tbs || (await tiebaApi.fetchTbs(session));
       await postTiebaClient(
@@ -727,8 +946,22 @@ export const tiebaApi = {
       );
       return 'signed';
     } catch (err) {
-      if (err instanceof TiebaApiError && (err.code === '160002' || err.message.includes('已经签过'))) {
-        return 'already';
+      if (err instanceof TiebaApiError) {
+        if (err.code === '160002' || err.message.includes('已经签过')) {
+          return 'already';
+        }
+        if (err.isAuthError) {
+          return 'auth';
+        }
+        if (
+          err.needsWebVerify ||
+          err.code === '340011' ||
+          err.code === '160004' ||
+          err.code === '110002' ||
+          /频繁|过快|验证|限制/.test(err.message)
+        ) {
+          return 'ratelimit';
+        }
       }
       return 'failed';
     }
@@ -743,28 +976,208 @@ export const tiebaApi = {
     let signed = 0;
     let alreadySigned = 0;
     let failed = 0;
-    const targets = bars.slice(0, 60); // Gentle cap per batch to avoid rate-limit spikes
+    let skippedAlready = 0;
+    let consecutiveFails = 0;
+    let stoppedReason: string | undefined;
 
-    for (let i = 0; i < targets.length; i++) {
-      const b = targets[i];
-      onProgress?.(i + 1, targets.length, b.name);
+    const batch = bars.slice(0, 60);
+    const pending: TiebaBarInfo[] = [];
+    for (const b of batch) {
+      if (b.isSigned) {
+        skippedAlready++;
+        alreadySigned++;
+      } else {
+        pending.push(b);
+      }
+    }
+
+    for (let i = 0; i < pending.length; i++) {
+      const b = pending[i];
+      onProgress?.(i + 1, pending.length, b.name);
       const outcome = await tiebaApi.signBar(session, b.name, tbs);
-      if (outcome === 'signed') signed++;
-      else if (outcome === 'already') alreadySigned++;
-      else failed++;
-      if (i + 1 < targets.length) {
-        await new Promise((r) => setTimeout(r, 380));
+      if (outcome === 'signed') {
+        signed++;
+        consecutiveFails = 0;
+      } else if (outcome === 'already') {
+        alreadySigned++;
+        consecutiveFails = 0;
+      } else if (outcome === 'auth') {
+        failed++;
+        stoppedReason = '登录凭证已失效，已自动停止签到以保护账号';
+        break;
+      } else if (outcome === 'ratelimit') {
+        failed++;
+        stoppedReason = '检测到贴吧频率限制/验证提示，已自动熔断停止';
+        break;
+      } else {
+        failed++;
+        consecutiveFails++;
+        if (consecutiveFails >= 3) {
+          stoppedReason = '连续失败 3 次，已自动停止剩余签到以防风控';
+          break;
+        }
+      }
+
+      if (i + 1 < pending.length) {
+        // Human-like randomized 900–1600ms delay between sequential signs
+        const delayMs = 900 + Math.floor(Math.random() * 700);
+        await new Promise((r) => setTimeout(r, delayMs));
       }
     }
 
     return {
-      total: targets.length,
+      total: batch.length,
       signed,
       alreadySigned,
       failed,
+      skippedAlready,
+      stoppedReason,
       dayKey: getBjtDayKey(),
       updatedAt: Date.now(),
     };
+  },
+
+  async fetchCloudBookmarks(
+    session: TiebaSession,
+    offset = 0,
+    rn = 30
+  ): Promise<TiebaSavedThread[]> {
+    const payload = await postTiebaClient(
+      '/c/f/post/threadstore',
+      {
+        offset,
+        rn,
+        user_id: session.uid || '',
+      },
+      session
+    );
+    return parseCloudBookmarksPayload(payload);
+  },
+
+  async addCloudBookmark(session: TiebaSession, tid: string, pid = '0'): Promise<void> {
+    const tbs = await tiebaApi.fetchTbs(session);
+    await postTiebaClient(
+      '/c/c/post/addstore',
+      {
+        tbs,
+        data: JSON.stringify([{ tid, pid: pid || '0', status: 1 }]),
+      },
+      session
+    );
+  },
+
+  async removeCloudBookmark(session: TiebaSession, tid: string): Promise<void> {
+    const tbs = await tiebaApi.fetchTbs(session);
+    await postTiebaClient(
+      '/c/c/post/rmstore',
+      {
+        tbs,
+        tid,
+      },
+      session
+    );
+  },
+
+  async resolveForumId(kw: string, session?: TiebaSession | null): Promise<string> {
+    const res = await postTiebaClient(
+      '/c/f/frs/page',
+      { kw, pn: 1, rn: 1, sort_type: 0 },
+      session
+    );
+    return String(asObj(res.forum).id || '');
+  },
+
+  async createThread(params: {
+    session: TiebaSession;
+    kw: string;
+    fid?: string;
+    title: string;
+    content: string;
+  }): Promise<{ tid?: string }> {
+    const tbs = await tiebaApi.fetchTbs(params.session);
+    const fid = params.fid || (await tiebaApi.resolveForumId(params.kw, params.session));
+    if (!fid) {
+      throw new TiebaApiError(`未找到「${params.kw}吧」信息，请重试`);
+    }
+    const payload = await postTiebaClient(
+      '/c/c/thread/add',
+      {
+        anonymous: 1,
+        can_no_forum: 0,
+        content: params.content,
+        fid,
+        from: 'tieba',
+        is_feedback: 0,
+        is_ntitle: 0,
+        kw: params.kw,
+        tbs,
+        title: params.title,
+        vcode_tag: 12,
+      },
+      params.session
+    );
+    return { tid: payload.tid ? String(payload.tid) : undefined };
+  },
+
+  async replyToThread(params: {
+    session: TiebaSession;
+    kw: string;
+    fid?: string;
+    tid: string;
+    content: string;
+  }): Promise<{ pid?: string }> {
+    const tbs = await tiebaApi.fetchTbs(params.session);
+    const fid = params.fid || (await tiebaApi.resolveForumId(params.kw, params.session));
+    const payload = await postTiebaClient(
+      '/c/c/post/add',
+      {
+        anonymous: 1,
+        content: params.content,
+        fid,
+        is_ad: 0,
+        kw: params.kw,
+        tbs,
+        tid: params.tid,
+        vcode_tag: 12,
+      },
+      params.session
+    );
+    return { pid: payload.pid ? String(payload.pid) : undefined };
+  },
+
+  async replyToSubFloor(params: {
+    session: TiebaSession;
+    kw: string;
+    fid?: string;
+    tid: string;
+    quotePid: string;
+    replySpid?: string;
+    replyToAuthor?: string;
+    content: string;
+  }): Promise<{ pid?: string }> {
+    const tbs = await tiebaApi.fetchTbs(params.session);
+    const fid = params.fid || (await tiebaApi.resolveForumId(params.kw, params.session));
+    const bodyText =
+      params.replyToAuthor && !params.content.startsWith('回复 ')
+        ? `回复 ${params.replyToAuthor} :${params.content}`
+        : params.content;
+    const payload = await postTiebaClient(
+      '/c/c/post/add',
+      {
+        anonymous: 1,
+        content: bodyText,
+        fid,
+        is_ad: 0,
+        kw: params.kw,
+        quote_id: params.quotePid,
+        repostid: params.replySpid || params.quotePid,
+        tbs,
+        tid: params.tid,
+        vcode_tag: 12,
+      },
+      params.session
+    );
+    return { pid: payload.pid ? String(payload.pid) : undefined };
   },
 
   async fetchMessages(

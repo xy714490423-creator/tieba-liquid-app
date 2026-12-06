@@ -98,9 +98,7 @@ function GlacierGlassTabBar({
           style={[
             styles.blurTint,
             {
-              backgroundColor: isDark
-                ? 'rgba(14, 24, 42, 0.44)'
-                : 'rgba(238, 247, 255, 0.48)',
+              backgroundColor: palette.dockBlurTint,
             },
           ]}
         />
@@ -225,7 +223,7 @@ export default function TabsLayout() {
         <Tabs
           tabBar={(props) => <TabBarBridge barProps={props} onSync={setBarProps} />}
           screenOptions={{
-            animation: 'shift',
+            animation: 'none',
             sceneStyle: { backgroundColor: 'transparent' },
             headerStyle: { backgroundColor: palette.surface },
             headerTintColor: palette.text,

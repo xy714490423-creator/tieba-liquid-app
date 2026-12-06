@@ -56,7 +56,13 @@ export function createTiebaStorage(kv: KeyValueStorage) {
 
     async loadThemeMode(): Promise<ThemeMode> {
       const v = await kv.getItem(KEYS.THEME);
-      return v === 'light' || v === 'dark' || v === 'system' ? v : 'system';
+      return v === 'light' ||
+        v === 'dark' ||
+        v === 'system' ||
+        v === 'warm-light' ||
+        v === 'warm-dark'
+        ? v
+        : 'system';
     },
     async saveThemeMode(mode: ThemeMode): Promise<void> {
       await kv.setItem(KEYS.THEME, mode);

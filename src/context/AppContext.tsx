@@ -15,6 +15,7 @@ import {
   DEFAULT_BACKGROUND_PREF,
   DEFAULT_CARD_OPACITY,
   type BackgroundPreference,
+  type ResolvedThemeTone,
   type TiebaPalette,
 } from '@/constants/tiebaTheme';
 import { tiebaStorage } from '@/services/storage';
@@ -28,12 +29,15 @@ import type {
   TiebaSession,
   TiebaSignSummary,
 } from '@/types/tieba';
+import { clearNativeCookies } from '../../modules/tieba-cookie-bridge';
 
 interface AppContextValue {
   isHydrated: boolean;
   session: TiebaSession | null;
   themeMode: ThemeMode;
+  themeTone: ResolvedThemeTone;
   isDark: boolean;
+  isWarm: boolean;
   palette: TiebaPalette;
   backgroundPref: BackgroundPreference;
   cardOpacity: number;
@@ -45,6 +49,8 @@ interface AppContextValue {
   visitedBars: TiebaBarInfo[];
   history: TiebaHistoryItem[];
   savedThreads: TiebaSavedThread[];
+  cloudSavedThreads: TiebaSavedThread[];
+  cloudBookmarksLoading: boolean;
   blockedKeywords: string[];
   msgReadTs: number;
   unreadMsgCount: number;
@@ -55,13 +61,16 @@ interface AppContextValue {
   setCardOpacity: (opacity: number, persist?: boolean) => void;
   setAutoSignEnabled: (enabled: boolean) => Promise<void>;
   refreshFollowedBars: () => Promise<TiebaBarInfo[]>;
+  refreshCloudBookmarks: () => Promise<TiebaSavedThread[]>;
   runSignAllBars: (silent?: boolean) => Promise<TiebaSignSummary | null>;
   recordVisitedBar: (bar: TiebaBarInfo) => Promise<void>;
   clearVisitedBars: () => Promise<void>;
   recordHistory: (item: TiebaHistoryItem) => Promise<void>;
   removeHistory: (tid: string) => Promise<void>;
   clearHistory: () => Promise<void>;
-  toggleSavedThread: (item: TiebaSavedThread) => Promise<boolean>;
+  toggleSavedThread: (
+    item: TiebaSavedThread
+  ) => Promise<{ saved: boolean; syncedCloud: boolean; error?: string }>;
   isThreadSaved: (tid: string) => boolean;
   addBlockedKeyword: (kw: string) => Promise<void>;
   removeBlockedKeyword: (kw: string) => Promise<void>;
@@ -87,6 +96,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [visitedBars, setVisitedBars] = useState<TiebaBarInfo[]>([]);
   const [history, setHistory] = useState<TiebaHistoryItem[]>([]);
   const [savedThreads, setSavedThreads] = useState<TiebaSavedThread[]>([]);
+  const [cloudSavedThreads, setCloudSavedThreads] = useState<TiebaSavedThread[]>([]);
+  const [cloudBookmarksLoading, setCloudBookmarksLoading] = useState(false);
   const [blockedKeywords, setBlockedKeywords] = useState<string[]>([]);
   const [msgReadTs, setMsgReadTs] = useState(0);
   const [unreadMsgCount, setUnreadMsgCount] = useState(0);
@@ -94,10 +105,20 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const signingRef = useRef(false);
   const autoSignDayAttemptedRef = useRef<string>('');
 
-  const isDark = themeMode === 'dark' || (themeMode === 'system' && systemScheme === 'dark');
+  const themeTone: ResolvedThemeTone = useMemo(() => {
+    if (themeMode === 'warm-light') return 'warm-light';
+    if (themeMode === 'warm-dark') return 'warm-dark';
+    if (themeMode === 'dark') return 'dark';
+    if (themeMode === 'light') return 'light';
+    return systemScheme === 'dark' ? 'dark' : 'light';
+  }, [themeMode, systemScheme]);
+
+  const isDark = themeTone === 'dark' || themeTone === 'warm-dark';
+  const isWarm = themeTone === 'warm-light' || themeTone === 'warm-dark';
+
   const palette = useMemo(
-    () => buildTiebaPalette(isDark, cardOpacity),
-    [isDark, cardOpacity]
+    () => buildTiebaPalette(themeTone, cardOpacity),
+    [themeTone, cardOpacity]
   );
 
   // Hydrate persisted state on startup
@@ -164,18 +185,36 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }
   }, [session]);
 
+  const refreshCloudBookmarks = useCallback(async (): Promise<TiebaSavedThread[]> => {
+    if (!session?.bduss) {
+      setCloudSavedThreads([]);
+      return [];
+    }
+    setCloudBookmarksLoading(true);
+    try {
+      const list = await tiebaApi.fetchCloudBookmarks(session, 0, 40);
+      setCloudSavedThreads(list);
+      return list;
+    } catch {
+      return [];
+    } finally {
+      setCloudBookmarksLoading(false);
+    }
+  }, [session]);
+
   const runSignAllBars = useCallback(
     async (silent = false): Promise<TiebaSignSummary | null> => {
       if (!session?.bduss || signingRef.current) return null;
       signingRef.current = true;
       setSigningAll(true);
       try {
-        const bars = followedBars.length > 0 ? followedBars : await tiebaApi.fetchFollowedBars(session);
+        // Always refresh followed bars before signing so we know which ones are already signed today
+        const bars = await tiebaApi.fetchFollowedBars(session).catch(() => followedBars);
         if (bars.length > 0) setFollowedBars(bars);
         if (bars.length === 0) return null;
         const summary = await tiebaApi.signAllBars(session, bars, (done, total, kw) => {
           if (!silent) {
-            setSignProgressText(`正在签到 (${done}/${total}) ${kw}吧`);
+            setSignProgressText(`拟人安全签到 (${done}/${total}) ${kw}吧`);
           }
         });
         setSignSummary(summary);
@@ -192,7 +231,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     [session, followedBars]
   );
 
-  // Sync followed bars + silent auto-sign + unread check when logged in
+  // Sync followed bars + cloud bookmarks + silent auto-sign + unread check when logged in
   useEffect(() => {
     if (!isHydrated || !session?.bduss) return;
     let active = true;
@@ -200,6 +239,14 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       const bars = await tiebaApi.fetchFollowedBars(session).catch(() => []);
       if (!active) return;
       if (bars.length > 0) setFollowedBars(bars);
+
+      // Sync cloud bookmarks in background
+      tiebaApi
+        .fetchCloudBookmarks(session, 0, 40)
+        .then((list) => {
+          if (active) setCloudSavedThreads(list);
+        })
+        .catch(() => undefined);
 
       // Background unread badge check
       tiebaApi
@@ -262,8 +309,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const logout = useCallback(async () => {
     setSessionState(null);
     setFollowedBars([]);
+    setCloudSavedThreads([]);
     setUnreadMsgCount(0);
     await tiebaStorage.clearSession();
+    await clearNativeCookies().catch(() => undefined);
   }, []);
 
   const setThemeMode = useCallback(async (mode: ThemeMode) => {
@@ -314,15 +363,53 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     await tiebaStorage.clearHistory();
   }, []);
 
-  const toggleSavedThread = useCallback(async (item: TiebaSavedThread): Promise<boolean> => {
-    const next = await tiebaStorage.toggleSavedThread(item);
-    setSavedThreads(next);
-    return next.some((s) => s.tid === item.tid);
-  }, []);
+  const toggleSavedThread = useCallback(
+    async (
+      item: TiebaSavedThread
+    ): Promise<{ saved: boolean; syncedCloud: boolean; error?: string }> => {
+      if (session?.bduss) {
+        const existsCloud = cloudSavedThreads.some((s) => s.tid === item.tid);
+        try {
+          if (existsCloud) {
+            await tiebaApi.removeCloudBookmark(session, item.tid);
+            setCloudSavedThreads((prev) => prev.filter((s) => s.tid !== item.tid));
+            // Also remove from local if mirrored there
+            if (savedThreads.some((s) => s.tid === item.tid)) {
+              const nextLocal = await tiebaStorage.toggleSavedThread(item);
+              setSavedThreads(nextLocal);
+            }
+            return { saved: false, syncedCloud: true };
+          } else {
+            await tiebaApi.addCloudBookmark(session, item.tid, item.lastPostPid || '0');
+            setCloudSavedThreads((prev) => [
+              { ...item, isCloud: true, savedAt: Date.now() },
+              ...prev.filter((s) => s.tid !== item.tid),
+            ]);
+            return { saved: true, syncedCloud: true };
+          }
+        } catch (err) {
+          // Graceful fallback to local bookmark so user never loses their saved thread
+          const next = await tiebaStorage.toggleSavedThread(item);
+          setSavedThreads(next);
+          return {
+            saved: next.some((s) => s.tid === item.tid),
+            syncedCloud: false,
+            error: err instanceof Error ? err.message : '云端同步失败，已暂存本地',
+          };
+        }
+      }
+
+      const next = await tiebaStorage.toggleSavedThread(item);
+      setSavedThreads(next);
+      return { saved: next.some((s) => s.tid === item.tid), syncedCloud: false };
+    },
+    [session, cloudSavedThreads, savedThreads]
+  );
 
   const isThreadSaved = useCallback(
-    (tid: string) => savedThreads.some((s) => s.tid === tid),
-    [savedThreads]
+    (tid: string) =>
+      cloudSavedThreads.some((s) => s.tid === tid) || savedThreads.some((s) => s.tid === tid),
+    [cloudSavedThreads, savedThreads]
   );
 
   const addBlockedKeyword = useCallback(
@@ -365,7 +452,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       isHydrated,
       session,
       themeMode,
+      themeTone,
       isDark,
+      isWarm,
       palette,
       backgroundPref,
       cardOpacity,
@@ -377,6 +466,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       visitedBars,
       history,
       savedThreads,
+      cloudSavedThreads,
+      cloudBookmarksLoading,
       blockedKeywords,
       msgReadTs,
       unreadMsgCount,
@@ -387,6 +478,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       setCardOpacity,
       setAutoSignEnabled,
       refreshFollowedBars,
+      refreshCloudBookmarks,
       runSignAllBars,
       recordVisitedBar,
       clearVisitedBars,
@@ -404,7 +496,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       isHydrated,
       session,
       themeMode,
+      themeTone,
       isDark,
+      isWarm,
       palette,
       backgroundPref,
       cardOpacity,
@@ -416,6 +510,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       visitedBars,
       history,
       savedThreads,
+      cloudSavedThreads,
+      cloudBookmarksLoading,
       blockedKeywords,
       msgReadTs,
       unreadMsgCount,
@@ -426,6 +522,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       setCardOpacity,
       setAutoSignEnabled,
       refreshFollowedBars,
+      refreshCloudBookmarks,
       runSignAllBars,
       recordVisitedBar,
       clearVisitedBars,
