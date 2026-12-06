@@ -96,15 +96,23 @@ function SegmentContent({
           return (
             <Pressable
               key={`img_${bi}`}
-              onPress={() => onImagePress(blk.seg.originUrl || blk.seg.imageUrl!)}
+              onPress={(e) => {
+                e.stopPropagation();
+                onImagePress(blk.seg.originUrl || blk.seg.imageUrl!);
+              }}
               style={[
                 styles.postImgWrap,
+                compact ? styles.compactImgWrap : null,
                 { backgroundColor: palette.surfaceAlt, borderColor: palette.glassBorder },
               ]}
             >
               <ExpoImage
                 source={{ uri: blk.seg.imageUrl }}
-                style={{ width: '100%', aspectRatio: aspect, maxHeight: 420 }}
+                style={
+                  compact
+                    ? { width: 168, aspectRatio: aspect, maxHeight: 200 }
+                    : { width: '100%', aspectRatio: aspect, maxHeight: 420 }
+                }
                 contentFit="cover"
                 cachePolicy="memory-disk"
                 transition={120}
@@ -1383,6 +1391,11 @@ const styles = StyleSheet.create({
     borderRadius: 12,
     borderWidth: StyleSheet.hairlineWidth,
     overflow: 'hidden',
+  },
+  compactImgWrap: {
+    alignSelf: 'flex-start',
+    borderRadius: 10,
+    marginTop: 4,
   },
   videoFilteredPill: {
     flexDirection: 'row',

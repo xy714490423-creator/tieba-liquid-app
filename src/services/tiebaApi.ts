@@ -18,6 +18,7 @@ import { getBjtDayKey, resolvePortraitUrl, upgradeHttps } from './tiebaHelpers';
 const TIEBA_CLIENT_BASE = 'https://c.tieba.baidu.com';
 const TIEBA_WEB_BASE = 'https://tieba.baidu.com';
 const TIEBA_CLIENT_VERSION = '12.52.1.0';
+const TIEBA_PB_CLIENT_VERSION = '22.15.1.0';
 const TIEBA_UA = `bdtb for Android ${TIEBA_CLIENT_VERSION}`;
 
 export class TiebaApiError extends Error {
@@ -127,11 +128,11 @@ export function parseContentSegments(rawContent: unknown): TiebaContentSegment[]
       const link = upgradeHttps(String(item.link || item.text || ''));
       const text = String(item.text || link);
       if (text || link) segments.push({ type: 'link', text, link });
-    } else if (t === 2) {
+    } else if (t === 2 || t === 11) {
       const emojiName = String(item.text || '').trim();
       const emojiLabel = String(item.c || emojiName).trim();
       segments.push({ type: 'emoji', emojiName, emojiLabel });
-    } else if (t === 3) {
+    } else if (t === 3 || t === 20) {
       const imageUrl = upgradeHttps(
         String(
           item.cdn_src_active ||
@@ -947,6 +948,7 @@ export const tiebaApi = {
     const payload = await postTiebaClient(
       '/c/f/pb/page',
       {
+        _client_version: TIEBA_PB_CLIENT_VERSION,
         kz: params.tid,
         pn: params.page || 1,
         rn: 25,
@@ -969,6 +971,7 @@ export const tiebaApi = {
     const payload = await postTiebaClient(
       '/c/f/pb/floor',
       {
+        _client_version: TIEBA_PB_CLIENT_VERSION,
         kz: params.tid,
         pid: params.pid,
         pn: params.page || 1,

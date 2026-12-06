@@ -325,4 +325,12 @@ test('v1.0.2 internal Tieba link parser and official getTopicRelateThread JSON p
   assert.equal(personalized[0].forumAvatar, 'https://a.com/f1.jpg');
   assert.equal(personalized[1].forumName, '三度笑话');
   assert.equal(personalized[1].forumAvatar, 'https://a.com/f42.jpg');
+
+  // Sub-floor type 20 meme/image + unnumbered image_emoticon ("呵呵")
+  assert.ok(resolveTiebaEmojiUrl('image_emoticon')?.endsWith('image_emoticon1.png'));
+  const subSegs = parseContentSegments([
+    { type: 20, cdn_src: 'https://tiebapic.baidu.com/meme.jpg', origin_src: 'https://tiebapic.baidu.com/meme_orig.jpg', bsize: '200,200' },
+  ]);
+  assert.equal(subSegs[0].type, 'image');
+  assert.equal(subSegs[0].imageUrl, 'https://tiebapic.baidu.com/meme.jpg');
 });

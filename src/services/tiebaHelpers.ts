@@ -43,6 +43,9 @@ export function resolveTiebaEmojiUrl(name?: string): string | undefined {
   if (!name) return undefined;
   const clean = name.trim();
   if (!clean) return undefined;
+  if (/^image_emoticon$/i.test(clean)) {
+    return 'https://gsp0.baidu.com/5aAHeD3nKhI2p27j8IqW0jdnxx1xbK/tb/editor/images/client/image_emoticon1.png';
+  }
   if (/^image_emoticon\d+$/i.test(clean)) {
     return `https://gsp0.baidu.com/5aAHeD3nKhI2p27j8IqW0jdnxx1xbK/tb/editor/images/client/${clean}.png`;
   }
