@@ -3,9 +3,9 @@
   "versionCode": 5,
   "tag": "v1.0.4",
   "apkName": "tieba-liquid-app-v1.0.4.apk",
-  "apkSize": 0,
-  "sha256": "",
+  "apkSize": 42529133,
+  "sha256": "C0005517C5C3965C2004FBB0C26C5A3AB47D4412E15E915F7D903E27F1A3DE99",
   "githubUrl": "https://github.com/xy714490423-creator/tieba-liquid-app/releases/download/v1.0.4/tieba-liquid-app-v1.0.4.apk",
-  "publishedAt": "",
+  "publishedAt": "2026-12-06T17:11:10.759Z",
   "notes": "• 树状嵌套楼中楼优化：前 4 条默认展开（超长自动折起可展开全文），4 条后原位展开更多回复\n• 新增官方热门排序（进帖默认热门），提供平铺横条线性切换栏 [热门 | 正序 | 倒序]\n• 底部回帖右侧地球换为原生系统分享图标（微信/QQ/复制链接，长按仍可浏览器打开）\n• 推荐/进吧/历史/消息/我的五栏底部导航栏统一接入下滑自动隐藏、上滑弹回（短页常显）\n• 「我的」新增国内多线路加速在线更新（SHA-256 防篡改校验 + 应用内覆盖安装）"
 }
