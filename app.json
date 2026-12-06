@@ -15,7 +15,10 @@
         "foregroundImage": "./assets/images/android-icon-foreground.png",
         "backgroundImage": "./assets/images/android-icon-background.png"
       },
-      "predictiveBackGestureEnabled": false
+      "predictiveBackGestureEnabled": false,
+      "permissions": [
+        "android.permission.RECORD_AUDIO"
+      ]
     },
     "web": {
       "output": "single",
@@ -42,6 +45,16 @@
       "typedRoutes": true,
       "reactCompiler": true
     },
-    "owner": "xy714490423"
+    "owner": "xy714490423",
+    "extra": {
+      "router": {
+        "asyncRoutes": {
+          "web": true
+        }
+      },
+      "eas": {
+        "projectId": "87543188-12ca-4611-90de-d3ca29754933"
+      }
+    }
   }
 }
