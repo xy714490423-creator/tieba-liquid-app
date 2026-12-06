@@ -5,12 +5,15 @@ interface TabBarContextValue {
   tabBarVisible: boolean;
   tabBarAnim: Animated.Value;
   setTabBarShown: (visible: boolean) => void;
+  recommendRefreshTick: number;
+  triggerRecommendRefresh: () => void;
 }
 
 const TabBarContext = createContext<TabBarContextValue | null>(null);
 
 export function TabBarProvider({ children }: { children: React.ReactNode }) {
   const [tabBarVisible, setTabBarVisible] = useState(true);
+  const [recommendRefreshTick, setRecommendRefreshTick] = useState(0);
   const visibleRef = useRef(true);
   const tabBarAnim = useRef(new Animated.Value(1)).current;
 
@@ -28,8 +31,21 @@ export function TabBarProvider({ children }: { children: React.ReactNode }) {
     [tabBarAnim]
   );
 
+  const triggerRecommendRefresh = useCallback(() => {
+    setTabBarShown(true);
+    setRecommendRefreshTick((t) => t + 1);
+  }, [setTabBarShown]);
+
   return (
-    <TabBarContext.Provider value={{ tabBarVisible, tabBarAnim, setTabBarShown }}>
+    <TabBarContext.Provider
+      value={{
+        tabBarVisible,
+        tabBarAnim,
+        setTabBarShown,
+        recommendRefreshTick,
+        triggerRecommendRefresh,
+      }}
+    >
       {children}
     </TabBarContext.Provider>
   );

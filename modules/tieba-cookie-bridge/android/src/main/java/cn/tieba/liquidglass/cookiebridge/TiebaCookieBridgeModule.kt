@@ -2,10 +2,15 @@ package cn.tieba.liquidglass.cookiebridge
 
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.graphics.BitmapFactory
+import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
 import android.provider.Settings
 import android.webkit.CookieManager
 import androidx.core.content.FileProvider
@@ -13,7 +18,9 @@ import expo.modules.kotlin.functions.Queues
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
 import java.io.BufferedInputStream
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
@@ -22,6 +29,100 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 class TiebaCookieBridgeModule : Module() {
   private val downloadCancelled = AtomicBoolean(false)
+
+  private fun readImageBytes(ctx: Context, source: String): ByteArray {
+    val trimmed = source.trim()
+    if (trimmed.startsWith("http://", ignoreCase = true) || trimmed.startsWith("https://", ignoreCase = true)) {
+      var currentUrl = trimmed
+      var redirects = 0
+      var conn: HttpURLConnection? = null
+      try {
+        while (redirects < 8) {
+          val candidate = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
+            instanceFollowRedirects = false
+            connectTimeout = 15000
+            readTimeout = 25000
+            requestMethod = "GET"
+            setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36")
+            setRequestProperty("Referer", "https://tieba.baidu.com/")
+            setRequestProperty("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8")
+          }
+          val status = candidate.responseCode
+          if (status in listOf(301, 302, 303, 307, 308)) {
+            val location = candidate.getHeaderField("Location")
+            candidate.disconnect()
+            if (location.isNullOrBlank()) throw IllegalStateException("Redirect without Location ($status)")
+            currentUrl = URL(URL(currentUrl), location).toString()
+            redirects += 1
+            continue
+          }
+          if (status !in 200..299) {
+            candidate.disconnect()
+            throw IllegalStateException("图片下载失败 (HTTP $status)")
+          }
+          conn = candidate
+          break
+        }
+        val activeConn = conn ?: throw IllegalStateException("图片重定向次数过多")
+        val baos = ByteArrayOutputStream()
+        BufferedInputStream(activeConn.inputStream, 16384).use { input ->
+          val buf = ByteArray(16384)
+          var total = 0
+          while (true) {
+            val n = input.read(buf)
+            if (n == -1) break
+            total += n
+            if (total > 25 * 1024 * 1024) {
+              throw IllegalStateException("图片体积超过 25MB 限制")
+            }
+            baos.write(buf, 0, n)
+          }
+        }
+        val bytes = baos.toByteArray()
+        if (bytes.size < 32) throw IllegalStateException("图片数据无效")
+        return bytes
+      } finally {
+        conn?.disconnect()
+      }
+    }
+
+    if (trimmed.startsWith("content://", ignoreCase = true)) {
+      val uri = Uri.parse(trimmed)
+      return ctx.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+        ?: throw IllegalStateException("无法读取图片文件")
+    }
+
+    val rawPath = if (trimmed.startsWith("file://", ignoreCase = true)) {
+      Uri.parse(trimmed).path ?: trimmed.removePrefix("file://")
+    } else {
+      trimmed
+    }
+    val file = File(rawPath)
+    if (!file.exists()) throw IllegalStateException("本地图片文件不存在")
+    return FileInputStream(file).use { it.readBytes() }
+  }
+
+  private fun sniffImageType(bytes: ByteArray): Pair<String, String> {
+    if (bytes.size >= 6) {
+      val hdr = String(bytes, 0, 6, Charsets.US_ASCII)
+      if (hdr == "GIF87a" || hdr == "GIF89a") return "gif" to "image/gif"
+    }
+    if (bytes.size >= 8 &&
+      bytes[0] == 0x89.toByte() &&
+      bytes[1] == 0x50.toByte() &&
+      bytes[2] == 0x4E.toByte() &&
+      bytes[3] == 0x47.toByte()
+    ) {
+      return "png" to "image/png"
+    }
+    if (bytes.size >= 12 &&
+      String(bytes, 0, 4, Charsets.US_ASCII) == "RIFF" &&
+      String(bytes, 8, 4, Charsets.US_ASCII) == "WEBP"
+    ) {
+      return "webp" to "image/webp"
+    }
+    return "jpg" to "image/jpeg"
+  }
 
   override fun definition() = ModuleDefinition {
     Name("TiebaCookieBridge")
@@ -228,5 +329,77 @@ class TiebaCookieBridgeModule : Module() {
       ctx.startActivity(intent)
       true
     }.runOnQueue(Queues.MAIN)
+
+    AsyncFunction("saveImageToGalleryAsync") { source: String ->
+      val ctx = appContext.reactContext
+        ?: throw IllegalStateException("React context unavailable")
+      val bytes = readImageBytes(ctx, source)
+      val (ext, mimeType) = sniffImageType(bytes)
+      val displayName = "Tieba_${System.currentTimeMillis()}.$ext"
+
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        val resolver = ctx.contentResolver
+        val values = ContentValues().apply {
+          put(MediaStore.Images.Media.DISPLAY_NAME, displayName)
+          put(MediaStore.Images.Media.MIME_TYPE, mimeType)
+          put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/TiebaLiquid")
+          put(MediaStore.Images.Media.IS_PENDING, 1)
+        }
+        val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+          ?: throw IllegalStateException("无法创建相册条目")
+        try {
+          resolver.openOutputStream(uri)?.use { out ->
+            out.write(bytes)
+            out.flush()
+          } ?: throw IllegalStateException("无法写入相册")
+          val doneValues = ContentValues().apply {
+            put(MediaStore.Images.Media.IS_PENDING, 0)
+          }
+          resolver.update(uri, doneValues, null, null)
+          displayName
+        } catch (e: Exception) {
+          resolver.delete(uri, null, null)
+          throw e
+        }
+      } else {
+        @Suppress("DEPRECATION")
+        val picturesDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES)
+        val outDir = File(picturesDir, "TiebaLiquid")
+        if (!outDir.exists()) outDir.mkdirs()
+        val outFile = File(outDir, displayName)
+        FileOutputStream(outFile).use { out ->
+          out.write(bytes)
+          out.flush()
+        }
+        MediaScannerConnection.scanFile(ctx, arrayOf(outFile.absolutePath), arrayOf(mimeType), null)
+        displayName
+      }
+    }
+
+    AsyncFunction("downloadImageToLocalAsync") { source: String, destDirName: String, fileBaseName: String ->
+      val ctx = appContext.reactContext
+        ?: throw IllegalStateException("React context unavailable")
+      val bytes = readImageBytes(ctx, source)
+      val (ext, mimeType) = sniffImageType(bytes)
+      val safeDir = destDirName.replace(Regex("[^a-zA-Z0-9._-]"), "_").ifBlank { "tieba_stickers" }
+      val safeBase = fileBaseName.replace(Regex("[^a-zA-Z0-9._-]"), "_").ifBlank { "sticker_${System.currentTimeMillis()}" }
+      val outDir = File(ctx.filesDir, safeDir)
+      if (!outDir.exists()) outDir.mkdirs()
+      val outFile = File(outDir, "$safeBase.$ext")
+      FileOutputStream(outFile).use { out ->
+        out.write(bytes)
+        out.flush()
+      }
+      val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+      BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+      val width = if (bounds.outWidth > 0) bounds.outWidth else 500
+      val height = if (bounds.outHeight > 0) bounds.outHeight else 500
+      mapOf(
+        "localUri" to "file://${outFile.absolutePath}",
+        "width" to width,
+        "height" to height,
+        "mimeType" to mimeType
+      )
+    }
   }
 }

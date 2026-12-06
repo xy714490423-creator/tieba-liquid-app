@@ -93,6 +93,8 @@ export interface TiebaThreadDetail {
   currentPage: number;
   totalPage: number;
   hasMore: boolean;
+  supportsHotSort?: boolean;
+  actualSortMode?: 'hot' | 'asc' | 'desc';
   posts: TiebaPostFloor[];
 }
 
@@ -149,6 +151,23 @@ export interface TiebaSignSummary {
   stoppedReason?: string;
   dayKey: string;
   updatedAt: number;
+}
+
+export interface TiebaFavoriteSticker {
+  id: string;
+  localUri: string;
+  originUrl?: string;
+  width?: number;
+  height?: number;
+  mimeType?: string;
+  addedAt: number;
+}
+
+export interface TiebaUploadedImage {
+  picId: string;
+  width: number;
+  height: number;
+  previewUrl?: string;
 }
 
 export type ThemeMode = 'system' | 'light' | 'dark' | 'warm-light' | 'warm-dark';

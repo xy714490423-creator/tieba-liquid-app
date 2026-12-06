@@ -265,11 +265,25 @@ export default function MessagesScreen() {
 
       {items.length > 0 ? (
         <View style={[styles.actionBar, { backgroundColor: palette.glassBg, borderBottomColor: palette.divider }]}>
-          <Text style={{ fontSize: 12, color: palette.textMuted }}>
-            左右滑动可在「回复我的」与「@提到我」间循环切换
+          <Text
+            {...ANDROID_SAFE_TEXT_PROPS}
+            style={[styles.actionHint, { color: palette.textMuted }]}
+            numberOfLines={1}
+          >
+            左右滑动可切换分类
           </Text>
-          <Pressable onPress={() => markMessagesRead()} hitSlop={8}>
-            <Text style={{ fontSize: 12, fontWeight: '700', color: palette.accent }}>全部标已读</Text>
+          <Pressable
+            onPress={() => markMessagesRead()}
+            hitSlop={8}
+            style={[styles.markReadBtn, { backgroundColor: palette.accentSoft }]}
+          >
+            <Text
+              {...ANDROID_SAFE_TEXT_PROPS}
+              style={{ fontSize: 12, fontWeight: '700', color: palette.accent }}
+              numberOfLines={1}
+            >
+              全部标已读
+            </Text>
           </Pressable>
         </View>
       ) : null}
@@ -460,9 +474,21 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
+    gap: 10,
     paddingHorizontal: 14,
-    paddingVertical: 8,
+    paddingVertical: 7,
     borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  actionHint: {
+    flex: 1,
+    flexShrink: 1,
+    fontSize: 12,
+  },
+  markReadBtn: {
+    flexShrink: 0,
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    borderRadius: 10,
   },
   body: { flex: 1 },
   listContent: {

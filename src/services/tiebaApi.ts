@@ -11,6 +11,7 @@ import type {
   TiebaSubPost,
   TiebaThreadDetail,
   TiebaThreadItem,
+  TiebaUploadedImage,
 } from '../types/tieba';
 import { signTiebaParams } from './md5';
 import { getBjtDayKey, resolvePortraitUrl, upgradeHttps } from './tiebaHelpers';
@@ -114,6 +115,19 @@ function extractMediaImages(rawMedia: unknown): { urls: string[]; total: number 
     }
   }
   return { urls: all.slice(0, 3), total: all.length };
+}
+
+function cleanSubPostSegments(segments: TiebaContentSegment[]): TiebaContentSegment[] {
+  if (segments.length === 0) return segments;
+  const first = segments[0];
+  if (first.type === 'text' && first.text) {
+    const stripped = first.text.replace(/^\s*[:：]\s*/, '');
+    if (stripped !== first.text) {
+      if (!stripped) return segments.slice(1);
+      return [{ ...first, text: stripped }, ...segments.slice(1)];
+    }
+  }
+  return segments;
 }
 
 export function parseContentSegments(rawContent: unknown): TiebaContentSegment[] {
@@ -364,7 +378,7 @@ export function parsePbPagePayload(payload: Record<string, unknown>, fallbackTid
         ),
         authorAvatar: resolvePortraitUrl(String(subInline.portrait || subU?.portrait || '')),
         authorLevel: subLevelRaw !== undefined ? Number(subLevelRaw) || undefined : undefined,
-        content: parseContentSegments(sub.content),
+        content: cleanSubPostSegments(parseContentSegments(sub.content)),
         time: Number(sub.time || 0) || 0,
       };
     });
@@ -393,6 +407,15 @@ export function parsePbPagePayload(payload: Record<string, unknown>, fallbackTid
   const totalPage = Math.max(currentPage, Number(p.total_page || p.new_total_page || 1) || 1);
   const hasMore = Number(p.has_more || 0) === 1 || currentPage < totalPage;
 
+  const sortInfoArr = asArr<Record<string, unknown>>(payload.pb_sort_info);
+  const retSortNum = Number(payload.sort_type);
+  const supportsHotSort =
+    sortInfoArr.length > 0
+      ? sortInfoArr.some((s) => Number(s?.sort_type) === 2)
+      : retSortNum === 2;
+  const actualSortMode: 'hot' | 'asc' | 'desc' =
+    retSortNum === 2 && supportsHotSort ? 'hot' : retSortNum === 1 ? 'desc' : 'asc';
+
   return {
     tid: String(t.id || fallbackTid),
     title: String(t.title || '帖子详情'),
@@ -404,6 +427,8 @@ export function parsePbPagePayload(payload: Record<string, unknown>, fallbackTid
     currentPage,
     totalPage,
     hasMore,
+    supportsHotSort,
+    actualSortMode,
     posts,
   };
 }
@@ -947,6 +972,7 @@ export const tiebaApi = {
     sortMode?: 'hot' | 'asc' | 'desc';
     session?: TiebaSession | null;
   }): Promise<TiebaThreadDetail> {
+    const requestedPage = params.page || 1;
     const rParam =
       params.sortMode === 'hot'
         ? 2
@@ -962,7 +988,7 @@ export const tiebaApi = {
       {
         _client_version: TIEBA_PB_CLIENT_VERSION,
         kz: params.tid,
-        pn: params.page || 1,
+        pn: requestedPage,
         rn: 25,
         lz: params.lzOnly ? 1 : 0,
         r: rParam,
@@ -971,7 +997,29 @@ export const tiebaApi = {
       },
       params.session
     );
-    return parsePbPagePayload(payload, params.tid);
+    const parsed = parsePbPagePayload(payload, params.tid);
+
+    // Baidu's server returns empty post_list on pn >= 2 when r=2 is requested on a thread
+    // that does not support hot sorting (pb_sort_info lacks sort_type=2). Fall back to r=0 cleanly!
+    if (rParam === 2 && parsed.posts.length === 0 && (requestedPage > 1 || parsed.supportsHotSort === false)) {
+      const fallbackPayload = await postTiebaClient(
+        '/c/f/pb/page',
+        {
+          _client_version: TIEBA_PB_CLIENT_VERSION,
+          kz: params.tid,
+          pn: requestedPage,
+          rn: 25,
+          lz: params.lzOnly ? 1 : 0,
+          r: 0,
+          with_floor: 1,
+          floor_rn: 4,
+        },
+        params.session
+      );
+      return parsePbPagePayload(fallbackPayload, params.tid);
+    }
+
+    return parsed;
   },
 
   async fetchSubFloor(params: {
@@ -1219,6 +1267,100 @@ export const tiebaApi = {
       session
     );
     return String(asObj(res.forum).id || '');
+  },
+
+  async uploadPicture(params: {
+    session: TiebaSession;
+    uri: string;
+    fileName?: string;
+    mimeType?: string;
+    fid?: string;
+    width?: number;
+    height?: number;
+  }): Promise<TiebaUploadedImage> {
+    if (!params.session?.bduss) {
+      throw new TiebaApiError('上传图片需要登录百度贴吧账号', { isAuthError: true });
+    }
+    const tbs = await tiebaApi.fetchTbs(params.session);
+    const rawExt = (params.fileName || params.uri).toLowerCase();
+    const mime =
+      params.mimeType ||
+      (rawExt.includes('.png')
+        ? 'image/png'
+        : rawExt.includes('.gif')
+          ? 'image/gif'
+          : rawExt.includes('.webp')
+            ? 'image/webp'
+            : 'image/jpeg');
+    const ext =
+      mime === 'image/png'
+        ? 'png'
+        : mime === 'image/gif'
+          ? 'gif'
+          : mime === 'image/webp'
+            ? 'webp'
+            : 'jpg';
+    const fileName = params.fileName || `tieba_${Date.now()}.${ext}`;
+    const cookieHeader = params.session.stoken
+      ? `BDUSS=${params.session.bduss}; STOKEN=${params.session.stoken}`
+      : `BDUSS=${params.session.bduss}`;
+
+    const form = new FormData();
+    form.append('file', {
+      uri: params.uri,
+      name: fileName,
+      type: mime,
+    } as unknown as Blob);
+
+    const uploadUrl =
+      `https://uploadphotos.baidu.com/upload/pic?tbs=${encodeURIComponent(tbs)}` +
+      `&fid=${encodeURIComponent(params.fid || '0')}&save_yun_album=1`;
+
+    const res = await fetch(uploadUrl, {
+      method: 'POST',
+      headers: {
+        Cookie: cookieHeader,
+        Referer: 'https://tieba.baidu.com/',
+        Origin: 'https://tieba.baidu.com',
+        'User-Agent':
+          'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36',
+      },
+      body: form,
+    });
+
+    const text = await res.text();
+    let parsed: Record<string, unknown>;
+    try {
+      parsed = JSON.parse(text) as Record<string, unknown>;
+    } catch {
+      throw new TiebaApiError(`百度图床返回异常 (${res.status})`, { needsWebVerify: true });
+    }
+
+    const errNo = Number(parsed.err_no ?? parsed.error_code ?? 0);
+    const info = asObj(parsed.info || parsed.data);
+    const picId = String(info.pic_id_encode || info.pic_id || '').trim();
+    if (errNo !== 0 || !picId) {
+      const errMsg = String(
+        parsed.err_msg || parsed.error_msg || `图片上传未通过 (code=${errNo})`
+      );
+      throw new TiebaApiError(errMsg, {
+        code: String(errNo),
+        needsWebVerify: true,
+      });
+    }
+
+    const width = Math.max(1, Math.round(Number(info.fullpic_width || info.width || params.width || 800)));
+    const height = Math.max(1, Math.round(Number(info.fullpic_height || info.height || params.height || 600)));
+    const previewUrl =
+      upgradeHttps(String(info.pic_water || info.fullpic_url || '')) ||
+      `https://tiebapic.baidu.com/tieba/pic/item/${picId}.jpg`;
+
+    return {
+      picId,
+      width,
+      height,
+      previewUrl,
+    };
   },
 
   async createThread(params: {

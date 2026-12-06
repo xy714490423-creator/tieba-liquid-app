@@ -216,3 +216,34 @@ export function matchesBlockedKeyword(text: string, blockedKeywords: string[]): 
     return k.length > 0 && lower.includes(k);
   });
 }
+
+export function formatTiebaPicTag(picId: string, width = 800, height = 600): string {
+  const cleanId = picId.trim();
+  const w = Math.max(1, Math.round(Number(width) || 800));
+  const h = Math.max(1, Math.round(Number(height) || 600));
+  return `#(pic,${cleanId},${w},${h})`;
+}
+
+export function appendTiebaPicturesToContent(
+  content: string,
+  pics: Array<{ picId: string; width: number; height: number }>
+): string {
+  const trimmed = content.trim();
+  if (!pics.length) return trimmed;
+  const picTags = pics.map((p) => formatTiebaPicTag(p.picId, p.width, p.height)).join('\n');
+  return trimmed ? `${trimmed}\n${picTags}` : picTags;
+}
+
+export function buildTiebaReportUrl(params: {
+  tid: string;
+  pid?: string;
+  spid?: string;
+  fid?: string;
+}): string {
+  const q = new URLSearchParams();
+  if (params.tid) q.set('tid', params.tid);
+  if (params.pid) q.set('pid', params.pid);
+  if (params.spid) q.set('cid', params.spid);
+  if (params.fid) q.set('fid', params.fid);
+  return `https://tieba.baidu.com/mo/q/complaint?${q.toString()}`;
+}

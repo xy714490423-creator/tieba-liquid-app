@@ -25,7 +25,7 @@ import { TiebaThreadCard } from '@/components/TiebaThreadCard';
 import { ANDROID_SAFE_TEXT_PROPS } from '@/constants/textSafety';
 import { getCardShadow } from '@/constants/tiebaTheme';
 import { useApp } from '@/context/AppContext';
-import { useTabBarScroll } from '@/context/TabBarContext';
+import { useTabBar, useTabBarScroll } from '@/context/TabBarContext';
 import { tiebaApi } from '@/services/tiebaApi';
 import {
   formatCount,
@@ -44,7 +44,10 @@ const TABS: Array<{ key: FeedTab; label: string }> = [
 export default function RecommendFeedScreen() {
   const router = useRouter();
   const insets = useSafeAreaInsets();
-  const { onScroll: handleTabBarScroll } = useTabBarScroll();
+  const { onScroll: handleTabBarScroll, resetScroll } = useTabBarScroll();
+  const { recommendRefreshTick } = useTabBar();
+  const recommendListRef = useRef<React.ComponentRef<typeof GHFlatList<TiebaThreadItem>>>(null);
+  const hotListRef = useRef<React.ComponentRef<typeof GHFlatList<TiebaHotTopic>>>(null);
   const {
     palette,
     session,
@@ -165,6 +168,39 @@ export default function RecommendFeedScreen() {
   useEffect(() => {
     loadRecommend(1, false);
   }, [loadRecommend]);
+
+  const activeTabRef = useRef(activeTab);
+  activeTabRef.current = activeTab;
+  const doubleTapRefreshRef = useRef({ loadRecommend, loadHotTopics, resetScroll, showToast });
+  doubleTapRefreshRef.current = { loadRecommend, loadHotTopics, resetScroll, showToast };
+
+  useEffect(() => {
+    if (recommendRefreshTick <= 0) return;
+    let cancelled = false;
+    const isRec = activeTabRef.current === 'recommend';
+    if (isRec) {
+      recommendListRef.current?.scrollToOffset({ offset: 0, animated: true });
+    } else {
+      hotListRef.current?.scrollToOffset({ offset: 0, animated: true });
+    }
+    doubleTapRefreshRef.current.resetScroll();
+    setRefreshing(true);
+    const task = isRec
+      ? doubleTapRefreshRef.current.loadRecommend(1, false, true)
+      : doubleTapRefreshRef.current.loadHotTopics(true);
+    task
+      .then(() => {
+        if (!cancelled) {
+          doubleTapRefreshRef.current.showToast(isRec ? '已刷新纯净推荐' : '已刷新贴吧热议');
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setRefreshing(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [recommendRefreshTick]);
 
   const handleSwitchTab = useCallback(
     (nextTab: FeedTab, nextIdx: number, explicitDir?: 1 | -1) => {
@@ -382,6 +418,7 @@ export default function RecommendFeedScreen() {
             </View>
           ) : activeTab === 'recommend' ? (
             <GHFlatList
+              ref={recommendListRef}
               data={visibleThreads}
               keyExtractor={(item, idx) => `${item.tid}_${idx}`}
               contentContainerStyle={visibleThreads.length === 0 ? styles.emptyList : styles.listContent}
@@ -462,6 +499,7 @@ export default function RecommendFeedScreen() {
             />
           ) : (
             <GHFlatList
+              ref={hotListRef}
               data={hotTopics}
               keyExtractor={(item, idx) => `${item.topicId}_${idx}`}
               contentContainerStyle={hotTopics.length === 0 ? styles.emptyList : styles.listContent}

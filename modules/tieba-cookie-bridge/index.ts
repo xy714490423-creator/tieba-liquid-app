@@ -22,6 +22,12 @@ interface TiebaCookieBridgeNative {
   canRequestPackageInstallsAsync(): Promise<boolean>;
   openUnknownSourcesSettingsAsync(): Promise<boolean>;
   installApkAsync(filePath: string): Promise<boolean>;
+  saveImageToGalleryAsync(source: string): Promise<string>;
+  downloadImageToLocalAsync(
+    source: string,
+    destDirName: string,
+    fileBaseName: string
+  ): Promise<{ localUri: string; width: number; height: number; mimeType: string }>;
   addListener?: (
     eventName: 'onDownloadProgress',
     listener: (event: ApkDownloadProgress) => void
@@ -129,4 +135,22 @@ export async function installApkNative(filePath: string): Promise<boolean> {
   } catch {
     return false;
   }
+}
+
+export async function saveImageToGalleryNative(source: string): Promise<string> {
+  if (!nativeModule?.saveImageToGalleryAsync) {
+    throw new Error('当前环境不支持原生保存相册');
+  }
+  return nativeModule.saveImageToGalleryAsync(source);
+}
+
+export async function downloadImageToLocalNative(
+  source: string,
+  destDirName: string,
+  fileBaseName: string
+): Promise<{ localUri: string; width: number; height: number; mimeType: string }> {
+  if (!nativeModule?.downloadImageToLocalAsync) {
+    throw new Error('当前环境不支持原生保存表情');
+  }
+  return nativeModule.downloadImageToLocalAsync(source, destDirName, fileBaseName);
 }

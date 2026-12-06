@@ -34,7 +34,8 @@ function GlacierGlassTabBar({
   blurTargetRef,
 }: CustomTabBarProps & { blurTargetRef: React.RefObject<React.ComponentRef<typeof View> | null> }) {
   const { palette, isDark, unreadMsgCount } = useApp();
-  const { tabBarVisible, tabBarAnim, setTabBarShown } = useTabBar();
+  const { tabBarVisible, tabBarAnim, setTabBarShown, triggerRecommendRefresh } = useTabBar();
+  const lastRecommendTapRef = useRef(0);
   const safeInsets = useSafeAreaInsets();
   const bottomOffset = Math.max(10, Math.max(tabInsets.bottom, safeInsets.bottom) + 6);
   const [rowWidth, setRowWidth] = useState(0);
@@ -176,7 +177,16 @@ function GlacierGlassTabBar({
                 accessibilityState={focused ? { selected: true } : {}}
                 onPress={() => {
                   if (!focused) {
+                    lastRecommendTapRef.current = 0;
                     navigateToTab(route.key);
+                  } else if (route.name === 'index') {
+                    const now = Date.now();
+                    if (now - lastRecommendTapRef.current <= 380) {
+                      lastRecommendTapRef.current = 0;
+                      triggerRecommendRefresh();
+                    } else {
+                      lastRecommendTapRef.current = now;
+                    }
                   }
                 }}
                 style={({ pressed }) => [styles.dockItem, { opacity: pressed ? 0.78 : 1 }]}

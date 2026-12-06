@@ -7,6 +7,7 @@ import {
 import type {
   ThemeMode,
   TiebaBarInfo,
+  TiebaFavoriteSticker,
   TiebaHistoryItem,
   TiebaSavedThread,
   TiebaSession,
@@ -35,6 +36,7 @@ const KEYS = {
   DISLIKED_TIDS: 'tieba_disliked_tids_v1',
   MSG_READ_TS: 'tieba_msg_read_ts_v1',
   UPDATE_CUSTOM_MIRROR: 'tieba_update_custom_mirror_v1',
+  FAVORITE_STICKERS: 'tieba_favorite_stickers_v1',
 };
 
 function safeJsonParse<T>(raw: string | null, fallback: T): T {
@@ -206,6 +208,16 @@ export function createTiebaStorage(kv: KeyValueStorage) {
         return;
       }
       await kv.setItem(KEYS.UPDATE_CUSTOM_MIRROR, clean);
+    },
+
+    async loadFavoriteStickers(): Promise<TiebaFavoriteSticker[]> {
+      return safeJsonParse<TiebaFavoriteSticker[]>(
+        await kv.getItem(KEYS.FAVORITE_STICKERS),
+        []
+      );
+    },
+    async saveFavoriteStickers(stickers: TiebaFavoriteSticker[]): Promise<void> {
+      await kv.setItem(KEYS.FAVORITE_STICKERS, JSON.stringify(stickers.slice(0, 120)));
     },
   };
 }

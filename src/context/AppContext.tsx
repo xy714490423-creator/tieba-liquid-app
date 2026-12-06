@@ -1,3 +1,4 @@
+import { File } from 'expo-file-system';
 import React, {
   createContext,
   useCallback,
@@ -24,12 +25,16 @@ import { getBjtDayKey } from '@/services/tiebaHelpers';
 import type {
   ThemeMode,
   TiebaBarInfo,
+  TiebaFavoriteSticker,
   TiebaHistoryItem,
   TiebaSavedThread,
   TiebaSession,
   TiebaSignSummary,
 } from '@/types/tieba';
-import { clearNativeCookies } from '../../modules/tieba-cookie-bridge';
+import {
+  clearNativeCookies,
+  downloadImageToLocalNative,
+} from '../../modules/tieba-cookie-bridge';
 
 interface AppContextValue {
   isHydrated: boolean;
@@ -57,6 +62,7 @@ interface AppContextValue {
   dislikedTids: string[];
   msgReadTs: number;
   unreadMsgCount: number;
+  favoriteStickers: TiebaFavoriteSticker[];
   setSession: (session: TiebaSession) => Promise<void>;
   logout: () => Promise<void>;
   setThemeMode: (mode: ThemeMode) => Promise<void>;
@@ -85,6 +91,11 @@ interface AppContextValue {
   clearDislikedTids: () => Promise<void>;
   markMessagesRead: (latestTs?: number) => void;
   syncUnreadFromTimestamps: (timestamps: number[]) => void;
+  addFavoriteSticker: (
+    source: string,
+    meta?: { width?: number; height?: number }
+  ) => Promise<{ sticker: TiebaFavoriteSticker; duplicate: boolean }>;
+  removeFavoriteSticker: (id: string) => Promise<void>;
 }
 
 const AppContext = createContext<AppContextValue | null>(null);
@@ -113,6 +124,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [dislikedTids, setDislikedTids] = useState<string[]>([]);
   const [msgReadTs, setMsgReadTs] = useState(0);
   const [unreadMsgCount, setUnreadMsgCount] = useState(0);
+  const [favoriteStickers, setFavoriteStickers] = useState<TiebaFavoriteSticker[]>([]);
 
   const signingRef = useRef(false);
   const autoSignDayAttemptedRef = useRef<string>('');
@@ -151,6 +163,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       tiebaStorage.loadBlockedAuthors(),
       tiebaStorage.loadDislikedTids(),
       tiebaStorage.loadMsgReadTs(),
+      tiebaStorage.loadFavoriteStickers(),
     ])
       .then(
         ([
@@ -168,6 +181,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           savedBlockedAuthors,
           savedDislikedTids,
           savedReadTs,
+          savedStickers,
         ]) => {
           if (!active) return;
           setSessionState(savedSession);
@@ -184,6 +198,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           setBlockedAuthors(savedBlockedAuthors);
           setDislikedTids(savedDislikedTids);
           setMsgReadTs(savedReadTs);
+          setFavoriteStickers(savedStickers);
           setIsHydrated(true);
         }
       )
@@ -539,6 +554,56 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     [msgReadTs]
   );
 
+  const addFavoriteSticker = useCallback(
+    async (
+      source: string,
+      meta?: { width?: number; height?: number }
+    ): Promise<{ sticker: TiebaFavoriteSticker; duplicate: boolean }> => {
+      const clean = source.trim();
+      if (!clean) throw new Error('图片地址无效');
+      const existing = favoriteStickers.find(
+        (s) => (s.originUrl && s.originUrl === clean) || s.localUri === clean
+      );
+      if (existing) {
+        return { sticker: existing, duplicate: true };
+      }
+      const id = `stk_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      const saved = await downloadImageToLocalNative(clean, 'tieba_stickers', id);
+      const sticker: TiebaFavoriteSticker = {
+        id,
+        localUri: saved.localUri,
+        originUrl: /^https?:\/\//i.test(clean) ? clean : undefined,
+        width: saved.width || meta?.width || 500,
+        height: saved.height || meta?.height || 500,
+        mimeType: saved.mimeType || 'image/jpeg',
+        addedAt: Date.now(),
+      };
+      const next = [sticker, ...favoriteStickers].slice(0, 120);
+      setFavoriteStickers(next);
+      await tiebaStorage.saveFavoriteStickers(next);
+      return { sticker, duplicate: false };
+    },
+    [favoriteStickers]
+  );
+
+  const removeFavoriteSticker = useCallback(
+    async (id: string) => {
+      const target = favoriteStickers.find((s) => s.id === id);
+      const next = favoriteStickers.filter((s) => s.id !== id);
+      setFavoriteStickers(next);
+      await tiebaStorage.saveFavoriteStickers(next);
+      if (target?.localUri) {
+        try {
+          const f = new File(target.localUri);
+          if (f.exists) f.delete();
+        } catch {
+          // ignore cleanup failure
+        }
+      }
+    },
+    [favoriteStickers]
+  );
+
   const value = useMemo<AppContextValue>(
     () => ({
       isHydrated,
@@ -566,6 +631,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       dislikedTids,
       msgReadTs,
       unreadMsgCount,
+      favoriteStickers,
       setSession,
       logout,
       setThemeMode,
@@ -592,6 +658,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       clearDislikedTids,
       markMessagesRead,
       syncUnreadFromTimestamps,
+      addFavoriteSticker,
+      removeFavoriteSticker,
     }),
     [
       isHydrated,
@@ -619,6 +687,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       dislikedTids,
       msgReadTs,
       unreadMsgCount,
+      favoriteStickers,
       setSession,
       logout,
       setThemeMode,
@@ -645,6 +714,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       clearDislikedTids,
       markMessagesRead,
       syncUnreadFromTimestamps,
+      addFavoriteSticker,
+      removeFavoriteSticker,
     ]
   );
 

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import test from 'node:test';
 
+import { deleteLastEmojiOrChar, TIEBA_OFFICIAL_EMOJIS } from '../src/constants/tiebaEmojis';
 import { buildTiebaPalette, clampCardOpacity, getCardShadow } from '../src/constants/tiebaTheme';
 import { md5Hex, signTiebaParams } from '../src/services/md5';
 import { createTiebaStorage, type KeyValueStorage } from '../src/services/storageCore';
@@ -18,9 +19,12 @@ import {
   parseSubFloorPayload,
 } from '../src/services/tiebaApi';
 import {
+  appendTiebaPicturesToContent,
+  buildTiebaReportUrl,
   computeDialedPage,
   extractTidFromInput,
   formatCount,
+  formatTiebaPicTag,
   matchesBlockedKeyword,
   parseBaiduCookie,
   parseTiebaInternalLink,
@@ -385,4 +389,77 @@ test('v1.0.4 hot sort preserves floor=0 without mislabeling LZ and China updater
   });
   assert.ok(parsed);
   assert.equal(parsed.sha256, 'DEADBEEF');
+
+  // Thread without sort_type=2 in pb_sort_info must expose supportsHotSort=false & strip leading colon in sub-post
+  const noHotDetail = parsePbPagePayload(
+    {
+      sort_type: 0,
+      pb_sort_info: [
+        { sort_type: 0, sort_name: '正序' },
+        { sort_type: 1, sort_name: '倒序' },
+      ],
+      thread: { id: '11254550506', title: '炸崩了我要', author: { id: '100' }, reply_num: 67 },
+      forum: { id: '2', name: '三度笑话' },
+      page: { current_page: 1, total_page: 2, has_more: 1 },
+      user_list: [{ id: '100', name_show: '王壁清', level_id: 8 }],
+      post_list: [
+        {
+          id: '10',
+          floor: 2,
+          author_id: '100',
+          time: 1796550000,
+          content: [{ type: 0, text: '测试' }],
+          sub_post_number: 1,
+          sub_post_list: {
+            sub_post_list: [
+              { id: '99', author_id: '100', time: 1796550050, content: [{ type: 0, text: '：地狱王子牛波一' }] },
+            ],
+          },
+        },
+      ],
+    },
+    '11254550506'
+  );
+  assert.equal(noHotDetail.supportsHotSort, false);
+  assert.equal(noHotDetail.actualSortMode, 'asc');
+  assert.equal(noHotDetail.posts[0].subPosts[0].content[0].text, '地狱王子牛波一');
+});
+
+test('v1.0.5 image markup, official 48 emojis, backspace helper, report URL, and favorite stickers storage', async () => {
+  assert.equal(TIEBA_OFFICIAL_EMOJIS.length, 48);
+  assert.equal(TIEBA_OFFICIAL_EMOJIS[0].token, '#(滑稽)');
+  assert.ok(TIEBA_OFFICIAL_EMOJIS.every((e) => e.url.startsWith('https://') && e.token.startsWith('#(')));
+
+  assert.equal(deleteLastEmojiOrChar('哈哈#(滑稽)'), '哈哈');
+  assert.equal(deleteLastEmojiOrChar('你好呀'), '你好');
+  assert.equal(deleteLastEmojiOrChar(''), '');
+
+  assert.equal(formatTiebaPicTag('abc123', 1080.4, 1920.6), '#(pic,abc123,1080,1921)');
+  assert.equal(
+    appendTiebaPicturesToContent('看图', [{ picId: 'p1', width: 640, height: 480 }]),
+    '看图\n#(pic,p1,640,480)'
+  );
+  assert.equal(
+    appendTiebaPicturesToContent('   ', [{ picId: 'p1', width: 500, height: 500 }]),
+    '#(pic,p1,500,500)'
+  );
+
+  const reportUrl = buildTiebaReportUrl({ tid: '11254550506', pid: '154423072000', spid: '9988', fid: '42' });
+  assert.ok(reportUrl.startsWith('https://tieba.baidu.com/mo/q/complaint?'));
+  assert.ok(reportUrl.includes('tid=11254550506'));
+  assert.ok(reportUrl.includes('pid=154423072000'));
+  assert.ok(reportUrl.includes('cid=9988'));
+
+  const mem = new Map<string, string>();
+  const storage = createTiebaStorage({
+    async getItem(k) { return mem.get(k) ?? null; },
+    async setItem(k, v) { mem.set(k, v); },
+    async removeItem(k) { mem.delete(k); },
+  });
+  await storage.saveFavoriteStickers([
+    { id: 'stk1', localUri: 'file:///data/stk1.jpg', width: 400, height: 400, addedAt: 1000 },
+  ]);
+  const loaded = await storage.loadFavoriteStickers();
+  assert.equal(loaded.length, 1);
+  assert.equal(loaded[0].id, 'stk1');
 });
