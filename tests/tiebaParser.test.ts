@@ -14,6 +14,7 @@ import {
   parseHotTopicRelateThreads,
   parseHotTopicsPayload,
   parsePbPagePayload,
+  parsePersonalizedFeedPayload,
   parseSubFloorPayload,
 } from '../src/services/tiebaApi';
 import {
@@ -300,4 +301,28 @@ test('v1.0.2 internal Tieba link parser and official getTopicRelateThread JSON p
   assert.equal(relate.threads[0].replyNum, 206);
   assert.equal(relate.threads[0].forumName, '库隆峰吧');
   assert.equal(relate.threads[0].previewImages[0], 'https://a.com/1.jpg');
+
+  const personalized = parsePersonalizedFeedPayload({
+    forum_list: [{ id: '42', name: '三度笑话', avatar: 'https://a.com/f42.jpg' }],
+    thread_list: [
+      {
+        id: '10001',
+        title: '测试推荐帖A',
+        fname: '半壁江山雪之下',
+        forum_info: { avatar: 'https://a.com/f1.jpg' },
+        reply_num: 40,
+      },
+      {
+        id: '10002',
+        title: '测试推荐帖B',
+        fid: '42',
+        reply_num: 12,
+      },
+    ],
+  });
+  assert.equal(personalized.length, 2);
+  assert.equal(personalized[0].forumName, '半壁江山雪之下');
+  assert.equal(personalized[0].forumAvatar, 'https://a.com/f1.jpg');
+  assert.equal(personalized[1].forumName, '三度笑话');
+  assert.equal(personalized[1].forumAvatar, 'https://a.com/f42.jpg');
 });

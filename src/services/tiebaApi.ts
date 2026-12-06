@@ -197,14 +197,32 @@ function parseThreadRow(
     .trim();
   const title = String(raw.title || '').trim() || abstractText.slice(0, 48) || '无标题帖子';
   const imgs = extractMediaImages(raw.media);
-  const forumName = String(raw.forum_name || defaultForumName || '').trim();
-  const forumAvatar = upgradeHttps(String(raw.forum_avatar || defaultForumAvatar || '')) || undefined;
+  const forumInfo = asObj(raw.forum_info);
+  const forumObj = asObj(raw.forum);
+  const forumName = String(
+    raw.fname ||
+      raw.forum_name ||
+      forumInfo.name ||
+      forumObj.name ||
+      defaultForumName ||
+      ''
+  ).trim();
+  const forumAvatar =
+    upgradeHttps(
+      String(
+        raw.forum_avatar ||
+          forumInfo.avatar ||
+          forumObj.avatar ||
+          defaultForumAvatar ||
+          ''
+      )
+    ) || undefined;
   const agreeObj = asObj(raw.agree);
   const agreeNum = Number(raw.agree_num ?? agreeObj.agree_num ?? 0) || 0;
 
   return {
     tid: String(raw.id || raw.tid || ''),
-    fid: String(raw.fid || defaultFid || ''),
+    fid: String(raw.fid || raw.forum_id || forumInfo.id || forumObj.id || defaultFid || ''),
     forumName,
     forumAvatar,
     title,
@@ -260,10 +278,48 @@ export function parseFrsPagePayload(payload: Record<string, unknown>, fallbackKw
 
 export function parsePersonalizedFeedPayload(payload: Record<string, unknown>): TiebaThreadItem[] {
   const userMap = buildUserMap(payload.user_list);
+  const forumMap = new Map<string, { name: string; avatar?: string }>();
+  for (const f of [
+    ...asArr<Record<string, unknown>>(payload.forum_list),
+    ...asArr<Record<string, unknown>>(payload.forum_info_list),
+  ]) {
+    if (!f) continue;
+    const id = String(f.id || f.forum_id || f.fid || '');
+    const name = String(f.name || f.forum_name || f.fname || '').trim();
+    if (id && name) {
+      forumMap.set(id, {
+        name,
+        avatar: upgradeHttps(String(f.avatar || f.forum_avatar || '')) || undefined,
+      });
+    }
+  }
+
   const rawList = asArr<Record<string, unknown>>(payload.thread_list);
   return rawList
     .filter((row) => isPureTextImageThread(row))
-    .map((row) => parseThreadRow(row, userMap, String(row.forum_name || '贴吧推荐')));
+    .map((row) => {
+      const fid = String(row.fid || row.forum_id || asObj(row.forum_info).id || '');
+      const mappedForum = fid ? forumMap.get(fid) : undefined;
+      const fallbackName = String(
+        row.fname ||
+          row.forum_name ||
+          asObj(row.forum_info).name ||
+          asObj(row.forum).name ||
+          mappedForum?.name ||
+          ''
+      ).trim();
+      const fallbackAvatar =
+        upgradeHttps(
+          String(
+            row.forum_avatar ||
+              asObj(row.forum_info).avatar ||
+              asObj(row.forum).avatar ||
+              mappedForum?.avatar ||
+              ''
+          )
+        ) || undefined;
+      return parseThreadRow(row, userMap, fallbackName, fallbackAvatar, fid || undefined);
+    });
 }
 
 export function parsePbPagePayload(payload: Record<string, unknown>, fallbackTid: string): TiebaThreadDetail {
