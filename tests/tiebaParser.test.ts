@@ -1,0 +1,194 @@
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import test from 'node:test';
+
+import { buildTiebaPalette, clampCardOpacity } from '../src/constants/tiebaTheme';
+import { md5Hex, signTiebaParams } from '../src/services/md5';
+import { createTiebaStorage, type KeyValueStorage } from '../src/services/storageCore';
+import {
+  isPureTextImageThread,
+  parseContentSegments,
+  parseFrsPagePayload,
+  parseHotTopicsPayload,
+  parsePbPagePayload,
+  parseSubFloorPayload,
+} from '../src/services/tiebaApi';
+import {
+  computeDialedPage,
+  extractTidFromInput,
+  formatCount,
+  matchesBlockedKeyword,
+  parseBaiduCookie,
+  resolveCyclicSwipeIndex,
+  resolvePortraitUrl,
+  resolveSwipePageTarget,
+  resolveTiebaEmojiUrl,
+} from '../src/services/tiebaHelpers';
+
+test('pure-TS md5Hex matches Node crypto MD5 for ASCII and UTF-8 Chinese strings', () => {
+  for (const s of ['', 'hello', 'kw=黑神话pn=1tiebaclient!!!', 'steam_test_1234567890']) {
+    const expected = crypto.createHash('md5').update(s, 'utf8').digest('hex');
+    assert.equal(md5Hex(s), expected);
+  }
+  const signed = signTiebaParams({ pn: '1', kw: 'steam' });
+  const expectedSign = crypto
+    .createHash('md5')
+    .update('kw=steampn=1tiebaclient!!!', 'utf8')
+    .digest('hex')
+    .toUpperCase();
+  assert.equal(signed, expectedSign);
+});
+
+test('isPureTextImageThread filters out short videos, livestreams, and ads strictly', () => {
+  assert.equal(
+    isPureTextImageThread({ id: 1001, title: '纯图文好帖', media: [{ type: 3, src_pic: 'https://a.jpg' }] }),
+    true
+  );
+  assert.equal(
+    isPureTextImageThread({ id: 1002, title: '短视频帖', video_info: { video_url: 'https://v.mp4' } }),
+    false
+  );
+  assert.equal(
+    isPureTextImageThread({ id: 1003, title: '视频媒体帖', media: [{ type: 5 }] }),
+    false
+  );
+  assert.equal(
+    isPureTextImageThread({ id: 1004, title: '直播贴', is_livepost: 1 }),
+    false
+  );
+  assert.equal(
+    isPureTextImageThread({ id: 1005, title: '推广广告', is_ad: 1 }),
+    false
+  );
+  assert.equal(
+    isPureTextImageThread({ id: 1006, title: '短视频类型', thread_type: 40 }),
+    false
+  );
+});
+
+test('parseFrsPagePayload joins user_list, extracts 1-3 images, and drops video threads', () => {
+  const res = parseFrsPagePayload(
+    {
+      forum: { id: 707597, name: 'steam', avatar: 'http://img.baidu.com/f.jpg', member_num: 4880000 },
+      page: { current_page: 1, total_page: 10, has_more: 1 },
+      user_list: [{ id: 888, name_show: '冰蓝猫娘', portrait: 'tb.1.abc', level_id: 12 }],
+      thread_list: [
+        {
+          id: 9001,
+          title: '晒一下新装的纯白海景房主机',
+          author_id: 888,
+          reply_num: 42,
+          agree_num: 18,
+          create_time: 1796540000,
+          last_time_int: 1796550000,
+          media: [
+            { type: 3, src_pic: 'https://tiebapic.baidu.com/1.jpg' },
+            { type: 3, src_pic: 'https://tiebapic.baidu.com/2.jpg' },
+            { type: 3, src_pic: 'https://tiebapic.baidu.com/3.jpg' },
+            { type: 3, src_pic: 'https://tiebapic.baidu.com/4.jpg' },
+          ],
+        },
+        {
+          id: 9002,
+          title: '短视频测试',
+          author_id: 888,
+          video_info: { video_duration: 30 },
+        },
+      ],
+    },
+    'steam'
+  );
+  assert.equal(res.bar.name, 'steam');
+  assert.equal(res.hasMore, true);
+  assert.equal(res.threads.length, 1);
+  assert.equal(res.threads[0].authorName, '冰蓝猫娘');
+  assert.equal(res.threads[0].previewImages.length, 3);
+  assert.equal(res.threads[0].totalImageCount, 4);
+});
+
+test('parsePbPagePayload & parseSubFloorPayload parse rich content, emoji, images, and floor-in-floor', () => {
+  const detail = parsePbPagePayload(
+    {
+      forum: { id: 10, name: '图拉丁' },
+      thread: { id: 5550001, title: '千元神机配置单', author: { id: 101 }, reply_num: 25 },
+      page: { current_page: 1, total_page: 2, has_more: 1 },
+      user_list: [
+        { id: 101, name_show: '垃圾佬甲', portrait: 'tb.1.lz', level_id: 11 },
+        { id: 202, name_show: '吧友乙', portrait: 'tb.1.b', level_id: 7 },
+      ],
+      post_list: [
+        {
+          id: 7001,
+          floor: 1,
+          author_id: 101,
+          time: 1796550000,
+          content: [
+            { type: 0, text: '直接看图' },
+            { type: 2, text: 'image_emoticon22', c: '笑眼' },
+            { type: 3, cdn_src_active: 'https://tiebapic.baidu.com/a.jpg', origin_src: 'https://tiebapic.baidu.com/orig.jpg', bsize: '800,600' },
+          ],
+          sub_post_number: 1,
+          sub_post_list: {
+            sub_post_list: [
+              { id: 8001, author_id: 202, time: 1796550100, content: [{ type: 0, text: '好配置！' }] },
+            ],
+          },
+        },
+      ],
+    },
+    '5550001'
+  );
+  assert.equal(detail.title, '千元神机配置单');
+  assert.equal(detail.posts[0].isLz, true);
+  assert.equal(detail.posts[0].content.length, 3);
+  assert.equal(detail.posts[0].subPosts[0].authorName, '吧友乙');
+
+  const fl = parseSubFloorPayload({
+    page: { current_page: 1, total_page: 1, total_count: 1 },
+    subpost_list: [{ id: 8001, author: { id: 202, name_show: '吧友乙' }, time: 1796550100, content: [{ type: 0, text: '展开楼中楼' }] }],
+  });
+  assert.equal(fl.subPosts.length, 1);
+  assert.equal(fl.subPosts[0].content[0].text, '展开楼中楼');
+});
+
+test('helpers, cookie parsing, hot topics, blocked keywords, swipe gestures, and storage work cleanly', async () => {
+  assert.deepEqual(parseBaiduCookie('BDUSS=abc123token; STOKEN=stk999'), {
+    bduss: 'abc123token',
+    stoken: 'stk999',
+  });
+  assert.equal(extractTidFromInput('https://tieba.baidu.com/p/11263559125?see_lz=1'), '11263559125');
+  assert.equal(extractTidFromInput('11263559125'), '11263559125');
+  assert.equal(formatCount(4880201), '488.0万');
+  assert.ok(resolvePortraitUrl('tb.1.xyz')?.includes('tb.1.xyz'));
+  assert.ok(resolveTiebaEmojiUrl('image_emoticon22')?.endsWith('image_emoticon22.png'));
+  assert.equal(matchesBlockedKeyword('二游节奏大战', ['节奏', '引战']), true);
+  assert.equal(matchesBlockedKeyword('装机分享', ['节奏', '引战']), false);
+  assert.deepEqual(resolveCyclicSwipeIndex(-70, 0, 1, 2), { nextIndex: 0, direction: 1 });
+  assert.deepEqual(resolveCyclicSwipeIndex(70, 0, 0, 2), { nextIndex: 1, direction: -1 });
+  assert.equal(resolveSwipePageTarget(-70, 0, 1, 3), 2);
+  assert.equal(computeDialedPage('99', 1, 12), 12);
+
+  const hot = parseHotTopicsPayload({
+    data: { bang_topic: { topic_list: [{ topic_id: '1', topic_name: '热议话题A', discuss_num: 120000 }] } },
+  });
+  assert.equal(hot.length, 1);
+  assert.equal(hot[0].topicName, '热议话题A');
+
+  const segs = parseContentSegments([{ type: 5 }]);
+  assert.equal(segs[0].type, 'video_filtered');
+
+  assert.equal(clampCardOpacity(0.1), 0.25);
+  assert.equal(buildTiebaPalette(false, 0.8).accent, '#2B6DF6');
+
+  const map = new Map<string, string>();
+  const kv: KeyValueStorage = {
+    async getItem(k) { return map.get(k) ?? null; },
+    async setItem(k, v) { map.set(k, v); },
+    async removeItem(k) { map.delete(k); },
+  };
+  const storage = createTiebaStorage(kv);
+  await storage.saveBlockedKeywords(['引战', '  ', '引战']);
+  assert.deepEqual(await storage.loadBlockedKeywords(), ['引战']);
+  await storage.saveCardOpacity(0.82);
+  assert.equal(await storage.loadCardOpacity(), 0.82);
+});

@@ -1,0 +1,745 @@
+import { Ionicons } from '@expo/vector-icons';
+import { Image as ExpoImage } from 'expo-image';
+import { useRouter } from 'expo-router';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  ActivityIndicator,
+  Animated,
+  Dimensions,
+  Pressable,
+  StyleSheet,
+  Text,
+  View,
+} from 'react-native';
+import {
+  FlatList as GHFlatList,
+  GestureDetector,
+  RefreshControl as GHRefreshControl,
+  usePanGesture,
+} from 'react-native-gesture-handler';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+
+import { TiebaThreadCard } from '@/components/TiebaThreadCard';
+import { ANDROID_SAFE_TEXT_PROPS } from '@/constants/textSafety';
+import { getCardShadow } from '@/constants/tiebaTheme';
+import { useApp } from '@/context/AppContext';
+import { tiebaApi } from '@/services/tiebaApi';
+import {
+  formatCount,
+  matchesBlockedKeyword,
+  resolveCyclicSwipeIndex,
+} from '@/services/tiebaHelpers';
+import type { TiebaHotTopic, TiebaThreadItem } from '@/types/tieba';
+
+type FeedTab = 'recommend' | 'hot';
+
+const TABS: Array<{ key: FeedTab; label: string }> = [
+  { key: 'recommend', label: '纯净推荐' },
+  { key: 'hot', label: '贴吧热议' },
+];
+
+export default function RecommendFeedScreen() {
+  const router = useRouter();
+  const insets = useSafeAreaInsets();
+  const { palette, session, followedBars, blockedKeywords } = useApp();
+
+  const [activeTab, setActiveTab] = useState<FeedTab>('recommend');
+  const [threads, setThreads] = useState<TiebaThreadItem[]>([]);
+  const [hotTopics, setHotTopics] = useState<TiebaHotTopic[]>([]);
+  const [page, setPage] = useState(1);
+  const [loading, setLoading] = useState(true);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  const [trackWidth, setTrackWidth] = useState(0);
+  const segX = useRef(new Animated.Value(0)).current;
+  const segReadyRef = useRef(false);
+  const contentAnim = useRef(new Animated.Value(1)).current;
+  const slideDirRef = useRef<1 | -1>(1);
+  const swipeOffsetAnim = useRef(new Animated.Value(0)).current;
+  const swipeStartXRef = useRef(0);
+  const [swipeHint, setSwipeHint] = useState<{
+    direction: 1 | -1;
+    targetLabel: string;
+    ready: boolean;
+  } | null>(null);
+  const swipeHintRef = useRef<typeof swipeHint>(null);
+
+  const activeIdx = TABS.findIndex((t) => t.key === activeTab);
+  const segWidth = trackWidth > 6 ? (trackWidth - 6) / TABS.length : 0;
+
+  useEffect(() => {
+    if (segWidth <= 0) return;
+    const targetX = activeIdx * segWidth;
+    if (!segReadyRef.current) {
+      segReadyRef.current = true;
+      segX.setValue(targetX);
+    } else {
+      Animated.spring(segX, {
+        toValue: targetX,
+        stiffness: 300,
+        damping: 26,
+        mass: 0.7,
+        useNativeDriver: true,
+      }).start();
+    }
+  }, [activeIdx, segWidth, segX]);
+
+  const animateSwitch = useCallback(() => {
+    contentAnim.setValue(0);
+    Animated.timing(contentAnim, {
+      toValue: 1,
+      duration: 210,
+      useNativeDriver: true,
+    }).start();
+  }, [contentAnim]);
+
+  const followedNames = useMemo(() => followedBars.map((b) => b.name), [followedBars]);
+
+  const loadRecommend = useCallback(
+    async (targetPage = 1, append = false, isRefresh = false) => {
+      if (!append && !isRefresh) setLoading(true);
+      else if (append) setLoadingMore(true);
+      setErrorMsg(null);
+      try {
+        const items = await tiebaApi.fetchSmartRecommendedFeed({
+          page: targetPage,
+          session,
+          followedBarNames: followedNames,
+        });
+        setPage(targetPage);
+        setThreads((prev) => {
+          if (!append) return items;
+          const seen = new Set(prev.map((x) => x.tid));
+          return [...prev, ...items.filter((x) => !seen.has(x.tid))];
+        });
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : '加载推荐流失败');
+      } finally {
+        setLoading(false);
+        setLoadingMore(false);
+      }
+    },
+    [session, followedNames]
+  );
+
+  const loadHotTopics = useCallback(async (isRefresh = false) => {
+    if (!isRefresh) setLoading(true);
+    setErrorMsg(null);
+    try {
+      const list = await tiebaApi.fetchHotTopics();
+      setHotTopics(list);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : '加载贴吧热议失败');
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    loadRecommend(1, false);
+  }, [loadRecommend]);
+
+  const handleSwitchTab = useCallback(
+    (nextTab: FeedTab, nextIdx: number, explicitDir?: 1 | -1) => {
+      if (nextTab === activeTab) return;
+      slideDirRef.current = explicitDir ?? (nextIdx >= activeIdx ? 1 : -1);
+      setActiveTab(nextTab);
+      animateSwitch();
+      if (nextTab === 'hot' && hotTopics.length === 0) {
+        loadHotTopics(false);
+      } else if (nextTab === 'recommend' && threads.length === 0) {
+        loadRecommend(1, false);
+      }
+    },
+    [activeTab, activeIdx, animateSwitch, hotTopics.length, threads.length, loadHotTopics, loadRecommend]
+  );
+
+  const swipeStateRef = useRef({ activeIdx, handleSwitchTab });
+  swipeStateRef.current = { activeIdx, handleSwitchTab };
+
+  const resetSwipeVisual = useCallback(() => {
+    if (swipeHintRef.current !== null) {
+      swipeHintRef.current = null;
+      setSwipeHint(null);
+    }
+    Animated.spring(swipeOffsetAnim, {
+      toValue: 0,
+      useNativeDriver: true,
+      speed: 24,
+      bounciness: 4,
+    }).start();
+  }, [swipeOffsetAnim]);
+
+  const swipePanConfig = useMemo(
+    () => ({
+      disableReanimated: true as const,
+      runOnJS: true,
+      activeOffsetX: [-18, 18] as [number, number],
+      failOffsetY: [-18, 18] as [number, number],
+      onBegin: (e: { absoluteX: number }) => {
+        swipeStartXRef.current = e.absoluteX;
+      },
+      onUpdate: (e: { translationX: number }) => {
+        const screenW = Dimensions.get('window').width;
+        if (swipeStartXRef.current < 18 || swipeStartXRef.current > screenW - 18) return;
+        const dx = e.translationX;
+        swipeOffsetAnim.setValue(Math.max(-42, Math.min(42, dx * 0.32)));
+        if (Math.abs(dx) < 16) return;
+        const cur = swipeStateRef.current.activeIdx;
+        const direction: 1 | -1 = dx < 0 ? 1 : -1;
+        const nextIdx = (cur + (direction === 1 ? 1 : -1) + TABS.length) % TABS.length;
+        const targetLabel = TABS[nextIdx].label;
+        const ready = Math.abs(dx) >= 52;
+        const prev = swipeHintRef.current;
+        if (!prev || prev.direction !== direction || prev.targetLabel !== targetLabel || prev.ready !== ready) {
+          const next = { direction, targetLabel, ready };
+          swipeHintRef.current = next;
+          setSwipeHint(next);
+        }
+      },
+      onDeactivate: (e: { translationX: number; velocityX: number; canceled: boolean }) => {
+        resetSwipeVisual();
+        if (e.canceled) return;
+        const screenW = Dimensions.get('window').width;
+        if (swipeStartXRef.current < 18 || swipeStartXRef.current > screenW - 18) return;
+        const { activeIdx: cur, handleSwitchTab: go } = swipeStateRef.current;
+        const resolved = resolveCyclicSwipeIndex(e.translationX, e.velocityX / 1000, cur, TABS.length);
+        if (resolved) {
+          const t = TABS[resolved.nextIndex];
+          go(t.key, resolved.nextIndex, resolved.direction);
+        }
+      },
+      onFinalize: resetSwipeVisual,
+    }),
+    [resetSwipeVisual, swipeOffsetAnim]
+  );
+
+  const swipeGesture = usePanGesture(swipePanConfig);
+
+  const visibleThreads = useMemo(
+    () =>
+      threads.filter(
+        (t) =>
+          !matchesBlockedKeyword(t.title, blockedKeywords) &&
+          !matchesBlockedKeyword(t.abstractText || '', blockedKeywords)
+      ),
+    [threads, blockedKeywords]
+  );
+
+  return (
+    <View style={styles.container}>
+      {/* Frosted Glacier Header */}
+      <View
+        style={[
+          styles.header,
+          {
+            paddingTop: Math.max(insets.top, 10) + 6,
+            backgroundColor: palette.surface,
+            borderBottomColor: palette.divider,
+          },
+        ]}
+      >
+        <View style={styles.headerTopRow}>
+          <View style={styles.brandRow}>
+            <View style={[styles.brandBadge, { backgroundColor: palette.accentSoft }]}>
+              <Ionicons name="snow" size={16} color={palette.accent} />
+            </View>
+            <View>
+              <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.brandTitle, { color: palette.text }]}>
+                百度贴吧纯净版
+              </Text>
+              <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.brandSub, { color: palette.textMuted }]}>
+                纯图文零广告 · 自动过滤短视频
+              </Text>
+            </View>
+          </View>
+
+          <Pressable
+            onPress={() => router.push('/(tabs)/bars')}
+            style={[
+              styles.quickSearchBtn,
+              { backgroundColor: palette.glassBg, borderColor: palette.glassBorder },
+            ]}
+          >
+            <Ionicons name="search-outline" size={16} color={palette.accent} />
+            <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.quickSearchText, { color: palette.textSecondary }]}>
+              搜吧/帖
+            </Text>
+          </Pressable>
+        </View>
+
+        {/* Spring-Animated Segmented Bar */}
+        <View
+          style={[styles.segTrack, { backgroundColor: palette.surfaceAlt }]}
+          onLayout={(e) => {
+            const w = e.nativeEvent.layout.width;
+            if (w > 0 && Math.abs(w - trackWidth) > 1) setTrackWidth(w);
+          }}
+        >
+          {segWidth > 0 ? (
+            <Animated.View
+              pointerEvents="none"
+              style={[
+                styles.segSlider,
+                getCardShadow(palette, 'sm'),
+                {
+                  width: segWidth,
+                  backgroundColor: palette.card,
+                  borderColor: palette.glassBorder,
+                  transform: [{ translateX: segX }],
+                },
+              ]}
+            />
+          ) : null}
+
+          {TABS.map((tab, idx) => {
+            const active = activeTab === tab.key;
+            return (
+              <Pressable
+                key={tab.key}
+                onPress={() => handleSwitchTab(tab.key, idx)}
+                style={styles.segBtn}
+              >
+                <Text
+                  {...ANDROID_SAFE_TEXT_PROPS}
+                  style={[
+                    styles.segText,
+                    {
+                      color: active ? palette.accent : palette.textSecondary,
+                      fontWeight: active ? '700' : '500',
+                    },
+                  ]}
+                  numberOfLines={1}
+                >
+                  {tab.label}
+                </Text>
+              </Pressable>
+            );
+          })}
+        </View>
+      </View>
+
+      {/* Cyclic Swipeable Feed Body */}
+      <GestureDetector gesture={swipeGesture}>
+        <Animated.View
+          style={[
+            styles.body,
+            {
+              opacity: contentAnim,
+              transform: [
+                {
+                  translateX: Animated.add(
+                    contentAnim.interpolate({
+                      inputRange: [0, 1],
+                      outputRange: [slideDirRef.current * 22, 0],
+                    }),
+                    swipeOffsetAnim
+                  ),
+                },
+              ],
+            },
+          ]}
+        >
+          {loading && (activeTab === 'recommend' ? threads.length === 0 : hotTopics.length === 0) ? (
+            <View style={styles.center}>
+              <View style={[styles.emptyCard, { backgroundColor: palette.card, borderColor: palette.glassBorder }]}>
+                <ActivityIndicator size="large" color={palette.accent} />
+                <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.hintText, { color: palette.textSecondary }]}>
+                  正在筛选纯净图文内容…
+                </Text>
+              </View>
+            </View>
+          ) : activeTab === 'recommend' ? (
+            <GHFlatList
+              data={visibleThreads}
+              keyExtractor={(item, idx) => `${item.tid}_${idx}`}
+              contentContainerStyle={visibleThreads.length === 0 ? styles.emptyList : styles.listContent}
+              overScrollMode="always"
+              refreshControl={
+                <GHRefreshControl
+                  refreshing={refreshing}
+                  onRefresh={async () => {
+                    setRefreshing(true);
+                    await loadRecommend(1, false, true);
+                    setRefreshing(false);
+                  }}
+                  colors={[palette.accent]}
+                  progressBackgroundColor={palette.surface}
+                  tintColor={palette.accent}
+                />
+              }
+              renderItem={({ item }) => (
+                <TiebaThreadCard
+                  item={item}
+                  showBarBadge
+                  onBarPress={(kw) =>
+                    router.push({ pathname: '/bar/[kw]', params: { kw } })
+                  }
+                  onPress={() =>
+                    router.push({
+                      pathname: '/thread/[tid]',
+                      params: { tid: item.tid, title: item.title, kw: item.forumName },
+                    })
+                  }
+                />
+              )}
+              onEndReachedThreshold={0.4}
+              onEndReached={() => {
+                if (!loadingMore && !loading && visibleThreads.length > 0) {
+                  loadRecommend(page + 1, true);
+                }
+              }}
+              ListEmptyComponent={
+                <View style={styles.center}>
+                  <View style={[styles.emptyCard, { backgroundColor: palette.card, borderColor: palette.glassBorder }]}>
+                    <Ionicons name="sparkles-outline" size={34} color={palette.accent} />
+                    <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.hintText, { color: palette.text }]}>
+                      {errorMsg || '暂时没有可展示的纯净图文帖子'}
+                    </Text>
+                    <Pressable
+                      onPress={() => loadRecommend(1, false)}
+                      style={[styles.retryBtn, { borderColor: palette.accent }]}
+                    >
+                      <Text style={{ color: palette.accent, fontWeight: '700' }}>重新加载</Text>
+                    </Pressable>
+                  </View>
+                </View>
+              }
+              ListFooterComponent={
+                loadingMore ? (
+                  <View style={styles.footerLoader}>
+                    <ActivityIndicator size="small" color={palette.accent} />
+                    <Text style={{ color: palette.textSecondary, fontSize: 12.5 }}>加载更多推荐…</Text>
+                  </View>
+                ) : visibleThreads.length > 0 ? (
+                  <Pressable
+                    onPress={() => loadRecommend(page + 1, true)}
+                    style={[
+                      styles.loadMoreBtn,
+                      { backgroundColor: palette.card, borderColor: palette.glassBorder },
+                    ]}
+                  >
+                    <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.loadMoreText, { color: palette.accent }]}>
+                      加载更多纯图文好帖
+                    </Text>
+                  </Pressable>
+                ) : undefined
+              }
+            />
+          ) : (
+            <GHFlatList
+              data={hotTopics}
+              keyExtractor={(item, idx) => `${item.topicId}_${idx}`}
+              contentContainerStyle={hotTopics.length === 0 ? styles.emptyList : styles.listContent}
+              overScrollMode="always"
+              refreshControl={
+                <GHRefreshControl
+                  refreshing={refreshing}
+                  onRefresh={async () => {
+                    setRefreshing(true);
+                    await loadHotTopics(true);
+                    setRefreshing(false);
+                  }}
+                  colors={[palette.accent]}
+                  progressBackgroundColor={palette.surface}
+                  tintColor={palette.accent}
+                />
+              }
+              renderItem={({ item, index }) => (
+                <Pressable
+                  onPress={() =>
+                    router.push({
+                      pathname: '/bar/[kw]',
+                      params: { kw: item.topicName.slice(0, 14), search: item.topicName },
+                    })
+                  }
+                  style={({ pressed }) => [
+                    styles.hotCard,
+                    getCardShadow(palette, 'sm'),
+                    {
+                      backgroundColor: pressed ? palette.surfaceAlt : palette.card,
+                      borderColor: palette.glassBorder,
+                    },
+                  ]}
+                >
+                  <View
+                    style={[
+                      styles.rankBadge,
+                      {
+                        backgroundColor:
+                          index < 3 ? palette.accent : palette.surfaceAlt,
+                      },
+                    ]}
+                  >
+                    <Text
+                      style={[
+                        styles.rankText,
+                        { color: index < 3 ? '#FFFFFF' : palette.textSecondary },
+                      ]}
+                    >
+                      {index + 1}
+                    </Text>
+                  </View>
+                  <View style={styles.hotBody}>
+                    <Text
+                      {...ANDROID_SAFE_TEXT_PROPS}
+                      style={[styles.hotTitle, { color: palette.text }]}
+                      numberOfLines={2}
+                    >
+                      {item.topicName}
+                    </Text>
+                    {item.topicDesc ? (
+                      <Text
+                        {...ANDROID_SAFE_TEXT_PROPS}
+                        style={[styles.hotDesc, { color: palette.textSecondary }]}
+                        numberOfLines={2}
+                      >
+                        {item.topicDesc}
+                      </Text>
+                    ) : null}
+                    <Text style={[styles.hotMeta, { color: palette.textMuted }]}>
+                      🔥 {formatCount(item.discussNum)} 实时讨论
+                    </Text>
+                  </View>
+                  {item.topicPic ? (
+                    <ExpoImage
+                      source={{ uri: item.topicPic }}
+                      style={styles.hotThumb}
+                      contentFit="cover"
+                      cachePolicy="memory-disk"
+                    />
+                  ) : null}
+                </Pressable>
+              )}
+            />
+          )}
+        </Animated.View>
+      </GestureDetector>
+
+      {swipeHint ? (
+        <View pointerEvents="none" style={styles.swipeHintOverlay}>
+          <View
+            style={[
+              styles.swipeHintPill,
+              getCardShadow(palette, 'glass'),
+              {
+                backgroundColor: palette.glassStrongBg,
+                borderColor: swipeHint.ready ? palette.accent : palette.glassBorder,
+              },
+            ]}
+          >
+            {swipeHint.direction === -1 ? (
+              <Ionicons name="chevron-back" size={16} color={swipeHint.ready ? palette.accent : palette.textSecondary} />
+            ) : null}
+            <Text
+              {...ANDROID_SAFE_TEXT_PROPS}
+              style={[styles.swipeHintText, { color: swipeHint.ready ? palette.accent : palette.text }]}
+            >
+              {swipeHint.ready ? `松手切到「${swipeHint.targetLabel}」` : `继续滑动 → ${swipeHint.targetLabel}`}
+            </Text>
+            {swipeHint.direction === 1 ? (
+              <Ionicons name="chevron-forward" size={16} color={swipeHint.ready ? palette.accent : palette.textSecondary} />
+            ) : null}
+          </View>
+        </View>
+      ) : null}
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  container: { flex: 1 },
+  header: {
+    paddingHorizontal: 14,
+    paddingBottom: 10,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    gap: 10,
+  },
+  headerTopRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 10,
+  },
+  brandRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 9,
+  },
+  brandBadge: {
+    width: 34,
+    height: 34,
+    borderRadius: 12,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  brandTitle: {
+    fontSize: 16.5,
+    fontWeight: '700',
+  },
+  brandSub: {
+    fontSize: 11,
+  },
+  quickSearchBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 11,
+    paddingVertical: 7,
+    borderRadius: 16,
+    borderWidth: 1,
+  },
+  quickSearchText: {
+    fontSize: 12,
+    fontWeight: '700',
+    paddingRight: 1,
+  },
+  segTrack: {
+    flexDirection: 'row',
+    borderRadius: 14,
+    padding: 3,
+    position: 'relative',
+  },
+  segSlider: {
+    position: 'absolute',
+    top: 3,
+    bottom: 3,
+    left: 3,
+    borderRadius: 11,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  segBtn: {
+    flex: 1,
+    paddingVertical: 8,
+    alignItems: 'center',
+    justifyContent: 'center',
+    zIndex: 2,
+  },
+  segText: {
+    width: '100%',
+    textAlign: 'center',
+    fontSize: 13,
+  },
+  body: { flex: 1 },
+  listContent: {
+    paddingVertical: 6,
+    paddingBottom: 96,
+  },
+  emptyList: {
+    flexGrow: 1,
+    paddingBottom: 96,
+  },
+  center: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    padding: 28,
+  },
+  emptyCard: {
+    alignItems: 'center',
+    paddingHorizontal: 24,
+    paddingVertical: 20,
+    borderRadius: 20,
+    borderWidth: 1,
+    gap: 10,
+  },
+  hintText: {
+    fontSize: 14,
+    textAlign: 'center',
+    fontWeight: '500',
+  },
+  retryBtn: {
+    borderWidth: 1,
+    borderRadius: 12,
+    paddingHorizontal: 18,
+    paddingVertical: 7,
+  },
+  footerLoader: {
+    paddingVertical: 16,
+    flexDirection: 'row',
+    justifyContent: 'center',
+    alignItems: 'center',
+    gap: 8,
+  },
+  loadMoreBtn: {
+    marginHorizontal: 14,
+    marginVertical: 10,
+    paddingVertical: 11,
+    borderRadius: 18,
+    borderWidth: 1,
+    alignItems: 'center',
+  },
+  loadMoreText: {
+    fontSize: 13.5,
+    fontWeight: '700',
+  },
+  hotCard: {
+    marginHorizontal: 12,
+    marginVertical: 5,
+    borderRadius: 18,
+    borderWidth: 1,
+    padding: 13,
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 10,
+  },
+  rankBadge: {
+    width: 24,
+    height: 24,
+    borderRadius: 8,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginTop: 1,
+  },
+  rankText: {
+    fontSize: 12,
+    fontWeight: '700',
+    fontVariant: ['tabular-nums'],
+  },
+  hotBody: {
+    flex: 1,
+    gap: 4,
+  },
+  hotTitle: {
+    fontSize: 15,
+    fontWeight: '700',
+    lineHeight: 20,
+  },
+  hotDesc: {
+    fontSize: 12.5,
+    lineHeight: 17.5,
+  },
+  hotMeta: {
+    fontSize: 11.5,
+    marginTop: 2,
+  },
+  hotThumb: {
+    width: 68,
+    height: 68,
+    borderRadius: 12,
+  },
+  swipeHintOverlay: {
+    position: 'absolute',
+    top: '44%',
+    left: 0,
+    right: 0,
+    alignItems: 'center',
+    zIndex: 25,
+  },
+  swipeHintPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingHorizontal: 15,
+    paddingVertical: 9,
+    borderRadius: 20,
+    borderWidth: 1.2,
+  },
+  swipeHintText: {
+    fontSize: 12.5,
+    fontWeight: '700',
+    paddingHorizontal: 2,
+  },
+});

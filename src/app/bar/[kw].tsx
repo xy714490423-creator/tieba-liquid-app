@@ -1,0 +1,485 @@
+import { Ionicons } from '@expo/vector-icons';
+import { Image as ExpoImage } from 'expo-image';
+import { Stack, useLocalSearchParams, useRouter } from 'expo-router';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  ActivityIndicator,
+  Alert,
+  Animated,
+  Pressable,
+  StyleSheet,
+  Text,
+  TextInput,
+  View,
+} from 'react-native';
+import {
+  FlatList as GHFlatList,
+  RefreshControl as GHRefreshControl,
+} from 'react-native-gesture-handler';
+
+import { GlacierBackdrop } from '@/components/GlacierBackdrop';
+import { TiebaThreadCard } from '@/components/TiebaThreadCard';
+import { ANDROID_SAFE_TEXT_PROPS } from '@/constants/textSafety';
+import { getCardShadow } from '@/constants/tiebaTheme';
+import { useApp } from '@/context/AppContext';
+import { tiebaApi } from '@/services/tiebaApi';
+import { formatCount, matchesBlockedKeyword } from '@/services/tiebaHelpers';
+import type { TiebaBarInfo, TiebaThreadItem } from '@/types/tieba';
+
+type SortTab = 'reply' | 'new' | 'good';
+
+export default function BarDetailScreen() {
+  const params = useLocalSearchParams<{ kw: string; search?: string }>();
+  const router = useRouter();
+  const { palette, session, recordVisitedBar, blockedKeywords } = useApp();
+
+  const kw = (params.kw || '').trim();
+  const [barInfo, setBarInfo] = useState<TiebaBarInfo | null>(null);
+  const [threads, setThreads] = useState<TiebaThreadItem[]>([]);
+  const [sortTab, setSortTab] = useState<SortTab>('reply');
+  const [searchText, setSearchText] = useState(params.search || '');
+  const [activeWord, setActiveWord] = useState(params.search || '');
+  const [page, setPage] = useState(1);
+  const [hasMore, setHasMore] = useState(true);
+  const [loading, setLoading] = useState(true);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+  const [signing, setSigning] = useState(false);
+  const [signedHere, setSignedHere] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  const loadingMoreRef = useRef(false);
+  const listAnim = useRef(new Animated.Value(1)).current;
+
+  const animateChange = useCallback(() => {
+    listAnim.setValue(0);
+    Animated.timing(listAnim, { toValue: 1, duration: 200, useNativeDriver: true }).start();
+  }, [listAnim]);
+
+  const loadThreads = useCallback(
+    async (targetPage: number, append: boolean, wordOverride?: string, isRefresh = false) => {
+      if (!kw) return;
+      if (append && loadingMoreRef.current) return;
+      const word = wordOverride !== undefined ? wordOverride : activeWord;
+      if (!append && !isRefresh) setLoading(true);
+      else if (append) {
+        loadingMoreRef.current = true;
+        setLoadingMore(true);
+      }
+      setErrorMsg(null);
+
+      try {
+        if (word.trim()) {
+          const list = await tiebaApi.searchThreadsInBar({
+            kw,
+            word: word.trim(),
+            page: targetPage,
+            session,
+          });
+          setPage(targetPage);
+          setHasMore(list.length >= 10);
+          setThreads((prev) => {
+            if (!append) return list;
+            const seen = new Set(prev.map((x) => x.tid));
+            return [...prev, ...list.filter((x) => !seen.has(x.tid))];
+          });
+        } else {
+          const res = await tiebaApi.fetchBarThreads({
+            kw,
+            page: targetPage,
+            sortType: sortTab === 'new' ? 5 : 0,
+            goodOnly: sortTab === 'good',
+            session,
+          });
+          setBarInfo(res.bar);
+          if (res.bar.isSigned) setSignedHere(true);
+          if (targetPage === 1 && !append) {
+            recordVisitedBar(res.bar).catch(() => undefined);
+          }
+          setPage(targetPage);
+          setHasMore(res.hasMore);
+          setThreads((prev) => {
+            if (!append) return res.threads;
+            const seen = new Set(prev.map((x) => x.tid));
+            return [...prev, ...res.threads.filter((x) => !seen.has(x.tid))];
+          });
+        }
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : '加载贴吧失败');
+      } finally {
+        setLoading(false);
+        loadingMoreRef.current = false;
+        setLoadingMore(false);
+      }
+    },
+    [kw, activeWord, sortTab, session, recordVisitedBar]
+  );
+
+  useEffect(() => {
+    loadThreads(1, false);
+  }, [loadThreads]);
+
+  const handleSignBar = async () => {
+    if (!session) {
+      Alert.alert('请先登录', '登录百度贴吧账号即可一键签到本吧。', [
+        { text: '取消', style: 'cancel' },
+        { text: '去登录', onPress: () => router.push('/login') },
+      ]);
+      return;
+    }
+    setSigning(true);
+    const res = await tiebaApi.signBar(session, barInfo?.name || kw);
+    setSigning(false);
+    if (res === 'signed') {
+      setSignedHere(true);
+      Alert.alert('签到成功', `已在「${barInfo?.name || kw}吧」完成今日签到！`);
+    } else if (res === 'already') {
+      setSignedHere(true);
+      Alert.alert('今日已签', `今天已经在「${barInfo?.name || kw}吧」签过到啦。`);
+    } else {
+      Alert.alert('签到未成功', '可能需要先关注该吧或稍后再试。');
+    }
+  };
+
+  const visibleThreads = useMemo(
+    () =>
+      threads.filter(
+        (t) =>
+          !matchesBlockedKeyword(t.title, blockedKeywords) &&
+          !matchesBlockedKeyword(t.abstractText || '', blockedKeywords)
+      ),
+    [threads, blockedKeywords]
+  );
+
+  return (
+    <View style={styles.container}>
+      <GlacierBackdrop />
+      <Stack.Screen
+        options={{
+          title: `${barInfo?.name || kw}吧`,
+          headerRight: () => (
+            <Pressable
+              onPress={handleSignBar}
+              disabled={signing}
+              style={[
+                styles.headerSignBtn,
+                {
+                  backgroundColor: signedHere ? palette.surfaceAlt : palette.accent,
+                  borderColor: signedHere ? palette.glassBorder : palette.accent,
+                },
+              ]}
+            >
+              {signing ? (
+                <ActivityIndicator size="small" color={signedHere ? palette.accent : '#FFFFFF'} />
+              ) : (
+                <Text
+                  {...ANDROID_SAFE_TEXT_PROPS}
+                  style={{
+                    fontSize: 12,
+                    fontWeight: '700',
+                    color: signedHere ? palette.textSecondary : '#FFFFFF',
+                  }}
+                >
+                  {signedHere ? '已签' : '签到'}
+                </Text>
+              )}
+            </Pressable>
+          ),
+        }}
+      />
+
+      {/* Frosted Bar Header + Search + Sort Bar */}
+      <View style={[styles.topPanel, { backgroundColor: palette.surface, borderBottomColor: palette.divider }]}>
+        {barInfo ? (
+          <View style={styles.barMetaRow}>
+            {barInfo.avatar ? (
+              <ExpoImage source={{ uri: barInfo.avatar }} style={styles.barAvatar} contentFit="cover" />
+            ) : (
+              <View style={[styles.barAvatarFallback, { backgroundColor: palette.accentSoft }]}>
+                <Ionicons name="snow" size={20} color={palette.accent} />
+              </View>
+            )}
+            <View style={{ flex: 1, gap: 2 }}>
+              <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.barSlogan, { color: palette.textSecondary }]} numberOfLines={1}>
+                {barInfo.slogan || `${barInfo.name}吧 · 纯图文零广告`}
+              </Text>
+              <Text style={[styles.barStats, { color: palette.textMuted }]}>
+                关注 {formatCount(barInfo.memberNum)} · 帖子 {formatCount(barInfo.postNum)}
+                {barInfo.levelId ? ` · Lv.${barInfo.levelId}` : ''}
+              </Text>
+            </View>
+          </View>
+        ) : null}
+
+        <View style={[styles.searchRow, { backgroundColor: palette.glassBg, borderColor: palette.glassBorder }]}>
+          <Ionicons name="search-outline" size={15} color={palette.textMuted} />
+          <TextInput
+            value={searchText}
+            onChangeText={setSearchText}
+            onSubmitEditing={() => {
+              setActiveWord(searchText.trim());
+              animateChange();
+            }}
+            placeholder={`在 ${barInfo?.name || kw}吧 内搜帖…`}
+            placeholderTextColor={palette.textMuted}
+            style={[styles.searchInput, { color: palette.text }]}
+            returnKeyType="search"
+          />
+          {searchText ? (
+            <Pressable
+              onPress={() => {
+                setSearchText('');
+                setActiveWord('');
+              }}
+              hitSlop={8}
+            >
+              <Ionicons name="close-circle" size={16} color={palette.textMuted} />
+            </Pressable>
+          ) : null}
+        </View>
+
+        {!activeWord ? (
+          <View style={styles.filterRow}>
+            {(
+              [
+                { key: 'reply', label: '最新回复' },
+                { key: 'new', label: '最新发布' },
+                { key: 'good', label: '只看精品' },
+              ] as const
+            ).map((opt) => {
+              const active = sortTab === opt.key;
+              return (
+                <Pressable
+                  key={opt.key}
+                  onPress={() => {
+                    if (sortTab === opt.key) return;
+                    animateChange();
+                    setSortTab(opt.key);
+                  }}
+                  style={[
+                    styles.filterChip,
+                    {
+                      backgroundColor: active
+                        ? opt.key === 'good'
+                          ? palette.badgeGood
+                          : palette.accent
+                        : palette.surfaceAlt,
+                    },
+                  ]}
+                >
+                  <Text
+                    {...ANDROID_SAFE_TEXT_PROPS}
+                    style={[
+                      styles.filterText,
+                      { color: active ? '#FFFFFF' : palette.textSecondary },
+                    ]}
+                  >
+                    {opt.label}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </View>
+        ) : null}
+      </View>
+
+      <Animated.View style={[styles.body, { opacity: listAnim }]}>
+        {loading && threads.length === 0 ? (
+          <View style={styles.center}>
+            <View style={[styles.emptyCard, { backgroundColor: palette.card, borderColor: palette.glassBorder }]}>
+              <ActivityIndicator size="large" color={palette.accent} />
+              <Text style={{ color: palette.textSecondary, fontSize: 13.5 }}>正在加载纯图文帖子…</Text>
+            </View>
+          </View>
+        ) : (
+          <GHFlatList
+            data={visibleThreads}
+            keyExtractor={(item, idx) => `${item.tid}_${idx}`}
+            contentContainerStyle={visibleThreads.length === 0 ? styles.emptyList : styles.listContent}
+            overScrollMode="always"
+            refreshControl={
+              <GHRefreshControl
+                refreshing={refreshing}
+                onRefresh={async () => {
+                  setRefreshing(true);
+                  await loadThreads(1, false, undefined, true);
+                  setRefreshing(false);
+                }}
+                colors={[palette.accent]}
+                progressBackgroundColor={palette.surface}
+                tintColor={palette.accent}
+              />
+            }
+            renderItem={({ item }) => (
+              <TiebaThreadCard
+                item={item}
+                showBarBadge={false}
+                onPress={() =>
+                  router.push({
+                    pathname: '/thread/[tid]',
+                    params: { tid: item.tid, title: item.title, kw: barInfo?.name || kw },
+                  })
+                }
+              />
+            )}
+            onEndReachedThreshold={0.4}
+            onEndReached={() => {
+              if (hasMore && !loadingMore && !loading) {
+                loadThreads(page + 1, true);
+              }
+            }}
+            ListEmptyComponent={
+              <View style={styles.center}>
+                <View style={[styles.emptyCard, { backgroundColor: palette.card, borderColor: palette.glassBorder }]}>
+                  <Ionicons name="newspaper-outline" size={34} color={palette.accent} />
+                  <Text {...ANDROID_SAFE_TEXT_PROPS} style={{ color: palette.text, fontSize: 14, textAlign: 'center' }}>
+                    {errorMsg || '当前条件下暂无可显示的帖子'}
+                  </Text>
+                  <Pressable
+                    onPress={() => loadThreads(1, false)}
+                    style={[styles.retryBtn, { borderColor: palette.accent }]}
+                  >
+                    <Text style={{ color: palette.accent, fontWeight: '700' }}>重新加载</Text>
+                  </Pressable>
+                </View>
+              </View>
+            }
+            ListFooterComponent={
+              loadingMore ? (
+                <View style={styles.footerLoader}>
+                  <ActivityIndicator size="small" color={palette.accent} />
+                  <Text style={{ color: palette.textSecondary, fontSize: 12.5 }}>加载下一页…</Text>
+                </View>
+              ) : hasMore && visibleThreads.length > 0 ? (
+                <Pressable
+                  onPress={() => loadThreads(page + 1, true)}
+                  style={[
+                    styles.loadMoreBtn,
+                    getCardShadow(palette, 'sm'),
+                    { backgroundColor: palette.card, borderColor: palette.glassBorder },
+                  ]}
+                >
+                  <Text {...ANDROID_SAFE_TEXT_PROPS} style={{ color: palette.accent, fontSize: 13.5, fontWeight: '700' }}>
+                    点击加载第 {page + 1} 页
+                  </Text>
+                </Pressable>
+              ) : undefined
+            }
+          />
+        )}
+      </Animated.View>
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  container: { flex: 1 },
+  headerSignBtn: {
+    paddingHorizontal: 12,
+    paddingVertical: 5,
+    borderRadius: 14,
+    borderWidth: 1,
+  },
+  topPanel: {
+    paddingHorizontal: 12,
+    paddingTop: 8,
+    paddingBottom: 10,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    gap: 8,
+  },
+  barMetaRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+  },
+  barAvatar: {
+    width: 38,
+    height: 38,
+    borderRadius: 11,
+  },
+  barAvatarFallback: {
+    width: 38,
+    height: 38,
+    borderRadius: 11,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  barSlogan: {
+    fontSize: 12.5,
+    fontWeight: '500',
+  },
+  barStats: {
+    fontSize: 11,
+  },
+  searchRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    height: 35,
+    borderRadius: 17,
+    borderWidth: 1,
+    paddingHorizontal: 11,
+    gap: 6,
+  },
+  searchInput: {
+    flex: 1,
+    fontSize: 13,
+    paddingVertical: 0,
+  },
+  filterRow: {
+    flexDirection: 'row',
+    gap: 8,
+  },
+  filterChip: {
+    paddingHorizontal: 13,
+    paddingVertical: 6,
+    borderRadius: 14,
+  },
+  filterText: {
+    fontSize: 12,
+    fontWeight: '700',
+    paddingHorizontal: 1,
+  },
+  body: { flex: 1 },
+  listContent: {
+    paddingVertical: 6,
+    paddingBottom: 32,
+  },
+  emptyList: {
+    flexGrow: 1,
+  },
+  center: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    padding: 28,
+  },
+  emptyCard: {
+    alignItems: 'center',
+    paddingHorizontal: 24,
+    paddingVertical: 20,
+    borderRadius: 20,
+    borderWidth: 1,
+    gap: 10,
+  },
+  retryBtn: {
+    borderWidth: 1,
+    borderRadius: 12,
+    paddingHorizontal: 18,
+    paddingVertical: 7,
+  },
+  footerLoader: {
+    paddingVertical: 16,
+    flexDirection: 'row',
+    justifyContent: 'center',
+    alignItems: 'center',
+    gap: 8,
+  },
+  loadMoreBtn: {
+    marginHorizontal: 14,
+    marginVertical: 12,
+    paddingVertical: 11,
+    borderRadius: 18,
+    borderWidth: 1,
+    alignItems: 'center',
+  },
+});

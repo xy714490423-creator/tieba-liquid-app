@@ -1,0 +1,131 @@
+export function getBjtDayKey(nowMs = Date.now()): string {
+  const d = new Date(nowMs + 8 * 3600 * 1000);
+  const y = d.getUTCFullYear();
+  const m = String(d.getUTCMonth() + 1).padStart(2, '0');
+  const day = String(d.getUTCDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+export function formatTiebaTime(unixSec: number, nowMs = Date.now()): string {
+  if (!unixSec || !Number.isFinite(unixSec)) return '';
+  const diffSec = Math.floor(nowMs / 1000) - unixSec;
+  if (diffSec < 60) return '刚刚';
+  if (diffSec < 3600) return `${Math.floor(diffSec / 60)}分钟前`;
+  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}小时前`;
+  if (diffSec < 86400 * 7) return `${Math.floor(diffSec / 86400)}天前`;
+  const d = new Date(unixSec * 1000);
+  const y = d.getFullYear();
+  const nowY = new Date(nowMs).getFullYear();
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const dd = String(d.getDate()).padStart(2, '0');
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mi = String(d.getMinutes()).padStart(2, '0');
+  return y === nowY ? `${mm}-${dd} ${hh}:${mi}` : `${y}-${mm}-${dd}`;
+}
+
+export function formatCount(num?: number): string {
+  if (!num || !Number.isFinite(num)) return '0';
+  if (num >= 100000000) return `${(num / 100000000).toFixed(1)}亿`;
+  if (num >= 10000) return `${(num / 10000).toFixed(1)}万`;
+  return String(num);
+}
+
+export function resolvePortraitUrl(portrait?: string): string | undefined {
+  if (!portrait) return undefined;
+  const clean = portrait.trim();
+  if (!clean) return undefined;
+  if (clean.startsWith('http://')) return clean.replace(/^http:\/\//i, 'https://');
+  if (clean.startsWith('https://')) return clean;
+  return `https://gss0.bdstatic.com/6LZ1dD3d1sgCo2Kml5_Y_D3/sys/portrait/item/${clean}`;
+}
+
+export function resolveTiebaEmojiUrl(name?: string): string | undefined {
+  if (!name) return undefined;
+  const clean = name.trim();
+  if (!clean) return undefined;
+  if (/^image_emoticon\d+$/i.test(clean)) {
+    return `https://gsp0.baidu.com/5aAHeD3nKhI2p27j8IqW0jdnxx1xbK/tb/editor/images/client/${clean}.png`;
+  }
+  return undefined;
+}
+
+export function upgradeHttps(url?: string): string {
+  if (!url) return '';
+  const trimmed = url.trim();
+  if (trimmed.startsWith('//')) return `https:${trimmed}`;
+  if (trimmed.startsWith('http://')) return trimmed.replace(/^http:\/\//i, 'https://');
+  return trimmed;
+}
+
+export function parseBaiduCookie(raw: string): { bduss: string; stoken?: string } | null {
+  const cleaned = raw.trim();
+  if (!cleaned) return null;
+  const bdussMatch = cleaned.match(/(?:^|;\s*)BDUSS=([^;\s]+)/i);
+  const stokenMatch = cleaned.match(/(?:^|;\s*)STOKEN=([^;\s]+)/i);
+  if (bdussMatch?.[1]) {
+    return {
+      bduss: decodeURIComponent(bdussMatch[1]),
+      stoken: stokenMatch?.[1] ? decodeURIComponent(stokenMatch[1]) : undefined,
+    };
+  }
+  // Allow pasting raw BDUSS token directly if no key=val format
+  if (!cleaned.includes('=') && cleaned.length >= 40) {
+    return { bduss: cleaned };
+  }
+  return null;
+}
+
+export function extractTidFromInput(raw: string): string | null {
+  const t = raw.trim();
+  if (!t) return null;
+  const urlMatch = t.match(/tieba\.baidu\.com\/p\/(\d{7,14})/i);
+  if (urlMatch?.[1]) return urlMatch[1];
+  if (/^\d{8,14}$/.test(t)) return t;
+  return null;
+}
+
+export function resolveSwipePageTarget(
+  dx: number,
+  vx: number,
+  currentPage: number,
+  totalPages: number
+): number | null {
+  const isSwipeNext = dx <= -56 || (dx <= -28 && vx <= -0.35);
+  const isSwipePrev = dx >= 56 || (dx >= 28 && vx >= 0.35);
+  if (isSwipeNext && currentPage < totalPages) return currentPage + 1;
+  if (isSwipePrev && currentPage > 1) return currentPage - 1;
+  return null;
+}
+
+export function resolveCyclicSwipeIndex(
+  dx: number,
+  vx: number,
+  currentIndex: number,
+  count: number
+): { nextIndex: number; direction: 1 | -1 } | null {
+  if (count <= 1) return null;
+  const safeCur = ((currentIndex % count) + count) % count;
+  const isSwipeNext = dx <= -52 || (dx <= -26 && vx <= -0.32);
+  const isSwipePrev = dx >= 52 || (dx >= 26 && vx >= 0.32);
+  if (isSwipeNext) return { nextIndex: (safeCur + 1) % count, direction: 1 };
+  if (isSwipePrev) return { nextIndex: (safeCur - 1 + count) % count, direction: -1 };
+  return null;
+}
+
+export function computeDialedPage(rawDigits: string, currentPage: number, totalPages: number): number {
+  const safeTotal = Math.max(1, totalPages || 1);
+  const cleaned = rawDigits.replace(/\D/g, '');
+  if (!cleaned) return Math.max(1, Math.min(safeTotal, currentPage || 1));
+  const n = Number(cleaned);
+  if (!Number.isFinite(n) || n < 1) return 1;
+  return Math.min(safeTotal, Math.floor(n));
+}
+
+export function matchesBlockedKeyword(text: string, blockedKeywords: string[]): boolean {
+  if (!blockedKeywords.length || !text) return false;
+  const lower = text.toLowerCase();
+  return blockedKeywords.some((kw) => {
+    const k = kw.trim().toLowerCase();
+    return k.length > 0 && lower.includes(k);
+  });
+}

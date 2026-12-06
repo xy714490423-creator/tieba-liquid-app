@@ -1,0 +1,796 @@
+import { GUEST_FEED_BARS } from '../constants/defaultBars';
+import type {
+  TiebaBarInfo,
+  TiebaContentSegment,
+  TiebaHotTopic,
+  TiebaMessageItem,
+  TiebaPostFloor,
+  TiebaSession,
+  TiebaSignSummary,
+  TiebaSubPost,
+  TiebaThreadDetail,
+  TiebaThreadItem,
+} from '../types/tieba';
+import { signTiebaParams } from './md5';
+import { getBjtDayKey, resolvePortraitUrl, upgradeHttps } from './tiebaHelpers';
+
+const TIEBA_CLIENT_BASE = 'https://c.tieba.baidu.com';
+const TIEBA_WEB_BASE = 'https://tieba.baidu.com';
+const TIEBA_CLIENT_VERSION = '12.52.1.0';
+const TIEBA_UA = `bdtb for Android ${TIEBA_CLIENT_VERSION}`;
+
+export class TiebaApiError extends Error {
+  readonly code?: string;
+  readonly isAuthError: boolean;
+
+  constructor(message: string, options?: { code?: string; isAuthError?: boolean }) {
+    super(message);
+    this.name = 'TiebaApiError';
+    this.code = options?.code;
+    this.isAuthError = Boolean(options?.isAuthError);
+  }
+}
+
+interface RawUserRecord {
+  id?: string | number;
+  name?: string;
+  name_show?: string;
+  portrait?: string;
+  level_id?: string | number;
+}
+
+function asObj(v: unknown): Record<string, unknown> {
+  return v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : {};
+}
+
+function asArr<T = Record<string, unknown>>(v: unknown): T[] {
+  return Array.isArray(v) ? (v as T[]) : [];
+}
+
+/**
+ * Strictly filter out short videos, livestreams, and ad/commercial cards
+ * so only clean text & image threads appear in feeds and bars.
+ */
+export function isPureTextImageThread(raw: Record<string, unknown>): boolean {
+  if (!raw || typeof raw !== 'object') return false;
+  const tid = String(raw.id || raw.tid || '').trim();
+  if (!tid || tid === '0') return false;
+
+  // Reject ads / commercial promos
+  if (raw.is_ad === 1 || raw.is_ad === '1' || raw.ad_id || raw.ad_param) return false;
+  if (raw.is_livepost === 1 || raw.is_livepost === '1') return false;
+  if (raw.live_status && Number(raw.live_status) > 0) return false;
+  if (raw.ala_info && Object.keys(asObj(raw.ala_info)).length > 0) return false;
+
+  // Reject short-video threads
+  const videoInfo = asObj(raw.video_info);
+  if (videoInfo.video_url || videoInfo.video_md5 || Number(videoInfo.video_duration || 0) > 0) {
+    return false;
+  }
+  const threadType = Number(raw.thread_type || 0);
+  if (threadType === 40 || threadType === 41) return false;
+
+  const media = asArr<Record<string, unknown>>(raw.media);
+  if (media.some((m) => Number(m?.type) === 5)) {
+    return false;
+  }
+
+  const title = String(raw.title || '').trim();
+  const absArr = asArr<Record<string, unknown>>(raw.abstract);
+  const absText = absArr.map((a) => String(a?.text || '')).join('').trim();
+  if (!title && !absText) return false;
+
+  return true;
+}
+
+function buildUserMap(rawUsers: unknown): Map<string, RawUserRecord> {
+  const map = new Map<string, RawUserRecord>();
+  for (const u of asArr<RawUserRecord>(rawUsers)) {
+    if (u && u.id !== undefined) {
+      map.set(String(u.id), u);
+    }
+  }
+  return map;
+}
+
+function extractMediaImages(rawMedia: unknown): { urls: string[]; total: number } {
+  const seen = new Set<string>();
+  const all: string[] = [];
+  for (const m of asArr<Record<string, unknown>>(rawMedia)) {
+    if (!m || Number(m.type) !== 3) continue;
+    const url = upgradeHttps(
+      String(m.src_pic || m.origin_pic || m.big_pic || m.dynamic_pic || '')
+    );
+    if (url && !seen.has(url)) {
+      seen.add(url);
+      all.push(url);
+    }
+  }
+  return { urls: all.slice(0, 3), total: all.length };
+}
+
+export function parseContentSegments(rawContent: unknown): TiebaContentSegment[] {
+  const segments: TiebaContentSegment[] = [];
+  for (const item of asArr<Record<string, unknown>>(rawContent)) {
+    if (!item) continue;
+    const t = Number(item.type ?? 0);
+    if (t === 0) {
+      const text = String(item.text || '');
+      if (text) segments.push({ type: 'text', text });
+    } else if (t === 1) {
+      const link = upgradeHttps(String(item.link || item.text || ''));
+      const text = String(item.text || link);
+      if (text || link) segments.push({ type: 'link', text, link });
+    } else if (t === 2) {
+      const emojiName = String(item.text || '').trim();
+      const emojiLabel = String(item.c || emojiName).trim();
+      segments.push({ type: 'emoji', emojiName, emojiLabel });
+    } else if (t === 3) {
+      const imageUrl = upgradeHttps(
+        String(
+          item.cdn_src_active ||
+            item.big_cdn_src ||
+            item.cdn_src ||
+            item.origin_src ||
+            item.src ||
+            ''
+        )
+      );
+      const originUrl = upgradeHttps(String(item.origin_src || imageUrl));
+      let width: number | undefined;
+      let height: number | undefined;
+      const bsize = String(item.bsize || '');
+      const parts = bsize.split(',');
+      if (parts.length === 2) {
+        const w = Number(parts[0]);
+        const h = Number(parts[1]);
+        if (w > 0 && h > 0) {
+          width = w;
+          height = h;
+        }
+      }
+      if (imageUrl) {
+        segments.push({ type: 'image', imageUrl, originUrl, width, height });
+      }
+    } else if (t === 4) {
+      const text = String(item.text || '');
+      if (text) segments.push({ type: 'at', text, uid: String(item.uid || '') });
+    } else if (t === 5) {
+      segments.push({ type: 'video_filtered', text: '[短视频内容已按纯净模式过滤]' });
+    } else if (item.text) {
+      segments.push({ type: 'text', text: String(item.text) });
+    }
+  }
+  return segments;
+}
+
+function parseThreadRow(
+  raw: Record<string, unknown>,
+  userMap: Map<string, RawUserRecord>,
+  defaultForumName: string,
+  defaultForumAvatar?: string,
+  defaultFid?: string
+): TiebaThreadItem {
+  const inlineAuthor = asObj(raw.author) as RawUserRecord;
+  const authorId = String(raw.author_id || inlineAuthor.id || '0');
+  const mappedUser = userMap.get(authorId);
+  const authorName = String(
+    inlineAuthor.name_show ||
+      inlineAuthor.name ||
+      mappedUser?.name_show ||
+      mappedUser?.name ||
+      (authorId !== '0' ? `吧友 ${authorId.slice(-4)}` : '匿名吧友')
+  );
+  const portrait = String(inlineAuthor.portrait || mappedUser?.portrait || '');
+  const levelRaw = inlineAuthor.level_id ?? mappedUser?.level_id;
+  const absArr = asArr<Record<string, unknown>>(raw.abstract);
+  const abstractText = absArr
+    .map((a) => String(a?.text || ''))
+    .join(' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const title = String(raw.title || '').trim() || abstractText.slice(0, 48) || '无标题帖子';
+  const imgs = extractMediaImages(raw.media);
+  const forumName = String(raw.forum_name || defaultForumName || '').trim();
+  const forumAvatar = upgradeHttps(String(raw.forum_avatar || defaultForumAvatar || '')) || undefined;
+  const agreeObj = asObj(raw.agree);
+  const agreeNum = Number(raw.agree_num ?? agreeObj.agree_num ?? 0) || 0;
+
+  return {
+    tid: String(raw.id || raw.tid || ''),
+    fid: String(raw.fid || defaultFid || ''),
+    forumName,
+    forumAvatar,
+    title,
+    abstractText: abstractText && abstractText !== title ? abstractText : undefined,
+    authorId,
+    authorName,
+    authorAvatar: resolvePortraitUrl(portrait),
+    authorLevel: levelRaw !== undefined ? Number(levelRaw) || undefined : undefined,
+    replyNum: Number(raw.reply_num || 0) || 0,
+    agreeNum,
+    createTime: Number(raw.create_time || 0) || 0,
+    lastTime: Number(raw.last_time_int || raw.create_time || 0) || 0,
+    isTop: Number(raw.is_top || 0) === 1,
+    isGood: Number(raw.is_good || 0) === 1,
+    previewImages: imgs.urls,
+    totalImageCount: imgs.total,
+  };
+}
+
+export function parseFrsPagePayload(payload: Record<string, unknown>, fallbackKw: string): {
+  bar: TiebaBarInfo;
+  threads: TiebaThreadItem[];
+  hasMore: boolean;
+} {
+  const f = asObj(payload.forum);
+  const pageObj = asObj(payload.page);
+  const userMap = buildUserMap(payload.user_list);
+  const bar: TiebaBarInfo = {
+    id: String(f.id || ''),
+    name: String(f.name || fallbackKw),
+    avatar: upgradeHttps(String(f.avatar || '')) || undefined,
+    slogan: String(f.slogan || '').trim() || undefined,
+    memberNum: Number(f.member_num || 0) || undefined,
+    postNum: Number(f.post_num || 0) || undefined,
+    levelId: Number(f.level_id || f.user_level || 0) || undefined,
+    levelName: String(f.level_name || '').trim() || undefined,
+    curScore: Number(f.cur_score || 0) || undefined,
+    isLiked: Number(f.is_like || 0) === 1,
+    isSigned: Number(asObj(f.sign_in_info).user_info && asObj(asObj(f.sign_in_info).user_info).is_sign_in) === 1,
+  };
+
+  const rawList = asArr<Record<string, unknown>>(payload.thread_list);
+  const threads = rawList
+    .filter((row) => isPureTextImageThread(row))
+    .map((row) => parseThreadRow(row, userMap, bar.name, bar.avatar, bar.id));
+
+  const hasMore =
+    Number(pageObj.has_more ?? 0) === 1 ||
+    (rawList.length >= 12 && Number(pageObj.current_page || 1) < Number(pageObj.total_page || 999));
+
+  return { bar, threads, hasMore };
+}
+
+export function parsePersonalizedFeedPayload(payload: Record<string, unknown>): TiebaThreadItem[] {
+  const userMap = buildUserMap(payload.user_list);
+  const rawList = asArr<Record<string, unknown>>(payload.thread_list);
+  return rawList
+    .filter((row) => isPureTextImageThread(row))
+    .map((row) => parseThreadRow(row, userMap, String(row.forum_name || '贴吧推荐')));
+}
+
+export function parsePbPagePayload(payload: Record<string, unknown>, fallbackTid: string): TiebaThreadDetail {
+  const t = asObj(payload.thread);
+  const f = asObj(payload.forum);
+  const p = asObj(payload.page);
+  const userMap = buildUserMap(payload.user_list);
+  const lzAuthorId = String(asObj(t.author).id || t.author_id || '');
+
+  const posts: TiebaPostFloor[] = asArr<Record<string, unknown>>(payload.post_list).map((row) => {
+    const inlineAuthor = asObj(row.author) as RawUserRecord;
+    const authorId = String(row.author_id || inlineAuthor.id || '0');
+    const u = userMap.get(authorId);
+    const authorName = String(
+      inlineAuthor.name_show ||
+        inlineAuthor.name ||
+        u?.name_show ||
+        u?.name ||
+        (authorId !== '0' ? `吧友 ${authorId.slice(-4)}` : '匿名吧友')
+    );
+    const portrait = String(inlineAuthor.portrait || u?.portrait || '');
+    const levelRaw = inlineAuthor.level_id ?? u?.level_id;
+    const agreeObj = asObj(row.agree);
+
+    const subContainer = asObj(row.sub_post_list);
+    const rawSubs = asArr<Record<string, unknown>>(subContainer.sub_post_list);
+    const subPosts: TiebaSubPost[] = rawSubs.map((sub) => {
+      const subInline = asObj(sub.author) as RawUserRecord;
+      const subUid = String(sub.author_id || subInline.id || '0');
+      const subU = userMap.get(subUid);
+      return {
+        spid: String(sub.id || ''),
+        authorId: subUid,
+        authorName: String(
+          subInline.name_show ||
+            subInline.name ||
+            subU?.name_show ||
+            subU?.name ||
+            `吧友 ${subUid.slice(-4)}`
+        ),
+        authorAvatar: resolvePortraitUrl(String(subInline.portrait || subU?.portrait || '')),
+        content: parseContentSegments(sub.content),
+        time: Number(sub.time || 0) || 0,
+      };
+    });
+
+    const floorNum = Number(row.floor || 1) || 1;
+    const isLz = Boolean(lzAuthorId && authorId === lzAuthorId) || floorNum === 1;
+
+    return {
+      pid: String(row.id || ''),
+      floor: floorNum,
+      authorId,
+      authorName,
+      authorAvatar: resolvePortraitUrl(portrait),
+      authorLevel: levelRaw !== undefined ? Number(levelRaw) || undefined : undefined,
+      isLz,
+      time: Number(row.time || 0) || 0,
+      agreeNum: Number(agreeObj.agree_num ?? row.agree_num ?? 0) || 0,
+      content: parseContentSegments(row.content),
+      subPostCount: Number(row.sub_post_number || subPosts.length || 0) || 0,
+      subPosts,
+    };
+  });
+
+  const currentPage = Math.max(1, Number(p.current_page || 1) || 1);
+  const totalPage = Math.max(currentPage, Number(p.total_page || p.new_total_page || 1) || 1);
+  const hasMore = Number(p.has_more || 0) === 1 || currentPage < totalPage;
+
+  return {
+    tid: String(t.id || fallbackTid),
+    title: String(t.title || '帖子详情'),
+    forumId: String(f.id || ''),
+    forumName: String(f.name || ''),
+    forumAvatar: upgradeHttps(String(f.avatar || '')) || undefined,
+    lzAuthorId: lzAuthorId || posts[0]?.authorId || '',
+    replyNum: Number(t.reply_num || 0) || 0,
+    currentPage,
+    totalPage,
+    hasMore,
+    posts,
+  };
+}
+
+export function parseSubFloorPayload(payload: Record<string, unknown>): {
+  subPosts: TiebaSubPost[];
+  currentPage: number;
+  totalPage: number;
+  totalCount: number;
+} {
+  const p = asObj(payload.page);
+  const rawList = asArr<Record<string, unknown>>(payload.subpost_list);
+  const subPosts: TiebaSubPost[] = rawList.map((sub) => {
+    const a = asObj(sub.author) as RawUserRecord;
+    const uid = String(a.id || sub.author_id || '0');
+    return {
+      spid: String(sub.id || ''),
+      authorId: uid,
+      authorName: String(a.name_show || a.name || `吧友 ${uid.slice(-4)}`),
+      authorAvatar: resolvePortraitUrl(String(a.portrait || '')),
+      content: parseContentSegments(sub.content),
+      time: Number(sub.time || 0) || 0,
+    };
+  });
+  return {
+    subPosts,
+    currentPage: Math.max(1, Number(p.current_page || 1) || 1),
+    totalPage: Math.max(1, Number(p.total_page || 1) || 1),
+    totalCount: Number(p.total_count || subPosts.length) || 0,
+  };
+}
+
+export function parseHotTopicsPayload(payload: Record<string, unknown>): TiebaHotTopic[] {
+  const list = asArr<Record<string, unknown>>(asObj(asObj(payload.data).bang_topic).topic_list);
+  return list
+    .filter((item) => item && item.topic_name)
+    .map((item) => ({
+      topicId: String(item.topic_id || ''),
+      topicName: String(item.topic_name || '').trim(),
+      topicDesc: String(item.topic_desc || '').trim() || undefined,
+      discussNum: Number(item.discuss_num || 0) || 0,
+      tag: Number(item.tag || 0) || undefined,
+      topicPic: upgradeHttps(String(item.topic_pic || '')) || undefined,
+    }));
+}
+
+async function postTiebaClient(
+  path: string,
+  params: Record<string, string | number | undefined>,
+  session?: TiebaSession | null
+): Promise<Record<string, unknown>> {
+  const bodyObj: Record<string, string> = {
+    _client_type: '2',
+    _client_version: TIEBA_CLIENT_VERSION,
+  };
+  if (session?.bduss) {
+    bodyObj.BDUSS = session.bduss;
+  }
+  if (session?.stoken) {
+    bodyObj.stoken = session.stoken;
+  }
+  for (const [k, v] of Object.entries(params)) {
+    if (v !== undefined && v !== '') {
+      bodyObj[k] = String(v);
+    }
+  }
+  bodyObj.sign = signTiebaParams(bodyObj);
+
+  const encoded = Object.entries(bodyObj)
+    .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`)
+    .join('&');
+
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/x-www-form-urlencoded',
+    'User-Agent': TIEBA_UA,
+    'Cache-Control': 'no-cache, no-store, must-revalidate',
+    Pragma: 'no-cache',
+  };
+  if (session?.bduss) {
+    headers.Cookie = session.stoken
+      ? `BDUSS=${session.bduss}; STOKEN=${session.stoken}`
+      : `BDUSS=${session.bduss}`;
+  }
+
+  const res = await fetch(`${TIEBA_CLIENT_BASE}${path}`, {
+    method: 'POST',
+    headers,
+    body: encoded,
+    cache: 'no-store',
+  });
+
+  const text = await res.text();
+  let parsed: Record<string, unknown>;
+  try {
+    parsed = JSON.parse(text) as Record<string, unknown>;
+  } catch {
+    throw new TiebaApiError(`贴吧接口返回非 JSON 数据 (${res.status})`);
+  }
+
+  const errCode = String(parsed.error_code ?? '0');
+  if (errCode !== '0' && errCode !== '') {
+    const errMsg = String(parsed.error_msg || `贴吧接口错误 (${errCode})`);
+    const isAuthError = errCode === '1' || errCode === '6' || errMsg.includes('登录');
+    throw new TiebaApiError(errMsg, { code: errCode, isAuthError });
+  }
+  return parsed;
+}
+
+export const tiebaApi = {
+  async fetchBarThreads(params: {
+    kw: string;
+    page?: number;
+    sortType?: 0 | 1 | 5; // 0=最新回复, 5=最新发布, 1=只看精品(is_good=1)
+    goodOnly?: boolean;
+    session?: TiebaSession | null;
+  }) {
+    const payload = await postTiebaClient(
+      '/c/f/frs/page',
+      {
+        kw: params.kw,
+        pn: params.page || 1,
+        rn: 25,
+        sort_type: params.sortType ?? 0,
+        is_good: params.goodOnly ? 1 : 0,
+      },
+      params.session
+    );
+    return parseFrsPagePayload(payload, params.kw);
+  },
+
+  async searchThreadsInBar(params: {
+    kw: string;
+    word: string;
+    page?: number;
+    session?: TiebaSession | null;
+  }): Promise<TiebaThreadItem[]> {
+    const payload = await postTiebaClient(
+      '/c/s/searchpost',
+      {
+        word: params.word.trim(),
+        kw: params.kw,
+        pn: params.page || 1,
+        rn: 20,
+        only_thread: 1,
+        sm: 1,
+      },
+      params.session
+    );
+    const list = asArr<Record<string, unknown>>(payload.post_list);
+    return list
+      .filter((r) => r && r.tid && r.title)
+      .map((r) => ({
+        tid: String(r.tid),
+        forumName: String(r.fname || params.kw),
+        title: String(r.title || '无标题').replace(/<\/?em>/gi, ''),
+        abstractText: String(r.content || '').replace(/<\/?em>/gi, '').trim() || undefined,
+        authorId: '0',
+        authorName: String(asObj(r.author).name_show || asObj(r.author).name || '吧友'),
+        replyNum: 0,
+        agreeNum: 0,
+        createTime: Number(r.time || 0) || 0,
+        lastTime: Number(r.time || 0) || 0,
+        previewImages: [],
+        totalImageCount: 0,
+      }));
+  },
+
+  async fetchSmartRecommendedFeed(params: {
+    page?: number;
+    session?: TiebaSession | null;
+    followedBarNames?: string[];
+  }): Promise<TiebaThreadItem[]> {
+    const page = params.page || 1;
+    // 1. Logged-in personalized pure text+image feed
+    if (params.session?.bduss) {
+      try {
+        const payload = await postTiebaClient(
+          '/c/f/excellent/personalized',
+          {
+            load_type: page === 1 ? 1 : 2,
+            page_thread_count: 20,
+            pn: page,
+            tag_code: 0,
+          },
+          params.session
+        );
+        const items = parsePersonalizedFeedPayload(payload);
+        if (items.length >= 4) {
+          return items;
+        }
+      } catch {
+        // Fall through cleanly to followed/curated pure text+image aggregation
+      }
+    }
+
+    // 2. Fallback / Guest mode: aggregate pure text+image threads from followed or curated active bars
+    const sourceBars =
+      params.followedBarNames && params.followedBarNames.length >= 2
+        ? params.followedBarNames.slice(0, 6)
+        : GUEST_FEED_BARS;
+
+    const results = await Promise.allSettled(
+      sourceBars.map((kw) =>
+        postTiebaClient('/c/f/frs/page', { kw, pn: page, rn: 12, sort_type: 0 }, params.session).then(
+          (p) => parseFrsPagePayload(p, kw).threads
+        )
+      )
+    );
+
+    const buckets: TiebaThreadItem[][] = [];
+    for (const r of results) {
+      if (r.status === 'fulfilled' && r.value.length > 0) {
+        buckets.push(r.value.filter((t) => !t.isTop));
+      }
+    }
+
+    // Round-robin interleave so every bar gets fresh, balanced exposure
+    const merged: TiebaThreadItem[] = [];
+    const seen = new Set<string>();
+    const maxLen = buckets.reduce((m, b) => Math.max(m, b.length), 0);
+    for (let i = 0; i < maxLen; i++) {
+      for (const b of buckets) {
+        const item = b[i];
+        if (item && !seen.has(item.tid)) {
+          seen.add(item.tid);
+          merged.push(item);
+        }
+      }
+    }
+    return merged;
+  },
+
+  async fetchHotTopics(): Promise<TiebaHotTopic[]> {
+    const res = await fetch(`${TIEBA_WEB_BASE}/hottopic/browse/topicList?_t=${Date.now()}`, {
+      headers: { 'User-Agent': 'Mozilla/5.0', 'Cache-Control': 'no-cache' },
+      cache: 'no-store',
+    });
+    const json = (await res.json()) as Record<string, unknown>;
+    return parseHotTopicsPayload(json);
+  },
+
+  async searchBars(keyword: string): Promise<TiebaBarInfo[]> {
+    const q = keyword.trim();
+    if (!q) return [];
+    const res = await fetch(
+      `${TIEBA_WEB_BASE}/suggestion?query=${encodeURIComponent(q)}&ie=utf-8&_t=${Date.now()}`,
+      { headers: { 'User-Agent': 'Mozilla/5.0' }, cache: 'no-store' }
+    );
+    const json = (await res.json()) as Record<string, unknown>;
+    const list = asArr<Record<string, unknown>>(asObj(json.query_match).search_data);
+    return list
+      .filter((item) => item && item.fname)
+      .map((item) => ({
+        id: String(item.forum_id || ''),
+        name: String(item.fname || ''),
+        avatar: upgradeHttps(String(item.fpic || '')) || undefined,
+        slogan: String(item.forum_desc || '').trim() || undefined,
+        memberNum: Number(item.member_num || 0) || undefined,
+        postNum: Number(item.thread_num || 0) || undefined,
+      }));
+  },
+
+  async fetchThreadDetail(params: {
+    tid: string;
+    page?: number;
+    lzOnly?: boolean;
+    reverse?: boolean;
+    session?: TiebaSession | null;
+  }): Promise<TiebaThreadDetail> {
+    const payload = await postTiebaClient(
+      '/c/f/pb/page',
+      {
+        kz: params.tid,
+        pn: params.page || 1,
+        rn: 25,
+        lz: params.lzOnly ? 1 : 0,
+        r: params.reverse ? 1 : 0,
+        with_floor: 1,
+        floor_rn: 4,
+      },
+      params.session
+    );
+    return parsePbPagePayload(payload, params.tid);
+  },
+
+  async fetchSubFloor(params: {
+    tid: string;
+    pid: string;
+    page?: number;
+    session?: TiebaSession | null;
+  }) {
+    const payload = await postTiebaClient(
+      '/c/f/pb/floor',
+      {
+        kz: params.tid,
+        pid: params.pid,
+        pn: params.page || 1,
+      },
+      params.session
+    );
+    return parseSubFloorPayload(payload);
+  },
+
+  async verifyLogin(bduss: string, stoken?: string): Promise<TiebaSession> {
+    const tempSession: TiebaSession = { bduss, stoken, updatedAt: Date.now() };
+    const payload = await postTiebaClient('/c/s/login', { bdusstoken: bduss }, tempSession);
+    const user = asObj(payload.user);
+    const anti = asObj(payload.anti);
+    const uid = String(user.id || '');
+    const portrait = String(user.portrait || '');
+    const username = String(user.name_show || user.name || (uid ? `贴吧用户 ${uid}` : '贴吧用户'));
+    return {
+      bduss,
+      stoken,
+      tbs: String(anti.tbs || ''),
+      uid,
+      username,
+      portrait,
+      avatar: resolvePortraitUrl(portrait),
+      updatedAt: Date.now(),
+    };
+  },
+
+  async fetchFollowedBars(session: TiebaSession): Promise<TiebaBarInfo[]> {
+    const all: TiebaBarInfo[] = [];
+    const seen = new Set<string>();
+    for (let pageNo = 1; pageNo <= 5; pageNo++) {
+      const payload = await postTiebaClient(
+        '/c/f/forum/like',
+        {
+          friend_uid: session.uid || '',
+          page_no: pageNo,
+          page_size: 100,
+        },
+        session
+      );
+      const forumList = asObj(payload.forum_list);
+      const batch = [
+        ...asArr<Record<string, unknown>>(forumList['non-gconforum']),
+        ...asArr<Record<string, unknown>>(forumList.gconforum),
+      ];
+      if (batch.length === 0) break;
+      for (const f of batch) {
+        const name = String(f.name || '').trim();
+        if (!name || seen.has(name)) continue;
+        seen.add(name);
+        all.push({
+          id: String(f.id || ''),
+          name,
+          avatar: upgradeHttps(String(f.avatar || '')) || undefined,
+          slogan: String(f.slogan || '').trim() || undefined,
+          levelId: Number(f.level_id || 1) || 1,
+          levelName: String(f.level_name || '').trim() || undefined,
+          curScore: Number(f.cur_score || 0) || 0,
+          isLiked: true,
+        });
+      }
+      if (Number(payload.has_more || 0) !== 1) break;
+    }
+    return all.sort((a, b) => (b.curScore || 0) - (a.curScore || 0));
+  },
+
+  async fetchTbs(session: TiebaSession): Promise<string> {
+    if (session.tbs) return session.tbs;
+    const res = await fetch(`${TIEBA_WEB_BASE}/dc/common/tbs`, {
+      headers: {
+        Cookie: `BDUSS=${session.bduss}`,
+        'User-Agent': 'Mozilla/5.0',
+      },
+      cache: 'no-store',
+    });
+    const j = (await res.json()) as Record<string, unknown>;
+    return String(j.tbs || '');
+  },
+
+  async signBar(
+    session: TiebaSession,
+    kw: string,
+    tbs?: string
+  ): Promise<'signed' | 'already' | 'failed'> {
+    try {
+      const resolvedTbs = tbs || (await tiebaApi.fetchTbs(session));
+      await postTiebaClient(
+        '/c/c/forum/sign',
+        { kw, tbs: resolvedTbs },
+        session
+      );
+      return 'signed';
+    } catch (err) {
+      if (err instanceof TiebaApiError && (err.code === '160002' || err.message.includes('已经签过'))) {
+        return 'already';
+      }
+      return 'failed';
+    }
+  },
+
+  async signAllBars(
+    session: TiebaSession,
+    bars: TiebaBarInfo[],
+    onProgress?: (done: number, total: number, currentBar: string) => void
+  ): Promise<TiebaSignSummary> {
+    const tbs = await tiebaApi.fetchTbs(session).catch(() => session.tbs || '');
+    let signed = 0;
+    let alreadySigned = 0;
+    let failed = 0;
+    const targets = bars.slice(0, 60); // Gentle cap per batch to avoid rate-limit spikes
+
+    for (let i = 0; i < targets.length; i++) {
+      const b = targets[i];
+      onProgress?.(i + 1, targets.length, b.name);
+      const outcome = await tiebaApi.signBar(session, b.name, tbs);
+      if (outcome === 'signed') signed++;
+      else if (outcome === 'already') alreadySigned++;
+      else failed++;
+      if (i + 1 < targets.length) {
+        await new Promise((r) => setTimeout(r, 380));
+      }
+    }
+
+    return {
+      total: targets.length,
+      signed,
+      alreadySigned,
+      failed,
+      dayKey: getBjtDayKey(),
+      updatedAt: Date.now(),
+    };
+  },
+
+  async fetchMessages(
+    session: TiebaSession,
+    kind: 'reply' | 'at',
+    page = 1
+  ): Promise<TiebaMessageItem[]> {
+    const path = kind === 'reply' ? '/c/u/feed/replyme' : '/c/u/feed/atme';
+    const payload = await postTiebaClient(path, { pn: page }, session);
+    const list = asArr<Record<string, unknown>>(
+      kind === 'reply' ? payload.reply_list : payload.at_list
+    );
+    return list.map((item, idx) => {
+      const replyer = asObj(item.replyer || item.quote_user) as RawUserRecord;
+      return {
+        id: `${kind}_${item.post_id || item.thread_id || idx}_${item.time || idx}`,
+        kind,
+        tid: String(item.thread_id || ''),
+        pid: item.post_id ? String(item.post_id) : undefined,
+        forumName: String(item.fname || ''),
+        title: String(item.title || '帖子回复'),
+        content: String(item.content || '').trim(),
+        authorName: String(replyer.name_show || replyer.name || '吧友'),
+        authorAvatar: resolvePortraitUrl(String(replyer.portrait || '')),
+        time: Number(item.time || 0) || 0,
+      };
+    });
+  },
+};

@@ -1,0 +1,922 @@
+import { Ionicons } from '@expo/vector-icons';
+import { File, Paths } from 'expo-file-system';
+import { Image as ExpoImage } from 'expo-image';
+import * as ImagePicker from 'expo-image-picker';
+import { useRouter } from 'expo-router';
+import React, { useCallback, useRef, useState } from 'react';
+import {
+  ActivityIndicator,
+  Alert,
+  LayoutAnimation,
+  PanResponder,
+  Platform,
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  Switch,
+  Text,
+  TextInput,
+  UIManager,
+  View,
+} from 'react-native';
+
+import { BUILTIN_WALLPAPERS } from '@/components/GlacierBackdrop';
+import { ANDROID_SAFE_TEXT_PROPS } from '@/constants/textSafety';
+import {
+  clampCardOpacity,
+  DEFAULT_CARD_OPACITY,
+  getCardShadow,
+  MAX_CARD_OPACITY,
+  MIN_CARD_OPACITY,
+  SOLID_WALLPAPER_PRESETS,
+} from '@/constants/tiebaTheme';
+import { useApp } from '@/context/AppContext';
+import { getBjtDayKey } from '@/services/tiebaHelpers';
+
+if (Platform.OS === 'android' && UIManager.setLayoutAnimationEnabledExperimental) {
+  UIManager.setLayoutAnimationEnabledExperimental(true);
+}
+
+function GlassOpacitySlider({
+  value,
+  onChange,
+  onCommit,
+}: {
+  value: number;
+  onChange: (next: number) => void;
+  onCommit: (next: number) => void;
+}) {
+  const { palette } = useApp();
+  const trackRef = useRef<React.ComponentRef<typeof View> | null>(null);
+  const trackMetricsRef = useRef({ left: 0, width: 1 });
+  const latestRef = useRef(value);
+  latestRef.current = value;
+
+  const computeFromPageX = useCallback((pageX: number): number => {
+    const { left, width } = trackMetricsRef.current;
+    const ratio = Math.max(0, Math.min(1, (pageX - left) / Math.max(1, width)));
+    return clampCardOpacity(MIN_CARD_OPACITY + ratio * (MAX_CARD_OPACITY - MIN_CARD_OPACITY));
+  }, []);
+
+  const syncMetrics = useCallback(() => {
+    trackRef.current?.measureInWindow((x, _y, width) => {
+      if (width > 0) trackMetricsRef.current = { left: x, width };
+    });
+  }, []);
+
+  const panResponder = useRef(
+    PanResponder.create({
+      onStartShouldSetPanResponder: () => true,
+      onMoveShouldSetPanResponder: () => true,
+      onPanResponderTerminationRequest: () => false,
+      onPanResponderGrant: (e) => {
+        const pageX = e.nativeEvent.pageX;
+        trackRef.current?.measureInWindow((x, _y, width) => {
+          if (width > 0) trackMetricsRef.current = { left: x, width };
+          const next = computeFromPageX(pageX);
+          latestRef.current = next;
+          onChange(next);
+        });
+      },
+      onPanResponderMove: (e) => {
+        const next = computeFromPageX(e.nativeEvent.pageX);
+        if (Math.abs(next - latestRef.current) >= 0.01) {
+          latestRef.current = next;
+          onChange(next);
+        }
+      },
+      onPanResponderRelease: () => onCommit(latestRef.current),
+      onPanResponderTerminate: () => onCommit(latestRef.current),
+    })
+  ).current;
+
+  const pct = Math.max(
+    0,
+    Math.min(100, ((value - MIN_CARD_OPACITY) / (MAX_CARD_OPACITY - MIN_CARD_OPACITY)) * 100)
+  );
+
+  return (
+    <View style={styles.sliderRow}>
+      <Pressable
+        onPress={() => onCommit(clampCardOpacity(value - 0.05))}
+        hitSlop={8}
+        style={[styles.stepBtn, { backgroundColor: palette.surfaceAlt, borderColor: palette.glassBorder }]}
+      >
+        <Ionicons name="remove" size={14} color={palette.textSecondary} />
+      </Pressable>
+      <View
+        ref={trackRef}
+        style={styles.sliderTouch}
+        onLayout={syncMetrics}
+        {...panResponder.panHandlers}
+      >
+        <View style={[styles.sliderTrack, { backgroundColor: palette.surfaceAlt }]}>
+          <View style={[styles.sliderFill, { width: `${pct}%`, backgroundColor: palette.accent }]} />
+        </View>
+        <View
+          pointerEvents="none"
+          style={[
+            styles.sliderThumb,
+            { left: `${pct}%`, backgroundColor: palette.accent, borderColor: '#FFFFFF' },
+          ]}
+        />
+      </View>
+      <Pressable
+        onPress={() => onCommit(clampCardOpacity(value + 0.05))}
+        hitSlop={8}
+        style={[styles.stepBtn, { backgroundColor: palette.surfaceAlt, borderColor: palette.glassBorder }]}
+      >
+        <Ionicons name="add" size={14} color={palette.textSecondary} />
+      </Pressable>
+    </View>
+  );
+}
+
+export default function ProfileScreen() {
+  const router = useRouter();
+  const {
+    palette,
+    session,
+    logout,
+    themeMode,
+    setThemeMode,
+    backgroundPref,
+    setBackgroundPref,
+    cardOpacity,
+    setCardOpacity,
+    autoSignEnabled,
+    setAutoSignEnabled,
+    signSummary,
+    signingAll,
+    runSignAllBars,
+    savedThreads,
+    toggleSavedThread,
+    blockedKeywords,
+    addBlockedKeyword,
+    removeBlockedKeyword,
+    isDark,
+  } = useApp();
+
+  const [themeExpanded, setThemeExpanded] = useState(false);
+  const [savedExpanded, setSavedExpanded] = useState(false);
+  const [kwInput, setKwInput] = useState('');
+
+  const signedToday = signSummary?.dayKey === getBjtDayKey();
+
+  const toggleThemeSection = () => {
+    LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
+    setThemeExpanded((v) => !v);
+  };
+
+  const handlePickCustomWallpaper = async () => {
+    try {
+      const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
+      if (!perm.granted) {
+        Alert.alert('需要相册权限', '请授予相册访问权限以选择自定义壁纸。');
+        return;
+      }
+      const res = await ImagePicker.launchImageLibraryAsync({
+        mediaTypes: ['images'],
+        quality: 0.9,
+      });
+      if (res.canceled || !res.assets?.[0]?.uri) return;
+      const srcUri = res.assets[0].uri;
+      const ext = srcUri.toLowerCase().includes('.png') ? 'png' : 'jpg';
+      const destFile = new File(Paths.document, `tieba_custom_wall_${Date.now()}.${ext}`);
+      const srcFile = new File(srcUri);
+      srcFile.copy(destFile);
+      await setBackgroundPref({ kind: 'custom', uri: destFile.uri });
+    } catch (err) {
+      Alert.alert('设置壁纸失败', err instanceof Error ? err.message : '请重试');
+    }
+  };
+
+  const currentWallpaperLabel =
+    backgroundPref.kind === 'custom'
+      ? '自定义相册图'
+      : BUILTIN_WALLPAPERS.find((w) => w.id === backgroundPref.id)?.label ||
+        SOLID_WALLPAPER_PRESETS.find((s) => s.id === backgroundPref.id)?.label ||
+        '海风晴蓝';
+
+  return (
+    <ScrollView contentContainerStyle={styles.scrollContent} showsVerticalScrollIndicator={false}>
+      {/* Account Card */}
+      <View
+        style={[
+          styles.card,
+          getCardShadow(palette, 'sm'),
+          { backgroundColor: palette.card, borderColor: palette.glassBorder },
+        ]}
+      >
+        <View style={styles.accountRow}>
+          {session?.avatar ? (
+            <ExpoImage source={{ uri: session.avatar }} style={styles.avatar} contentFit="cover" />
+          ) : (
+            <View style={[styles.avatarFallback, { backgroundColor: palette.accentSoft }]}>
+              <Ionicons name="snow" size={26} color={palette.accent} />
+            </View>
+          )}
+          <View style={styles.accountInfo}>
+            <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.accountName, { color: palette.text }]} numberOfLines={1}>
+              {session ? session.username || '已登录百度账号' : '未登录百度贴吧'}
+            </Text>
+            <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.accountSub, { color: palette.textMuted }]} numberOfLines={1}>
+              {session
+                ? `纯净看帖模式 · UID ${session.uid || '已验证'}`
+                : '登录可同步关注的吧、全吧自动签到与回复提醒'}
+            </Text>
+          </View>
+
+          {session ? (
+            <Pressable
+              onPress={() =>
+                Alert.alert('退出登录', '确定清除本地保存的百度贴吧登录状态吗？', [
+                  { text: '取消', style: 'cancel' },
+                  { text: '退出', style: 'destructive', onPress: () => logout() },
+                ])
+              }
+              style={[styles.outlineBtn, { borderColor: palette.glassBorder }]}
+            >
+              <Text style={{ fontSize: 12, fontWeight: '700', color: palette.textSecondary }}>退出</Text>
+            </Pressable>
+          ) : (
+            <Pressable
+              onPress={() => router.push('/login')}
+              style={[styles.primaryBtn, { backgroundColor: palette.accent }]}
+            >
+              <Text style={{ fontSize: 12.5, fontWeight: '700', color: '#FFFFFF' }}>登录</Text>
+            </Pressable>
+          )}
+        </View>
+
+        {/* Auto Sign-in Row */}
+        <View style={[styles.dividerRow, { borderTopColor: palette.divider }]}>
+          <View style={{ flex: 1, gap: 2 }}>
+            <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.rowTitle, { color: palette.text }]}>
+              打开 App 自动全吧签到
+            </Text>
+            <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.rowSub, { color: palette.textMuted }]}>
+              {signedToday && signSummary
+                ? `今日已完成（新签 ${signSummary.signed} / 已签 ${signSummary.alreadySigned}）`
+                : '每日首次进入自动为关注的贴吧节流签到'}
+            </Text>
+          </View>
+          <Switch
+            value={autoSignEnabled}
+            onValueChange={setAutoSignEnabled}
+            trackColor={{ false: palette.surfaceAlt, true: palette.accentSoft }}
+            thumbColor={autoSignEnabled ? palette.accent : palette.textMuted}
+          />
+        </View>
+
+        {session ? (
+          <Pressable
+            onPress={async () => {
+              const s = await runSignAllBars(false);
+              if (s) {
+                Alert.alert('全吧签到完成', `新签到 ${s.signed} 个，今日已签 ${s.alreadySigned} 个。`);
+              }
+            }}
+            disabled={signingAll}
+            style={[
+              styles.signWideBtn,
+              { backgroundColor: signedToday ? palette.surfaceAlt : palette.accentSoft },
+            ]}
+          >
+            {signingAll ? (
+              <ActivityIndicator size="small" color={palette.accent} />
+            ) : (
+              <Ionicons name="checkmark-circle-outline" size={16} color={palette.accent} />
+            )}
+            <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.signWideText, { color: palette.accent }]}>
+              {signingAll ? '正在批量签到…' : signedToday ? '重新检查并补签关注贴吧' : '立即一键全吧签到'}
+            </Text>
+          </Pressable>
+        ) : null}
+      </View>
+
+      {/* Default-Collapsed Ice-Blue Liquid Glass Theme & Wallpaper Studio */}
+      <View
+        style={[
+          styles.card,
+          getCardShadow(palette, 'sm'),
+          { backgroundColor: palette.card, borderColor: palette.glassBorder },
+        ]}
+      >
+        <Pressable onPress={toggleThemeSection} style={styles.collapseHeader}>
+          <View style={styles.collapseLeft}>
+            <View style={[styles.iconBadge, { backgroundColor: palette.accentSoft }]}>
+              <Ionicons name="color-palette-outline" size={18} color={palette.accent} />
+            </View>
+            <View style={{ flex: 1 }}>
+              <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.sectionTitle, { color: palette.text }]}>
+                主题模式与冰蓝壁纸
+              </Text>
+              <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.rowSub, { color: palette.textMuted }]} numberOfLines={1}>
+                {currentWallpaperLabel} · 不透明度 {Math.round(cardOpacity * 100)}%
+              </Text>
+            </View>
+          </View>
+          <View style={[styles.expandBadge, { backgroundColor: palette.surfaceAlt, borderColor: palette.glassBorder }]}>
+            <Text style={{ fontSize: 11.5, fontWeight: '700', color: palette.textSecondary }}>
+              {themeExpanded ? '收起' : '展开'}
+            </Text>
+            <Ionicons
+              name={themeExpanded ? 'chevron-up' : 'chevron-down'}
+              size={14}
+              color={palette.textSecondary}
+            />
+          </View>
+        </Pressable>
+
+        {themeExpanded ? (
+          <View style={styles.expandedBody}>
+            <View style={styles.themeRow}>
+              {(
+                [
+                  { id: 'system', label: '跟随系统', icon: 'phone-portrait-outline' },
+                  { id: 'light', label: '浅色冰蓝', icon: 'sunny-outline' },
+                  { id: 'dark', label: '深海夜间', icon: 'moon-outline' },
+                ] as const
+              ).map((m) => {
+                const active = themeMode === m.id;
+                return (
+                  <Pressable
+                    key={m.id}
+                    onPress={() => setThemeMode(m.id)}
+                    style={[
+                      styles.themeChip,
+                      {
+                        backgroundColor: active ? palette.accent : palette.surfaceAlt,
+                        borderColor: active ? palette.accent : palette.glassBorder,
+                      },
+                    ]}
+                  >
+                    <Ionicons
+                      name={m.icon}
+                      size={14}
+                      color={active ? '#FFFFFF' : palette.textSecondary}
+                    />
+                    <Text
+                      {...ANDROID_SAFE_TEXT_PROPS}
+                      style={[
+                        styles.themeChipText,
+                        { color: active ? '#FFFFFF' : palette.textSecondary },
+                      ]}
+                    >
+                      {m.label}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+
+            <View style={styles.subHeaderRow}>
+              <Text style={[styles.subLabel, { color: palette.textSecondary }]}>猫娘立绘 & 自定义壁纸</Text>
+              <Pressable
+                onPress={handlePickCustomWallpaper}
+                style={[styles.uploadBtn, { borderColor: palette.accent, backgroundColor: palette.accentSoft }]}
+              >
+                <Ionicons name="image-outline" size={13} color={palette.accent} />
+                <Text style={{ fontSize: 11.5, fontWeight: '700', color: palette.accent }}>相册上传</Text>
+              </Pressable>
+            </View>
+
+            <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.wallStrip}>
+              {BUILTIN_WALLPAPERS.map((wp) => {
+                const selected = backgroundPref.kind === 'preset' && backgroundPref.id === wp.id;
+                return (
+                  <Pressable
+                    key={wp.id}
+                    onPress={() => setBackgroundPref({ kind: 'preset', id: wp.id })}
+                    style={styles.wallItem}
+                  >
+                    <View
+                      style={[
+                        styles.wallThumbWrap,
+                        {
+                          borderColor: selected ? palette.accent : palette.glassBorder,
+                          borderWidth: selected ? 2.5 : 1,
+                        },
+                      ]}
+                    >
+                      <ExpoImage source={wp.source} style={styles.wallThumb} contentFit="cover" />
+                      {selected ? (
+                        <View style={[styles.checkDot, { backgroundColor: palette.accent }]}>
+                          <Ionicons name="checkmark" size={11} color="#FFFFFF" />
+                        </View>
+                      ) : null}
+                    </View>
+                    <Text
+                      {...ANDROID_SAFE_TEXT_PROPS}
+                      style={[
+                        styles.wallLabel,
+                        { color: selected ? palette.accent : palette.textSecondary, fontWeight: selected ? '700' : '400' },
+                      ]}
+                      numberOfLines={1}
+                    >
+                      {wp.label}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </ScrollView>
+
+            <Text style={[styles.subLabel, { color: palette.textSecondary }]}>纯色护眼底图</Text>
+            <View style={styles.solidRow}>
+              {SOLID_WALLPAPER_PRESETS.map((solid) => {
+                const selected = backgroundPref.kind === 'preset' && backgroundPref.id === solid.id;
+                return (
+                  <Pressable
+                    key={solid.id}
+                    onPress={() => setBackgroundPref({ kind: 'preset', id: solid.id })}
+                    style={[
+                      styles.solidChip,
+                      {
+                        backgroundColor: palette.surfaceAlt,
+                        borderColor: selected ? palette.accent : palette.glassBorder,
+                        borderWidth: selected ? 1.8 : 1,
+                      },
+                    ]}
+                  >
+                    <View
+                      style={[
+                        styles.swatch,
+                        { backgroundColor: isDark ? solid.darkColor : solid.lightColor, borderColor: palette.border },
+                      ]}
+                    />
+                    <Text
+                      {...ANDROID_SAFE_TEXT_PROPS}
+                      style={[
+                        styles.solidLabel,
+                        { color: selected ? palette.accent : palette.textSecondary, fontWeight: selected ? '700' : '400' },
+                      ]}
+                    >
+                      {solid.label}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+
+            <View style={[styles.opacityBox, { borderTopColor: palette.divider }]}>
+              <View style={styles.subHeaderRow}>
+                <Text style={[styles.subLabel, { color: palette.textSecondary }]}>玻璃卡片不透明度</Text>
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
+                  <Text style={{ fontSize: 13.5, fontWeight: '700', color: palette.accent }}>
+                    {Math.round(cardOpacity * 100)}%
+                  </Text>
+                  <Pressable onPress={() => setCardOpacity(DEFAULT_CARD_OPACITY, true)}>
+                    <Text style={{ fontSize: 11.5, color: palette.textMuted, textDecorationLine: 'underline' }}>
+                      重置
+                    </Text>
+                  </Pressable>
+                </View>
+              </View>
+              <GlassOpacitySlider
+                value={cardOpacity}
+                onChange={(v) => setCardOpacity(v, false)}
+                onCommit={(v) => setCardOpacity(v, true)}
+              />
+            </View>
+          </View>
+        ) : null}
+      </View>
+
+      {/* Local Saved Threads Card */}
+      <View
+        style={[
+          styles.card,
+          getCardShadow(palette, 'sm'),
+          { backgroundColor: palette.card, borderColor: palette.glassBorder },
+        ]}
+      >
+        <Pressable
+          onPress={() => {
+            LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
+            setSavedExpanded((v) => !v);
+          }}
+          style={styles.collapseHeader}
+        >
+          <View style={styles.collapseLeft}>
+            <View style={[styles.iconBadge, { backgroundColor: palette.goldSoft }]}>
+              <Ionicons name="bookmark-outline" size={18} color={palette.gold} />
+            </View>
+            <View style={{ flex: 1 }}>
+              <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.sectionTitle, { color: palette.text }]}>
+                本地收藏的好帖 ({savedThreads.length})
+              </Text>
+              <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.rowSub, { color: palette.textMuted }]}>
+                看帖页右上角点星标收藏，零风控本地永久保存
+              </Text>
+            </View>
+          </View>
+          <Ionicons
+            name={savedExpanded ? 'chevron-up' : 'chevron-down'}
+            size={18}
+            color={palette.textMuted}
+          />
+        </Pressable>
+
+        {savedExpanded ? (
+          <View style={{ gap: 8, marginTop: 6 }}>
+            {savedThreads.length === 0 ? (
+              <Text style={{ color: palette.textMuted, fontSize: 12.5, textAlign: 'center', paddingVertical: 8 }}>
+                还没有收藏帖子
+              </Text>
+            ) : (
+              savedThreads.map((s) => (
+                <Pressable
+                  key={s.tid}
+                  onPress={() =>
+                    router.push({
+                      pathname: '/thread/[tid]',
+                      params: { tid: s.tid, title: s.title, kw: s.forumName },
+                    })
+                  }
+                  style={[styles.savedRow, { backgroundColor: palette.surfaceAlt }]}
+                >
+                  <View style={{ flex: 1, gap: 2 }}>
+                    <Text {...ANDROID_SAFE_TEXT_PROPS} style={{ color: palette.text, fontSize: 13.5, fontWeight: '500' }} numberOfLines={2}>
+                      {s.title}
+                    </Text>
+                    <Text style={{ color: palette.textMuted, fontSize: 11 }}>
+                      {s.forumName}吧 · {s.authorName}
+                    </Text>
+                  </View>
+                  <Pressable onPress={() => toggleSavedThread(s)} hitSlop={8}>
+                    <Ionicons name="trash-outline" size={16} color={palette.danger} />
+                  </Pressable>
+                </Pressable>
+              ))
+            )}
+          </View>
+        ) : null}
+      </View>
+
+      {/* Keyword Filter (Pure Reading Shield) */}
+      <View
+        style={[
+          styles.card,
+          getCardShadow(palette, 'sm'),
+          { backgroundColor: palette.card, borderColor: palette.glassBorder },
+        ]}
+      >
+        <View style={styles.collapseLeft}>
+          <View style={[styles.iconBadge, { backgroundColor: palette.cyanSoft }]}>
+            <Ionicons name="shield-checkmark-outline" size={18} color={palette.cyan} />
+          </View>
+          <View style={{ flex: 1 }}>
+            <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.sectionTitle, { color: palette.text }]}>
+              纯净关键词屏蔽
+            </Text>
+            <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.rowSub, { color: palette.textMuted }]}>
+              自动隐藏标题或摘要中包含以下关键词的帖子
+            </Text>
+          </View>
+        </View>
+
+        <View style={styles.kwInputRow}>
+          <TextInput
+            value={kwInput}
+            onChangeText={setKwInput}
+            placeholder="输入想屏蔽的词（如：引战、推广…）"
+            placeholderTextColor={palette.textMuted}
+            onSubmitEditing={() => {
+              if (kwInput.trim()) {
+                addBlockedKeyword(kwInput.trim());
+                setKwInput('');
+              }
+            }}
+            style={[
+              styles.kwInput,
+              { backgroundColor: palette.surfaceAlt, borderColor: palette.glassBorder, color: palette.text },
+            ]}
+          />
+          <Pressable
+            onPress={() => {
+              if (kwInput.trim()) {
+                addBlockedKeyword(kwInput.trim());
+                setKwInput('');
+              }
+            }}
+            style={[styles.primaryBtn, { backgroundColor: palette.accent }]}
+          >
+            <Text style={{ color: '#FFFFFF', fontSize: 12.5, fontWeight: '700' }}>添加</Text>
+          </Pressable>
+        </View>
+
+        {blockedKeywords.length > 0 ? (
+          <View style={styles.kwWrap}>
+            {blockedKeywords.map((kw) => (
+              <Pressable
+                key={kw}
+                onPress={() => removeBlockedKeyword(kw)}
+                style={[styles.kwTag, { backgroundColor: palette.surfaceAlt, borderColor: palette.glassBorder }]}
+              >
+                <Text style={{ fontSize: 12, color: palette.textSecondary }}>{kw}</Text>
+                <Ionicons name="close" size={13} color={palette.textMuted} />
+              </Pressable>
+            ))}
+          </View>
+        ) : null}
+      </View>
+
+      {/* About Footer */}
+      <View style={styles.footerInfo}>
+        <Text style={{ fontSize: 12, color: palette.textMuted }}>
+          百度贴吧纯净版 · Liquid Glass v1.0.0（稳妥纯看帖 & 无短视频架构）
+        </Text>
+      </View>
+    </ScrollView>
+  );
+}
+
+const styles = StyleSheet.create({
+  scrollContent: {
+    padding: 12,
+    paddingBottom: 100,
+    gap: 12,
+  },
+  card: {
+    borderRadius: 20,
+    borderWidth: 1,
+    padding: 15,
+    gap: 12,
+  },
+  accountRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+  },
+  avatar: {
+    width: 52,
+    height: 52,
+    borderRadius: 26,
+  },
+  avatarFallback: {
+    width: 52,
+    height: 52,
+    borderRadius: 26,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  accountInfo: {
+    flex: 1,
+    gap: 3,
+  },
+  accountName: {
+    fontSize: 16,
+    fontWeight: '700',
+  },
+  accountSub: {
+    fontSize: 12,
+  },
+  primaryBtn: {
+    paddingHorizontal: 16,
+    paddingVertical: 8,
+    borderRadius: 16,
+  },
+  outlineBtn: {
+    paddingHorizontal: 14,
+    paddingVertical: 7,
+    borderRadius: 16,
+    borderWidth: 1,
+  },
+  dividerRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    paddingTop: 10,
+    borderTopWidth: StyleSheet.hairlineWidth,
+  },
+  rowTitle: {
+    fontSize: 14,
+    fontWeight: '700',
+  },
+  rowSub: {
+    fontSize: 11.5,
+  },
+  signWideBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    paddingVertical: 10,
+    borderRadius: 14,
+  },
+  signWideText: {
+    fontSize: 13,
+    fontWeight: '700',
+  },
+  collapseHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  collapseLeft: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+  },
+  iconBadge: {
+    width: 36,
+    height: 36,
+    borderRadius: 12,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  sectionTitle: {
+    fontSize: 15,
+    fontWeight: '700',
+  },
+  expandBadge: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 3,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 14,
+    borderWidth: 1,
+  },
+  expandedBody: {
+    gap: 12,
+    paddingTop: 4,
+  },
+  themeRow: {
+    flexDirection: 'row',
+    gap: 8,
+  },
+  themeChip: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 4,
+    paddingVertical: 9,
+    borderRadius: 12,
+    borderWidth: 1,
+  },
+  themeChipText: {
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  subHeaderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+  },
+  subLabel: {
+    fontSize: 12.5,
+    fontWeight: '700',
+  },
+  uploadBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    borderRadius: 12,
+    borderWidth: 1,
+  },
+  wallStrip: {
+    gap: 10,
+    paddingVertical: 2,
+  },
+  wallItem: {
+    width: 68,
+    alignItems: 'center',
+    gap: 4,
+  },
+  wallThumbWrap: {
+    width: 64,
+    height: 98,
+    borderRadius: 12,
+    overflow: 'hidden',
+    position: 'relative',
+  },
+  wallThumb: {
+    width: '100%',
+    height: '100%',
+  },
+  checkDot: {
+    position: 'absolute',
+    right: 4,
+    bottom: 4,
+    width: 18,
+    height: 18,
+    borderRadius: 9,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  wallLabel: {
+    width: '100%',
+    textAlign: 'center',
+    fontSize: 11,
+  },
+  solidRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 8,
+  },
+  solidChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    borderRadius: 12,
+  },
+  swatch: {
+    width: 16,
+    height: 16,
+    borderRadius: 8,
+    borderWidth: 1,
+  },
+  solidLabel: {
+    fontSize: 12,
+    paddingRight: 2,
+  },
+  opacityBox: {
+    borderTopWidth: StyleSheet.hairlineWidth,
+    paddingTop: 10,
+    gap: 8,
+  },
+  sliderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+  },
+  stepBtn: {
+    width: 28,
+    height: 28,
+    borderRadius: 14,
+    borderWidth: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  sliderTouch: {
+    flex: 1,
+    height: 32,
+    justifyContent: 'center',
+    position: 'relative',
+  },
+  sliderTrack: {
+    height: 6,
+    borderRadius: 3,
+    overflow: 'hidden',
+  },
+  sliderFill: {
+    height: '100%',
+    borderRadius: 3,
+  },
+  sliderThumb: {
+    position: 'absolute',
+    width: 20,
+    height: 20,
+    borderRadius: 10,
+    borderWidth: 2.5,
+    marginLeft: -10,
+    top: 6,
+  },
+  savedRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    padding: 10,
+    borderRadius: 12,
+  },
+  kwInputRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  kwInput: {
+    flex: 1,
+    height: 38,
+    borderRadius: 14,
+    borderWidth: 1,
+    paddingHorizontal: 12,
+    fontSize: 13,
+  },
+  kwWrap: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 7,
+  },
+  kwTag: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 12,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  footerInfo: {
+    alignItems: 'center',
+    paddingVertical: 8,
+  },
+});
