@@ -1,11 +1,11 @@
 {
-  "version": "1.0.4",
-  "versionCode": 5,
-  "tag": "v1.0.4",
-  "apkName": "tieba-liquid-app-v1.0.4.apk",
-  "apkSize": 42529133,
-  "sha256": "C0005517C5C3965C2004FBB0C26C5A3AB47D4412E15E915F7D903E27F1A3DE99",
-  "githubUrl": "https://github.com/xy714490423-creator/tieba-liquid-app/releases/download/v1.0.4/tieba-liquid-app-v1.0.4.apk",
-  "publishedAt": "2026-12-06T17:11:10.759Z",
-  "notes": "• 新增官方同款底部滑出「发表评论」面板：48 个经典黄豆宫格 + 本机永久 ❤️ 收藏表情包 + 相册发图（发新帖也支持多图上传！）\n• 新增官方同款回复楼长按操作底栏：图片楼支持添加到表情/保存到相册/收藏/分享/举报/拉黑，纯文楼支持复制/分享/收藏/举报/拉黑，拉黑当场隐藏该用户发言\n• 支持「点谁回谁」点击正文或楼中楼直接回复对应用户（保留右侧单独回复按钮）\n• 修复部分帖子热门排序第 2 页空白与楼中楼多余冒号，修复消息页「全部标已读」溢出\n• 新增双击底部「推荐」按钮自动回顶并刷新推荐页/贴吧热议"
+  "version": "1.0.5",
+  "versionCode": 6,
+  "tag": "v1.0.5",
+  "apkName": "tieba-liquid-app-v1.0.5.apk",
+  "apkSize": 42587881,
+  "sha256": "1C8634C23761B59E98F046C7CF29F8B1B785281CF5C28914377F7F1B1CF83307",
+  "githubUrl": "https://github.com/xy714490423-creator/tieba-liquid-app/releases/download/v1.0.5/tieba-liquid-app-v1.0.5.apk",
+  "publishedAt": "2026-12-06T23:44:58.795Z",
+  "notes": "百度贴吧纯净版 v1.0.5（arm64-v8a，原位覆盖升级）"
 }
