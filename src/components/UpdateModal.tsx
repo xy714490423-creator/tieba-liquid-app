@@ -59,6 +59,7 @@ export function UpdateModal({ visible, onClose, onChecked }: UpdateModalProps) {
   const [checkError, setCheckError] = useState<string | null>(null);
 
   const [selectedRoute, setSelectedRoute] = useState<UpdateRouteId>('ghproxy_org');
+  const [routesExpanded, setRoutesExpanded] = useState(false);
   const [customMirror, setCustomMirror] = useState('');
   const [downloading, setDownloading] = useState(false);
   const [progress, setProgress] = useState<ApkDownloadProgress | null>(null);
@@ -185,6 +186,7 @@ export function UpdateModal({ visible, onClose, onChecked }: UpdateModalProps) {
         setDownloadError('已取消下载');
       } else {
         setDownloadError(`当前线路下载失败（${msg}），建议切换下方加速线路重试`);
+        setRoutesExpanded(true);
       }
     } finally {
       setDownloading(false);
@@ -257,7 +259,11 @@ export function UpdateModal({ visible, onClose, onChecked }: UpdateModalProps) {
               </Pressable>
             </View>
 
-            <ScrollView style={styles.scrollBody} showsVerticalScrollIndicator={false}>
+            <ScrollView
+              style={styles.scrollBody}
+              contentContainerStyle={styles.scrollBodyContent}
+              showsVerticalScrollIndicator
+            >
               {checking ? (
                 <View style={styles.statusBox}>
                   <ActivityIndicator size="small" color={palette.accent} />
@@ -335,81 +341,127 @@ export function UpdateModal({ visible, onClose, onChecked }: UpdateModalProps) {
                   </Text>
 
                   {checkResult.latest.notes ? (
-                    <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.notesText, { color: palette.textSecondary }]}>
-                      {checkResult.latest.notes}
-                    </Text>
+                    <View style={[styles.notesBox, { borderTopColor: palette.divider }]}>
+                      <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.notesHeader, { color: palette.text }]}>
+                        更新内容
+                      </Text>
+                      <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.notesText, { color: palette.textSecondary }]}>
+                        {checkResult.latest.notes}
+                      </Text>
+                    </View>
                   ) : null}
                 </View>
               ) : null}
 
               <View style={styles.sectionBlock}>
-                <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.sectionLabel, { color: palette.textSecondary }]}>
-                  选择下载线路（国内推荐加速线路，开 VPN 可直连）
-                </Text>
-                <View style={styles.routeGrid}>
-                  {UPDATE_DOWNLOAD_ROUTES.map((route) => {
-                    const active = selectedRoute === route.id;
-                    return (
-                      <Pressable
-                        key={route.id}
-                        disabled={downloading}
-                        onPress={() => setSelectedRoute(route.id)}
-                        style={[
-                          styles.routeChip,
-                          {
-                            backgroundColor: active ? palette.accentSoft : palette.surfaceAlt,
-                            borderColor: active ? palette.accent : palette.glassBorder,
-                          },
-                        ]}
-                      >
-                        <Text
-                          {...ANDROID_SAFE_TEXT_PROPS}
-                          style={[
-                            styles.routeTitle,
-                            { color: active ? palette.accent : palette.text },
-                          ]}
-                        >
-                          {route.label}
-                        </Text>
-                        <Text
-                          {...ANDROID_SAFE_TEXT_PROPS}
-                          style={[styles.routeHint, { color: palette.textMuted }]}
-                          numberOfLines={1}
-                        >
-                          {route.hint}
-                        </Text>
-                      </Pressable>
-                    );
-                  })}
-                </View>
-
-                {selectedRoute === 'custom' ? (
-                  <View style={styles.customRow}>
-                    <TextInput
-                      value={customMirror}
-                      onChangeText={setCustomMirror}
-                      placeholder="例如 https://gh-proxy.org/"
-                      placeholderTextColor={palette.textMuted}
-                      autoCapitalize="none"
-                      autoCorrect={false}
-                      style={[
-                        styles.customInput,
-                        {
-                          backgroundColor: palette.surfaceAlt,
-                          borderColor: palette.glassBorder,
-                          color: palette.text,
-                        },
-                      ]}
-                    />
-                    <Pressable
-                      onPress={handleSaveCustomMirror}
-                      style={[styles.saveMirrorBtn, { backgroundColor: palette.accent }]}
+                <Pressable
+                  disabled={downloading}
+                  onPress={() => setRoutesExpanded((prev) => !prev)}
+                  style={({ pressed }) => [
+                    styles.routeSummaryBar,
+                    {
+                      backgroundColor: palette.surfaceAlt,
+                      borderColor: routesExpanded ? palette.accent : palette.glassBorder,
+                      opacity: pressed ? 0.78 : 1,
+                    },
+                  ]}
+                >
+                  <View style={styles.routeSummaryLeft}>
+                    <Ionicons name="git-network-outline" size={15} color={palette.accent} />
+                    <Text
+                      {...ANDROID_SAFE_TEXT_PROPS}
+                      numberOfLines={1}
+                      style={[styles.routeSummaryText, { color: palette.text }]}
                     >
-                      <Text style={{ color: palette.accentText, fontWeight: '700', fontSize: 12.5 }}>
-                        保存
-                      </Text>
-                    </Pressable>
+                      下载线路：
+                      {UPDATE_DOWNLOAD_ROUTES.find((r) => r.id === selectedRoute)?.label || '国内加速 1'}
+                    </Text>
                   </View>
+                  <View style={styles.routeSummaryRight}>
+                    <Text style={{ fontSize: 12, fontWeight: '700', color: palette.accent }}>
+                      {routesExpanded ? '收起' : '切换线路'}
+                    </Text>
+                    <Ionicons
+                      name={routesExpanded ? 'chevron-up' : 'chevron-down'}
+                      size={14}
+                      color={palette.accent}
+                    />
+                  </View>
+                </Pressable>
+
+                {routesExpanded ? (
+                  <>
+                    <View style={styles.routeGrid}>
+                      {UPDATE_DOWNLOAD_ROUTES.map((route) => {
+                        const active = selectedRoute === route.id;
+                        return (
+                          <Pressable
+                            key={route.id}
+                            disabled={downloading}
+                            onPress={() => {
+                              setSelectedRoute(route.id);
+                              if (route.id !== 'custom') {
+                                setRoutesExpanded(false);
+                              }
+                            }}
+                            style={[
+                              styles.routeChip,
+                              {
+                                backgroundColor: active ? palette.accentSoft : palette.surfaceAlt,
+                                borderColor: active ? palette.accent : palette.glassBorder,
+                              },
+                            ]}
+                          >
+                            <Text
+                              {...ANDROID_SAFE_TEXT_PROPS}
+                              style={[
+                                styles.routeTitle,
+                                { color: active ? palette.accent : palette.text },
+                              ]}
+                            >
+                              {route.label}
+                            </Text>
+                            <Text
+                              {...ANDROID_SAFE_TEXT_PROPS}
+                              style={[styles.routeHint, { color: palette.textMuted }]}
+                              numberOfLines={1}
+                            >
+                              {route.hint}
+                            </Text>
+                          </Pressable>
+                        );
+                      })}
+                    </View>
+
+                    {selectedRoute === 'custom' ? (
+                      <View style={styles.customRow}>
+                        <TextInput
+                          value={customMirror}
+                          onChangeText={setCustomMirror}
+                          placeholder="例如 https://gh-proxy.org/"
+                          placeholderTextColor={palette.textMuted}
+                          autoCapitalize="none"
+                          autoCorrect={false}
+                          style={[
+                            styles.customInput,
+                            {
+                              backgroundColor: palette.surfaceAlt,
+                              borderColor: palette.glassBorder,
+                              color: palette.text,
+                            },
+                          ]}
+                        />
+                        <Pressable
+                          onPress={handleSaveCustomMirror}
+                          style={[styles.saveMirrorBtn, { backgroundColor: palette.accent }]}
+                        >
+                          <Text style={{ color: palette.accentText, fontWeight: '700', fontSize: 12.5 }}>
+                            保存
+                          </Text>
+                        </Pressable>
+                      </View>
+                    ) : null}
+                  </>
                 ) : null}
               </View>
 
@@ -584,7 +636,10 @@ const styles = StyleSheet.create({
     marginTop: 2,
   },
   scrollBody: {
-    maxHeight: 370,
+    maxHeight: 450,
+  },
+  scrollBodyContent: {
+    paddingBottom: 4,
   },
   statusBox: {
     flexDirection: 'row',
@@ -627,9 +682,45 @@ const styles = StyleSheet.create({
   sourceText: {
     fontSize: 11.5,
   },
-  notesText: {
+  notesBox: {
+    marginTop: 4,
+    paddingTop: 9,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    gap: 5,
+  },
+  notesHeader: {
     fontSize: 12.5,
-    lineHeight: 19,
+    fontWeight: '800',
+  },
+  notesText: {
+    fontSize: 13,
+    lineHeight: 20.5,
+  },
+  routeSummaryBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    borderRadius: 12,
+    borderWidth: 1,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    gap: 8,
+  },
+  routeSummaryLeft: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    flex: 1,
+  },
+  routeSummaryText: {
+    fontSize: 12.5,
+    fontWeight: '700',
+    flexShrink: 1,
+  },
+  routeSummaryRight: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 3,
   },
   errorText: {
     fontSize: 12.5,

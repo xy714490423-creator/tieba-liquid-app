@@ -115,6 +115,7 @@ export interface TiebaMessageItem {
   forumName: string;
   title: string;
   content: string;
+  authorId?: string;
   authorName: string;
   authorAvatar?: string;
   time: number;
@@ -168,6 +169,37 @@ export interface TiebaUploadedImage {
   width: number;
   height: number;
   previewUrl?: string;
+}
+
+export interface TiebaUserProfile {
+  uid: string;
+  username: string;
+  nickname: string;
+  portrait?: string;
+  avatar?: string;
+  tbAge?: string;
+  ipAddress?: string;
+  intro?: string;
+  sex?: number;
+  postNum: number;
+  threadNum: number;
+  concernNum: number;
+  fansNum: number;
+  totalAgreeNum: number;
+  hasConcerned: boolean;
+}
+
+export interface TiebaUserPostItem {
+  id: string;
+  tid: string;
+  pid?: string;
+  forumName: string;
+  title: string;
+  contentText?: string;
+  replyNum: number;
+  createTime: number;
+  isThread: boolean;
+  previewImages: string[];
 }
 
 export type ThemeMode = 'system' | 'light' | 'dark' | 'warm-light' | 'warm-dark';

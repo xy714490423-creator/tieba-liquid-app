@@ -225,23 +225,47 @@ export default function ProfileScreen() {
         ]}
       >
         <View style={styles.accountRow}>
-          {session?.avatar ? (
-            <ExpoImage source={{ uri: session.avatar }} style={styles.avatar} contentFit="cover" />
-          ) : (
-            <View style={[styles.avatarFallback, { backgroundColor: palette.accentSoft }]}>
-              <Ionicons name="snow" size={26} color={palette.accent} />
+          <Pressable
+            disabled={!session?.uid}
+            onPress={() => {
+              if (session?.uid) {
+                router.push({
+                  pathname: '/user/[uid]',
+                  params: {
+                    uid: String(session.uid),
+                    name: session.username || '我的主页',
+                    avatar: session.avatar || '',
+                  },
+                });
+              }
+            }}
+            style={({ pressed }) => [
+              { flex: 1, flexDirection: 'row', alignItems: 'center', gap: 12, opacity: pressed ? 0.72 : 1 },
+            ]}
+          >
+            {session?.avatar ? (
+              <ExpoImage source={{ uri: session.avatar }} style={styles.avatar} contentFit="cover" />
+            ) : (
+              <View style={[styles.avatarFallback, { backgroundColor: palette.accentSoft }]}>
+                <Ionicons name="snow" size={26} color={palette.accent} />
+              </View>
+            )}
+            <View style={styles.accountInfo}>
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+                <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.accountName, { color: palette.text }]} numberOfLines={1}>
+                  {session ? session.username || '已登录百度账号' : '未登录百度贴吧'}
+                </Text>
+                {session?.uid ? (
+                  <Ionicons name="chevron-forward" size={16} color={palette.textMuted} />
+                ) : null}
+              </View>
+              <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.accountSub, { color: palette.textMuted }]} numberOfLines={1}>
+                {session
+                  ? `纯净看帖模式 · UID ${session.uid || '已验证'}`
+                  : '登录可同步关注的吧、全吧自动签到与回复提醒'}
+              </Text>
             </View>
-          )}
-          <View style={styles.accountInfo}>
-            <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.accountName, { color: palette.text }]} numberOfLines={1}>
-              {session ? session.username || '已登录百度账号' : '未登录百度贴吧'}
-            </Text>
-            <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.accountSub, { color: palette.textMuted }]} numberOfLines={1}>
-              {session
-                ? `纯净看帖模式 · UID ${session.uid || '已验证'}`
-                : '登录可同步关注的吧、全吧自动签到与回复提醒'}
-            </Text>
-          </View>
+          </Pressable>
 
           {session ? (
             <Pressable

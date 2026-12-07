@@ -17,6 +17,8 @@ import {
   parsePbPagePayload,
   parsePersonalizedFeedPayload,
   parseSubFloorPayload,
+  parseUserPostListPayload,
+  parseUserProfilePayload,
 } from '../src/services/tiebaApi';
 import {
   appendTiebaPicturesToContent,
@@ -518,4 +520,68 @@ test('v1.0.5 image markup, official 48 emojis, backspace helper, report URL, and
   assert.equal(chosen.manifest.version, '1.0.8');
   assert.equal(chosen.manifest.versionCode, 9);
   assert.equal(chosen.sourceLabel, 'gh-proxy 实时节点');
+
+  // v1.0.9: user profile & user post list parsers
+  const profRes = parseUserProfilePayload(
+    {
+      user: {
+        id: '6733924533',
+        name: '与时舒卷0314',
+        name_show: '玄思子',
+        portrait: 'tb.1.cf30ba57.abc',
+        tb_age: '2.1',
+        ip_address: '河北',
+        intro: '早悟兰因',
+        post_num: 2730,
+        thread_num: 268,
+        concern_num: 76,
+        fans_num: 93,
+        total_agree_num: 5322,
+        has_concerned: 1,
+      },
+      post_list: [
+        {
+          thread_id: '11267364556',
+          forum_name: 'asoul',
+          title: '测试个人主页帖子',
+          create_time: 1796641399,
+          reply_num: 12,
+          is_thread: 1,
+          media: [{ type: 3, src_pic: 'https://a.com/p1.jpg' }],
+        },
+        {
+          thread_id: '999',
+          forum_name: 'video',
+          title: '短视频应被过滤',
+          is_thread: 1,
+          media: [{ type: 5 }],
+        },
+      ],
+    },
+    '6733924533'
+  );
+  assert.equal(profRes.profile.nickname, '玄思子');
+  assert.equal(profRes.profile.tbAge, '2.1');
+  assert.equal(profRes.profile.hasConcerned, true);
+  assert.equal(profRes.initialPosts.length, 1);
+  assert.equal(profRes.initialPosts[0].tid, '11267364556');
+  assert.equal(profRes.initialPosts[0].previewImages[0], 'https://a.com/p1.jpg');
+
+  const repliesList = parseUserPostListPayload(
+    {
+      post_list: [
+        {
+          thread_id: '888',
+          post_id: '555',
+          forum_name: 'steam',
+          title: '夏促买什么',
+          is_thread: 0,
+          content: [{ post_content: [{ type: 0, text: '强烈推荐空洞骑士！' }] }],
+        },
+      ],
+    },
+    false
+  );
+  assert.equal(repliesList.length, 1);
+  assert.equal(repliesList[0].contentText, '强烈推荐空洞骑士！');
 });

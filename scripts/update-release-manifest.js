@@ -8,6 +8,16 @@ const sha256 = (process.env.MANIFEST_SHA256 || '').trim().toUpperCase();
 const repo = process.env.MANIFEST_REPO || 'xy714490423-creator/tieba-liquid-app';
 const tag = `v${version}`;
 
+let releaseNotes = '';
+try {
+  const notesMap = JSON.parse(fs.readFileSync('release-notes.json', 'utf8'));
+  if (notesMap && typeof notesMap[version] === 'string' && notesMap[version].trim()) {
+    releaseNotes = notesMap[version].trim();
+  }
+} catch {
+  // ignore missing release-notes.json
+}
+
 let existingNotes = '';
 try {
   const prev = JSON.parse(fs.readFileSync('release-manifest.json', 'utf8'));
@@ -27,7 +37,7 @@ const manifest = {
   sha256,
   githubUrl: `https://github.com/${repo}/releases/download/${tag}/${apkName}`,
   publishedAt: new Date().toISOString(),
-  notes: existingNotes || `百度贴吧纯净版 ${tag}（arm64-v8a，原位覆盖升级）`,
+  notes: releaseNotes || existingNotes || `百度贴吧纯净版 ${tag}（arm64-v8a，原位覆盖升级）`,
 };
 
 fs.writeFileSync('release-manifest.json', JSON.stringify(manifest, null, 2) + '\n', 'utf8');

@@ -771,6 +771,25 @@ export default function ThreadDetailScreen() {
 
   const resolvedBarName = detail?.forumName || params.kw || '';
 
+  const openUserProfile = useCallback(
+    (uid: string, name?: string, avatar?: string) => {
+      if (!uid || uid === '0') {
+        showToast('无法查看该用户主页');
+        return;
+      }
+      setSubModalFloor(null);
+      router.push({
+        pathname: '/user/[uid]',
+        params: {
+          uid,
+          name: name || '',
+          avatar: avatar || '',
+        },
+      });
+    },
+    [router, showToast]
+  );
+
   const openFullCompose = (opts: ReplySheetTarget, initialDraft = '') => {
     setSubModalFloor(null);
     router.push({
@@ -1094,8 +1113,9 @@ export default function ThreadDetailScreen() {
                   ]}
                 >
                   <Pressable
+                    onPress={() => openUserProfile(item.authorId, item.authorName, item.authorAvatar)}
                     onLongPress={() => openFloorActionSheet(item)}
-                    style={styles.floorHeader}
+                    style={({ pressed }) => [styles.floorHeader, { opacity: pressed ? 0.78 : 1 }]}
                   >
                     {item.authorAvatar ? (
                       <ExpoImage source={{ uri: item.authorAvatar }} style={styles.avatar} contentFit="cover" />
@@ -1230,40 +1250,57 @@ export default function ThreadDetailScreen() {
                                   : null,
                               ]}
                             >
-                              {sp.authorAvatar ? (
-                                <ExpoImage
-                                  source={{ uri: sp.authorAvatar }}
-                                  style={styles.nestedSubAvatar}
-                                  contentFit="cover"
-                                />
-                              ) : (
-                                <View
-                                  style={[
-                                    styles.nestedSubAvatarFallback,
-                                    { backgroundColor: palette.surfaceAlt },
-                                  ]}
-                                >
-                                  <Text
-                                    style={{
-                                      fontSize: 10,
-                                      fontWeight: '700',
-                                      color: palette.textSecondary,
-                                    }}
+                              <Pressable
+                                onPress={(e) => {
+                                  e.stopPropagation();
+                                  openUserProfile(sp.authorId, sp.authorName, sp.authorAvatar);
+                                }}
+                                hitSlop={4}
+                              >
+                                {sp.authorAvatar ? (
+                                  <ExpoImage
+                                    source={{ uri: sp.authorAvatar }}
+                                    style={styles.nestedSubAvatar}
+                                    contentFit="cover"
+                                  />
+                                ) : (
+                                  <View
+                                    style={[
+                                      styles.nestedSubAvatarFallback,
+                                      { backgroundColor: palette.surfaceAlt },
+                                    ]}
                                   >
-                                    {sp.authorName.slice(0, 1)}
-                                  </Text>
-                                </View>
-                              )}
+                                    <Text
+                                      style={{
+                                        fontSize: 10,
+                                        fontWeight: '700',
+                                        color: palette.textSecondary,
+                                      }}
+                                    >
+                                      {sp.authorName.slice(0, 1)}
+                                    </Text>
+                                  </View>
+                                )}
+                              </Pressable>
 
                               <View style={styles.nestedSubBody}>
                                 <View style={styles.nestedSubHeader}>
-                                  <Text
-                                    {...ANDROID_SAFE_TEXT_PROPS}
-                                    style={[styles.nestedSubAuthor, { color: palette.textSecondary }]}
-                                    numberOfLines={1}
+                                  <Pressable
+                                    onPress={(e) => {
+                                      e.stopPropagation();
+                                      openUserProfile(sp.authorId, sp.authorName, sp.authorAvatar);
+                                    }}
+                                    hitSlop={4}
+                                    style={{ flexShrink: 1 }}
                                   >
-                                    {sp.authorName}
-                                  </Text>
+                                    <Text
+                                      {...ANDROID_SAFE_TEXT_PROPS}
+                                      style={[styles.nestedSubAuthor, { color: palette.textSecondary }]}
+                                      numberOfLines={1}
+                                    >
+                                      {sp.authorName}
+                                    </Text>
+                                  </Pressable>
                                   {isSubLz ? (
                                     <View style={[styles.subLzBadge, { backgroundColor: palette.accent }]}>
                                       <Text style={styles.subLzBadgeText}>楼主</Text>
@@ -1821,7 +1858,14 @@ export default function ThreadDetailScreen() {
                         ]}
                       >
                         <View style={styles.modalSubAuthorRow}>
-                          <View style={styles.modalSubAuthorLeft}>
+                          <Pressable
+                            onPress={(e) => {
+                              e.stopPropagation();
+                              openUserProfile(sp.authorId, sp.authorName, sp.authorAvatar);
+                            }}
+                            hitSlop={6}
+                            style={styles.modalSubAuthorLeft}
+                          >
                             <Text
                               {...ANDROID_SAFE_TEXT_PROPS}
                               style={{ fontSize: 13, fontWeight: '700', color: palette.accent }}
@@ -1836,7 +1880,7 @@ export default function ThreadDetailScreen() {
                                 </Text>
                               </View>
                             ) : null}
-                          </View>
+                          </Pressable>
                           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
                             <Text style={{ fontSize: 11, color: palette.textMuted }}>
                               {formatTiebaTime(sp.time)}

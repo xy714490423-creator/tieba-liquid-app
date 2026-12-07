@@ -12,6 +12,8 @@ import type {
   TiebaThreadDetail,
   TiebaThreadItem,
   TiebaUploadedImage,
+  TiebaUserPostItem,
+  TiebaUserProfile,
 } from '../types/tieba';
 import { signTiebaParams } from './md5';
 import { getBjtDayKey, resolvePortraitUrl, upgradeHttps } from './tiebaHelpers';
@@ -656,6 +658,101 @@ export function parseHotTopicHtmlThreads(html: string, topicName: string): Tieba
     });
   }
 
+  return items;
+}
+
+export function parseUserProfilePayload(
+  payload: Record<string, unknown>,
+  fallbackUid: string
+): { profile: TiebaUserProfile; initialPosts: TiebaUserPostItem[] } {
+  const u = asObj(payload.user);
+  const uid = String(u.id || fallbackUid || '').trim();
+  const username = String(u.name || '').trim();
+  const nickname = String(u.name_show || username || (uid ? `吧友 ${uid.slice(-4)}` : '吧友')).trim();
+  const portrait = String(u.portrait || '').trim() || undefined;
+  const agreeObj = asObj(payload.user_agree_info);
+  const profile: TiebaUserProfile = {
+    uid,
+    username,
+    nickname,
+    portrait,
+    avatar: resolvePortraitUrl(portrait),
+    tbAge: u.tb_age !== undefined && String(u.tb_age).trim() ? String(u.tb_age).trim() : undefined,
+    ipAddress: String(u.ip_address || '').trim() || undefined,
+    intro: String(u.intro || '').trim() || undefined,
+    sex: Number(u.sex || 0) || undefined,
+    postNum: Number(u.post_num || 0) || 0,
+    threadNum: Number(u.thread_num || 0) || 0,
+    concernNum: Number(u.concern_num || 0) || 0,
+    fansNum: Number(u.fans_num || 0) || 0,
+    totalAgreeNum: Number(u.total_agree_num ?? agreeObj.total_agree_num ?? 0) || 0,
+    hasConcerned: Number(u.has_concerned || 0) === 1,
+  };
+  const initialPosts = parseUserPostListPayload(payload, true);
+  return { profile, initialPosts };
+}
+
+export function parseUserPostListPayload(
+  payload: Record<string, unknown>,
+  threadsOnly = false
+): TiebaUserPostItem[] {
+  const rawList = asArr<Record<string, unknown>>(payload.post_list);
+  const items: TiebaUserPostItem[] = [];
+  for (let i = 0; i < rawList.length; i++) {
+    const row = rawList[i];
+    if (!row || typeof row !== 'object') continue;
+    const tid = String(row.thread_id || row.tid || '').trim();
+    if (!tid || tid === '0') continue;
+
+    // Filter out short-video threads cleanly in pure text/image mode
+    const videoInfo = asObj(row.video_info);
+    if (videoInfo.video_url || Number(videoInfo.video_duration || 0) > 0) continue;
+    const rawMedia = asArr<Record<string, unknown>>(row.media);
+    if (rawMedia.some((m) => Number(m?.type) === 5)) continue;
+
+    const isThread = Number(row.is_thread ?? (threadsOnly ? 1 : 0)) === 1;
+    if (threadsOnly && !isThread) continue;
+
+    let contentText = '';
+    const firstPostContent = asArr<Record<string, unknown>>(row.first_post_content);
+    const contentArr = asArr<Record<string, unknown>>(row.content);
+    if (firstPostContent.length > 0) {
+      contentText = firstPostContent
+        .map((c) => String(asObj(c).text || ''))
+        .join('')
+        .trim();
+    } else if (contentArr.length > 0) {
+      const chunks: string[] = [];
+      for (const entry of contentArr) {
+        const inner = asArr<Record<string, unknown>>(asObj(entry).post_content);
+        if (inner.length > 0) {
+          chunks.push(inner.map((x) => String(asObj(x).text || '')).join('').trim());
+        } else if (entry.text) {
+          chunks.push(String(entry.text).trim());
+        }
+      }
+      contentText = chunks.filter(Boolean).join('\n').trim();
+    } else if (typeof row.abstract === 'string') {
+      contentText = row.abstract.trim();
+    }
+
+    const { urls: previewImages } = extractMediaImages(rawMedia);
+    const pid = String(row.post_id || row.pid || '').trim() || undefined;
+    const title = String(row.title || contentText.slice(0, 48) || '贴吧发言').trim();
+
+    items.push({
+      id: `${tid}_${pid || i}_${row.create_time || i}`,
+      tid,
+      pid,
+      forumName: String(row.forum_name || row.fname || '').trim(),
+      title,
+      contentText: contentText && contentText !== title ? contentText.slice(0, 180) : undefined,
+      replyNum: Number(row.reply_num || 0) || 0,
+      createTime: Number(row.create_time || 0) || 0,
+      isThread,
+      previewImages,
+    });
+  }
   return items;
 }
 
@@ -1513,10 +1610,68 @@ export const tiebaApi = {
         forumName: String(item.fname || ''),
         title: String(item.title || '帖子回复'),
         content: String(item.content || '').trim(),
+        authorId: replyer.id ? String(replyer.id) : undefined,
         authorName: String(replyer.name_show || replyer.name || '吧友'),
         authorAvatar: resolvePortraitUrl(String(replyer.portrait || '')),
         time: Number(item.time || 0) || 0,
       };
     });
+  },
+
+  async fetchUserProfile(
+    uid: string,
+    session?: TiebaSession | null
+  ): Promise<{ profile: TiebaUserProfile; initialPosts: TiebaUserPostItem[] }> {
+    const payload = await postTiebaClient(
+      '/c/u/user/profile',
+      {
+        uid,
+        need_post_count: 1,
+        has_plist: 1,
+        pn: 1,
+        rn: 20,
+      },
+      session
+    );
+    return parseUserProfilePayload(payload, uid);
+  },
+
+  async fetchUserPosts(params: {
+    uid: string;
+    isThread: boolean;
+    page?: number;
+    session?: TiebaSession | null;
+  }): Promise<TiebaUserPostItem[]> {
+    const payload = await postTiebaClient(
+      '/c/u/feed/userpost',
+      {
+        uid: params.uid,
+        is_thread: params.isThread ? 1 : 0,
+        pn: params.page || 1,
+        rn: 20,
+        need_content: 1,
+      },
+      params.session
+    );
+    return parseUserPostListPayload(payload, params.isThread);
+  },
+
+  async toggleFollowUser(params: {
+    session: TiebaSession;
+    portrait: string;
+    follow: boolean;
+  }): Promise<void> {
+    const tbs = await tiebaApi.fetchTbs(params.session);
+    const path = params.follow ? '/c/c/user/follow' : '/c/c/user/unfollow';
+    await postTiebaClient(
+      path,
+      {
+        portrait: params.portrait,
+        tbs,
+        in_live: 0,
+        from_type: 1,
+      },
+      params.session
+    );
   },
 };

@@ -1,5 +1,6 @@
 import { Ionicons } from '@expo/vector-icons';
 import { Image as ExpoImage } from 'expo-image';
+import { useRouter } from 'expo-router';
 import React from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 
@@ -24,6 +25,7 @@ export function TiebaThreadCard({
   onBarPress,
   onDislikePress,
 }: TiebaThreadCardProps) {
+  const router = useRouter();
   const { palette } = useApp();
   const isHot = item.replyNum >= 100;
 
@@ -171,7 +173,24 @@ export function TiebaThreadCard({
 
       {/* Footer Author & Stats */}
       <View style={styles.footerRow}>
-        <View style={styles.authorBox}>
+        <Pressable
+          disabled={!item.authorId || item.authorId === '0'}
+          onPress={(e) => {
+            e.stopPropagation();
+            if (item.authorId && item.authorId !== '0') {
+              router.push({
+                pathname: '/user/[uid]',
+                params: {
+                  uid: item.authorId,
+                  name: item.authorName,
+                  avatar: item.authorAvatar || '',
+                },
+              });
+            }
+          }}
+          hitSlop={6}
+          style={({ pressed }) => [styles.authorBox, { opacity: pressed ? 0.68 : 1 }]}
+        >
           {item.authorAvatar ? (
             <ExpoImage
               source={{ uri: item.authorAvatar }}
@@ -196,7 +215,7 @@ export function TiebaThreadCard({
               <Text style={[styles.lvText, { color: palette.cyan }]}>Lv.{item.authorLevel}</Text>
             </View>
           ) : null}
-        </View>
+        </Pressable>
 
         <View style={styles.statsRow}>
           {item.agreeNum > 0 ? (

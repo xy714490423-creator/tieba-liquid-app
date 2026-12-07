@@ -37,6 +37,7 @@ function RootNavigator() {
         <Stack.Screen name="(tabs)" options={{ headerShown: false }} />
         <Stack.Screen name="bar/[kw]" options={{ title: '贴吧' }} />
         <Stack.Screen name="thread/[tid]" options={{ title: '帖子详情' }} />
+        <Stack.Screen name="user/[uid]" options={{ title: '用户主页' }} />
         <Stack.Screen name="topic/[id]" options={{ title: '贴吧热议' }} />
         <Stack.Screen name="compose" options={{ title: '发表内容' }} />
         <Stack.Screen name="keywords" options={{ title: '纯净关键词屏蔽' }} />

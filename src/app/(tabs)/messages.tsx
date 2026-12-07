@@ -361,12 +361,33 @@ export default function MessagesScreen() {
                     <View style={styles.msgTop}>
                       <View style={styles.msgAuthorRow}>
                         {isUnread ? <View style={[styles.dot, { backgroundColor: palette.accent }]} /> : null}
-                        {item.authorAvatar ? (
-                          <ExpoImage source={{ uri: item.authorAvatar }} style={styles.avatar} contentFit="cover" />
-                        ) : null}
-                        <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.authorName, { color: palette.accent }]} numberOfLines={1}>
-                          {item.authorName}
-                        </Text>
+                        <Pressable
+                          disabled={!item.authorId || item.authorId === '0'}
+                          onPress={(e) => {
+                            e.stopPropagation();
+                            if (item.authorId && item.authorId !== '0') {
+                              router.push({
+                                pathname: '/user/[uid]',
+                                params: {
+                                  uid: item.authorId,
+                                  name: item.authorName,
+                                  avatar: item.authorAvatar || '',
+                                },
+                              });
+                            }
+                          }}
+                          hitSlop={6}
+                          style={({ pressed }) => [
+                            { flexDirection: 'row', alignItems: 'center', gap: 6, flexShrink: 1, opacity: pressed ? 0.68 : 1 },
+                          ]}
+                        >
+                          {item.authorAvatar ? (
+                            <ExpoImage source={{ uri: item.authorAvatar }} style={styles.avatar} contentFit="cover" />
+                          ) : null}
+                          <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.authorName, { color: palette.accent }]} numberOfLines={1}>
+                            {item.authorName}
+                          </Text>
+                        </Pressable>
                         <Text style={[styles.verb, { color: palette.textMuted }]}>
                           {item.kind === 'reply' ? '回复了你' : '@了你'}
                         </Text>
