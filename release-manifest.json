@@ -1,11 +1,11 @@
 {
-  "version": "1.0.8",
-  "versionCode": 9,
-  "tag": "v1.0.8",
-  "apkName": "tieba-liquid-app-v1.0.8.apk",
-  "apkSize": 42591541,
-  "sha256": "666F20506D03D9C88FEBC9ECAE192A9C2D301C07AC35E6154F546412BF37DD11",
-  "githubUrl": "https://github.com/xy714490423-creator/tieba-liquid-app/releases/download/v1.0.8/tieba-liquid-app-v1.0.8.apk",
-  "publishedAt": "2026-12-07T03:59:57.343Z",
-  "notes": "百度贴吧纯净版 v1.0.8（arm64-v8a，原位覆盖升级）"
+  "version": "1.0.9",
+  "versionCode": 10,
+  "tag": "v1.0.9",
+  "apkName": "tieba-liquid-app-v1.0.9.apk",
+  "apkSize": 42618117,
+  "sha256": "1F10FA25806E4A8E8DDD1598D96D537334D9BC2B700A88B41F6A788B9BEE0108",
+  "githubUrl": "https://github.com/xy714490423-creator/tieba-liquid-app/releases/download/v1.0.9/tieba-liquid-app-v1.0.9.apk",
+  "publishedAt": "2026-12-07T11:44:15.591Z",
+  "notes": "• 新增全站用户主页：在推荐、贴吧列表、帖子楼层、楼中楼、消息页以及「我的」里，点击任意头像或昵称即可进入对方或自己的个人主页\n• 用户主页支持查看高清头像大图、吧龄、IP 属地、个人简介以及关注、粉丝、获赞与贴子统计，并可直接翻看 TA 发过的主题和回复\n• 支持在对方主页一键关注、取消关注或拉黑该用户，屏蔽即时生效\n• 优化应用内在线更新弹窗排版，把下载线路折叠为可展开选项，留出更大空间完整展示每一次更新内容，不再拥挤遮挡"
 }
