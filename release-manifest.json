@@ -1,11 +1,11 @@
 {
-  "version": "1.0.6",
-  "versionCode": 7,
-  "tag": "v1.0.6",
-  "apkName": "tieba-liquid-app-v1.0.6.apk",
-  "apkSize": 42588153,
-  "sha256": "F79FDE8288D0427CF3D22AF53CBED58135D9093B79466F855357A2E14F7A11F5",
-  "githubUrl": "https://github.com/xy714490423-creator/tieba-liquid-app/releases/download/v1.0.6/tieba-liquid-app-v1.0.6.apk",
-  "publishedAt": "2026-12-07T01:25:09.121Z",
-  "notes": "百度贴吧纯净版 v1.0.6（arm64-v8a，原位覆盖升级）"
+  "version": "1.0.7",
+  "versionCode": 8,
+  "tag": "v1.0.7",
+  "apkName": "tieba-liquid-app-v1.0.7.apk",
+  "apkSize": 42588777,
+  "sha256": "E33B0D2FCA061CFD8CFB237F77D25230E8BAE62700F1CA3A4FB0BB9171D6D8F1",
+  "githubUrl": "https://github.com/xy714490423-creator/tieba-liquid-app/releases/download/v1.0.7/tieba-liquid-app-v1.0.7.apk",
+  "publishedAt": "2026-12-07T01:55:37.172Z",
+  "notes": "百度贴吧纯净版 v1.0.7（arm64-v8a，原位覆盖升级）"
 }
