@@ -527,6 +527,10 @@ export default function ThreadDetailScreen() {
       const dy = y - lastScrollYRef.current;
       lastScrollYRef.current = y;
 
+      if (contentH <= layoutH + 28) {
+        setHudShown(true);
+        return;
+      }
       if (y <= 32 || (contentH > layoutH && y + layoutH >= contentH - 48)) {
         setHudShown(true);
         return;
@@ -903,6 +907,7 @@ export default function ThreadDetailScreen() {
               refreshControl={
                 <GHRefreshControl
                   refreshing={refreshing}
+                  progressViewOffset={58}
                   onRefresh={async () => {
                     setRefreshing(true);
                     await loadPage(page, true);
@@ -940,104 +945,6 @@ export default function ThreadDetailScreen() {
                       <Text style={{ fontSize: 12, color: palette.textMuted }}>
                         {detail.replyNum} 回复 · 第 {detail.currentPage}/{detail.totalPage} 页
                       </Text>
-                    </View>
-
-                    {/* Flat Linear Horizontal Sort & Filter Bar (No dropdown/fold!) */}
-                    <View style={[styles.sortBar, { borderTopColor: palette.divider }]}>
-                      <View style={styles.filterTabGroup}>
-                        <Pressable
-                          onPress={() => {
-                            if (lzOnly) {
-                              setLzOnly(false);
-                              setPage(1);
-                            }
-                          }}
-                          hitSlop={6}
-                          style={styles.filterTabBtn}
-                        >
-                          <Text
-                            {...ANDROID_SAFE_TEXT_PROPS}
-                            style={[
-                              styles.filterTabText,
-                              {
-                                color: !lzOnly ? palette.text : palette.textMuted,
-                                fontWeight: !lzOnly ? '800' : '500',
-                              },
-                            ]}
-                          >
-                            全部回复
-                          </Text>
-                        </Pressable>
-                        <Pressable
-                          onPress={() => {
-                            if (!lzOnly) {
-                              setLzOnly(true);
-                              setPage(1);
-                            }
-                          }}
-                          hitSlop={6}
-                          style={styles.filterTabBtn}
-                        >
-                          <Text
-                            {...ANDROID_SAFE_TEXT_PROPS}
-                            style={[
-                              styles.filterTabText,
-                              {
-                                color: lzOnly ? palette.accent : palette.textMuted,
-                                fontWeight: lzOnly ? '800' : '500',
-                              },
-                            ]}
-                          >
-                            只看楼主
-                          </Text>
-                        </Pressable>
-                      </View>
-
-                      <View
-                        style={[
-                          styles.sortLinearPill,
-                          { backgroundColor: palette.surfaceAlt, borderColor: palette.glassBorder },
-                        ]}
-                      >
-                        {(detail.supportsHotSort === false
-                          ? SORT_OPTIONS.filter((opt) => opt.key !== 'hot')
-                          : SORT_OPTIONS
-                        ).map((opt) => {
-                          const active = sortMode === opt.key;
-                          return (
-                            <Pressable
-                              key={opt.key}
-                              onPress={() => {
-                                if (sortMode !== opt.key) {
-                                  setSortMode(opt.key);
-                                  setPage(1);
-                                }
-                              }}
-                              style={[
-                                styles.sortLinearBtn,
-                                active
-                                  ? {
-                                      backgroundColor: palette.accent,
-                                    }
-                                  : null,
-                              ]}
-                            >
-                              <Text
-                                {...ANDROID_SAFE_TEXT_PROPS}
-                                style={[
-                                  styles.sortLinearText,
-                                  {
-                                    color: active ? palette.accentText : palette.textSecondary,
-                                    fontWeight: active ? '800' : '600',
-                                  },
-                                ]}
-                              >
-                                {opt.label}
-                              </Text>
-                            </Pressable>
-                          );
-                        })}
-                      </View>
                     </View>
                   </View>
                 ) : undefined
@@ -1385,7 +1292,13 @@ export default function ThreadDetailScreen() {
                           mode: 'subreply',
                           quotePid: item.pid,
                           replyToAuthor: item.authorName,
-                          quotePreview: snippet || `${item.floor}楼回复`,
+                          quotePreview:
+                            snippet ||
+                            (item.floor === 1
+                              ? detail?.title || '主楼'
+                              : item.floor > 1
+                                ? `${item.floor}楼回复`
+                                : '热评回复'),
                           floor: item.floor,
                         });
                       }}
@@ -1393,7 +1306,7 @@ export default function ThreadDetailScreen() {
                     >
                       <Ionicons name="chatbubble-ellipses-outline" size={13} color={palette.accent} />
                       <Text style={{ fontSize: 11.5, fontWeight: '700', color: palette.accent }}>
-                        回复 {item.floor === 1 ? '楼主' : `${item.floor}楼`}
+                        回复 {item.floor === 1 ? '楼主' : item.floor > 1 ? `${item.floor}楼` : '热评'}
                       </Text>
                     </Pressable>
                   </View>
@@ -1419,6 +1332,136 @@ export default function ThreadDetailScreen() {
             <Text style={{ fontSize: 12.5, fontWeight: '700', color: palette.text }}>{toastMsg}</Text>
           </View>
         </View>
+      ) : null}
+
+      {/* Auto-Hiding Floating Top Liquid Glass Sort & Filter HUD (Synced with bottom reply HUD!) */}
+      {detail ? (
+        <Animated.View
+          pointerEvents={hudVisible ? 'box-none' : 'none'}
+          style={[
+            styles.topHudWrap,
+            {
+              opacity: hudAnim,
+              transform: [
+                {
+                  translateY: hudAnim.interpolate({
+                    inputRange: [0, 1],
+                    outputRange: [-34, 0],
+                  }),
+                },
+                {
+                  scale: hudAnim.interpolate({
+                    inputRange: [0, 1],
+                    outputRange: [0.96, 1],
+                  }),
+                },
+              ],
+            },
+          ]}
+        >
+          <View
+            style={[
+              styles.topHudPill,
+              getCardShadow(palette, 'glass'),
+              { backgroundColor: palette.glassStrongBg, borderColor: palette.glassBorder },
+            ]}
+          >
+            <View style={styles.filterTabGroup}>
+              <Pressable
+                onPress={() => {
+                  if (lzOnly) {
+                    setLzOnly(false);
+                    setPage(1);
+                  }
+                }}
+                hitSlop={6}
+                style={styles.filterTabBtn}
+              >
+                <Text
+                  {...ANDROID_SAFE_TEXT_PROPS}
+                  style={[
+                    styles.filterTabText,
+                    {
+                      color: !lzOnly ? palette.text : palette.textMuted,
+                      fontWeight: !lzOnly ? '800' : '500',
+                    },
+                  ]}
+                >
+                  全部回复
+                </Text>
+              </Pressable>
+              <Pressable
+                onPress={() => {
+                  if (!lzOnly) {
+                    setLzOnly(true);
+                    setPage(1);
+                  }
+                }}
+                hitSlop={6}
+                style={styles.filterTabBtn}
+              >
+                <Text
+                  {...ANDROID_SAFE_TEXT_PROPS}
+                  style={[
+                    styles.filterTabText,
+                    {
+                      color: lzOnly ? palette.accent : palette.textMuted,
+                      fontWeight: lzOnly ? '800' : '500',
+                    },
+                  ]}
+                >
+                  只看楼主
+                </Text>
+              </Pressable>
+            </View>
+
+            <View
+              style={[
+                styles.sortLinearPill,
+                { backgroundColor: palette.surfaceAlt, borderColor: palette.glassBorder },
+              ]}
+            >
+              {(detail.supportsHotSort === false
+                ? SORT_OPTIONS.filter((opt) => opt.key !== 'hot')
+                : SORT_OPTIONS
+              ).map((opt) => {
+                const active = sortMode === opt.key;
+                return (
+                  <Pressable
+                    key={opt.key}
+                    onPress={() => {
+                      if (sortMode !== opt.key) {
+                        setSortMode(opt.key);
+                        setPage(1);
+                      }
+                    }}
+                    style={[
+                      styles.sortLinearBtn,
+                      active
+                        ? {
+                            backgroundColor: palette.accent,
+                          }
+                        : null,
+                    ]}
+                  >
+                    <Text
+                      {...ANDROID_SAFE_TEXT_PROPS}
+                      style={[
+                        styles.sortLinearText,
+                        {
+                          color: active ? palette.accentText : palette.textSecondary,
+                          fontWeight: active ? '800' : '600',
+                        },
+                      ]}
+                    >
+                      {opt.label}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+          </View>
+        </Animated.View>
       ) : null}
 
       {/* Auto-Hiding Floating Bottom Liquid Glass Pager + Native Reply + In-App Web */}
@@ -1927,6 +1970,7 @@ const styles = StyleSheet.create({
     paddingVertical: 7,
   },
   listContent: {
+    paddingTop: 58,
     paddingBottom: 92,
   },
   threadHeader: {
@@ -2214,6 +2258,23 @@ const styles = StyleSheet.create({
     paddingVertical: 7,
     borderRadius: 16,
     borderWidth: 1,
+  },
+  topHudWrap: {
+    position: 'absolute',
+    top: 8,
+    left: 12,
+    right: 12,
+    zIndex: 20,
+  },
+  topHudPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 14,
+    paddingVertical: 6,
+    borderRadius: 22,
+    borderWidth: 1,
+    gap: 8,
   },
   bottomHudWrap: {
     position: 'absolute',
