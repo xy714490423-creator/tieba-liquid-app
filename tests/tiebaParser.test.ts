@@ -38,6 +38,7 @@ import {
   compareSemver,
   isNewerRelease,
   parseManifestPayload,
+  pickNewestManifestCandidate,
 } from '../src/services/updater';
 
 test('pure-TS md5Hex matches Node crypto MD5 for ASCII and UTF-8 Chinese strings', () => {
@@ -478,4 +479,43 @@ test('v1.0.5 image markup, official 48 emojis, backspace helper, report URL, and
   );
   assert.equal(frsFiltered.threads.length, 1);
   assert.equal(frsFiltered.threads[0].tid, '11265659243');
+
+  // v1.0.8: concurrent updater always picks the highest version even if CDN returned stale cache
+  const chosen = pickNewestManifestCandidate([
+    {
+      sourceLabel: 'jsDelivr 国内 CDN',
+      manifest: {
+        version: '1.0.6',
+        versionCode: 7,
+        tag: 'v1.0.6',
+        apkName: 'tieba-liquid-app-v1.0.6.apk',
+        githubUrl: 'https://github.com/a/b/v1.0.6.apk',
+      },
+    },
+    {
+      sourceLabel: 'GitHub 官方 API',
+      manifest: {
+        version: '1.0.8',
+        versionCode: 0,
+        tag: 'v1.0.8',
+        apkName: 'tieba-liquid-app-v1.0.8.apk',
+        githubUrl: 'https://github.com/a/b/v1.0.8.apk',
+      },
+    },
+    {
+      sourceLabel: 'gh-proxy 实时节点',
+      manifest: {
+        version: '1.0.8',
+        versionCode: 9,
+        tag: 'v1.0.8',
+        apkName: 'tieba-liquid-app-v1.0.8.apk',
+        sha256: 'ABCDEF',
+        githubUrl: 'https://github.com/a/b/v1.0.8.apk',
+      },
+    },
+  ]);
+  assert.ok(chosen);
+  assert.equal(chosen.manifest.version, '1.0.8');
+  assert.equal(chosen.manifest.versionCode, 9);
+  assert.equal(chosen.sourceLabel, 'gh-proxy 实时节点');
 });

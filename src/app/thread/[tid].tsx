@@ -393,6 +393,7 @@ export default function ThreadDetailScreen() {
           listRef.current?.scrollToOffset({ offset: 0, animated: false });
           lastScrollYRef.current = 0;
           setHudShown(true);
+          setStickySortShown(false);
         }
       } catch (err) {
         setErrorMsg(err instanceof Error ? err.message : '加载帖子失败');
@@ -493,10 +494,14 @@ export default function ThreadDetailScreen() {
   const subListRef = useRef<React.ComponentRef<typeof FlatList<TiebaSubPost>> | null>(null);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
 
-  // NGA-style auto-hiding floating pagination & reply HUD on scroll
+  // Auto-hiding floating pagination & reply HUD + synced full-width sticky sort bar
   const [hudVisible, setHudVisible] = useState(true);
   const hudVisibleRef = useRef(true);
   const hudAnim = useRef(new Animated.Value(1)).current;
+  const [stickySortVisible, setStickySortVisible] = useState(false);
+  const stickySortVisibleRef = useRef(false);
+  const stickySortAnim = useRef(new Animated.Value(0)).current;
+  const inlineSortTopRef = useRef(82);
   const lastScrollYRef = useRef(0);
 
   const setHudShown = useCallback(
@@ -513,6 +518,20 @@ export default function ThreadDetailScreen() {
     [hudAnim]
   );
 
+  const setStickySortShown = useCallback(
+    (visible: boolean) => {
+      if (stickySortVisibleRef.current === visible) return;
+      stickySortVisibleRef.current = visible;
+      setStickySortVisible(visible);
+      Animated.timing(stickySortAnim, {
+        toValue: visible ? 1 : 0,
+        duration: 180,
+        useNativeDriver: true,
+      }).start();
+    },
+    [stickySortAnim]
+  );
+
   const handleListScroll = useCallback(
     (e: {
       nativeEvent: {
@@ -527,21 +546,35 @@ export default function ThreadDetailScreen() {
       const dy = y - lastScrollYRef.current;
       lastScrollYRef.current = y;
 
+      const isPastInlineSort = y > Math.max(48, inlineSortTopRef.current + 6);
+
       if (contentH <= layoutH + 28) {
         setHudShown(true);
+        setStickySortShown(false);
         return;
       }
-      if (y <= 32 || (contentH > layoutH && y + layoutH >= contentH - 48)) {
+      if (y <= 32) {
         setHudShown(true);
+        setStickySortShown(false);
+        return;
+      }
+      if (!isPastInlineSort) {
+        setStickySortShown(false);
+      }
+      if (contentH > layoutH && y + layoutH >= contentH - 48) {
+        setHudShown(true);
+        setStickySortShown(isPastInlineSort);
         return;
       }
       if (dy >= 14 && y > 52) {
         setHudShown(false);
+        setStickySortShown(false);
       } else if (dy <= -10) {
         setHudShown(true);
+        setStickySortShown(isPastInlineSort);
       }
     },
-    [setHudShown]
+    [setHudShown, setStickySortShown]
   );
 
   const navigateInternalLink = useCallback(
@@ -907,7 +940,6 @@ export default function ThreadDetailScreen() {
               refreshControl={
                 <GHRefreshControl
                   refreshing={refreshing}
-                  progressViewOffset={58}
                   onRefresh={async () => {
                     setRefreshing(true);
                     await loadPage(page, true);
@@ -945,6 +977,110 @@ export default function ThreadDetailScreen() {
                       <Text style={{ fontSize: 12, color: palette.textMuted }}>
                         {detail.replyNum} 回复 · 第 {detail.currentPage}/{detail.totalPage} 页
                       </Text>
+                    </View>
+
+                    {/* Official / v1.0.6 Flat Full-Width Sort & Filter Bar below thread title */}
+                    <View
+                      onLayout={(e) => {
+                        const topY = e.nativeEvent.layout.y;
+                        if (topY > 20) inlineSortTopRef.current = topY;
+                      }}
+                      style={[styles.sortBar, { borderTopColor: palette.divider }]}
+                    >
+                      <View style={styles.filterTabGroup}>
+                        <Pressable
+                          onPress={() => {
+                            if (lzOnly) {
+                              setLzOnly(false);
+                              setPage(1);
+                            }
+                          }}
+                          hitSlop={6}
+                          style={styles.filterTabBtn}
+                        >
+                          <Text
+                            {...ANDROID_SAFE_TEXT_PROPS}
+                            style={[
+                              styles.filterTabText,
+                              {
+                                color: !lzOnly ? palette.text : palette.textMuted,
+                                fontWeight: !lzOnly ? '800' : '500',
+                              },
+                            ]}
+                          >
+                            全部回复
+                          </Text>
+                        </Pressable>
+                        <Pressable
+                          onPress={() => {
+                            if (!lzOnly) {
+                              setLzOnly(true);
+                              setPage(1);
+                            }
+                          }}
+                          hitSlop={6}
+                          style={styles.filterTabBtn}
+                        >
+                          <Text
+                            {...ANDROID_SAFE_TEXT_PROPS}
+                            style={[
+                              styles.filterTabText,
+                              {
+                                color: lzOnly ? palette.accent : palette.textMuted,
+                                fontWeight: lzOnly ? '800' : '500',
+                              },
+                            ]}
+                          >
+                            只看楼主
+                          </Text>
+                        </Pressable>
+                      </View>
+
+                      <View
+                        style={[
+                          styles.sortLinearPill,
+                          { backgroundColor: palette.surfaceAlt, borderColor: palette.glassBorder },
+                        ]}
+                      >
+                        {(detail.supportsHotSort === false
+                          ? SORT_OPTIONS.filter((opt) => opt.key !== 'hot')
+                          : SORT_OPTIONS
+                        ).map((opt) => {
+                          const active = sortMode === opt.key;
+                          return (
+                            <Pressable
+                              key={opt.key}
+                              onPress={() => {
+                                if (sortMode !== opt.key) {
+                                  setSortMode(opt.key);
+                                  setPage(1);
+                                }
+                              }}
+                              style={[
+                                styles.sortLinearBtn,
+                                active
+                                  ? {
+                                      backgroundColor: palette.accent,
+                                    }
+                                  : null,
+                              ]}
+                            >
+                              <Text
+                                {...ANDROID_SAFE_TEXT_PROPS}
+                                style={[
+                                  styles.sortLinearText,
+                                  {
+                                    color: active ? palette.accentText : palette.textSecondary,
+                                    fontWeight: active ? '800' : '600',
+                                  },
+                                ]}
+                              >
+                                {opt.label}
+                              </Text>
+                            </Pressable>
+                          );
+                        })}
+                      </View>
                     </View>
                   </View>
                 ) : undefined
@@ -1334,38 +1470,28 @@ export default function ThreadDetailScreen() {
         </View>
       ) : null}
 
-      {/* Auto-Hiding Floating Top Liquid Glass Sort & Filter HUD (Synced with bottom reply HUD!) */}
+      {/* Official-Style Full-Width Auto-Hiding Sticky Top Sort Bar (Only appears after scrolling past header, synced with bottom HUD!) */}
       {detail ? (
         <Animated.View
-          pointerEvents={hudVisible ? 'box-none' : 'none'}
+          pointerEvents={stickySortVisible ? 'box-none' : 'none'}
           style={[
-            styles.topHudWrap,
+            styles.topStickyWrap,
             {
-              opacity: hudAnim,
+              backgroundColor: palette.surface,
+              borderBottomColor: palette.divider,
+              opacity: stickySortAnim,
               transform: [
                 {
-                  translateY: hudAnim.interpolate({
+                  translateY: stickySortAnim.interpolate({
                     inputRange: [0, 1],
-                    outputRange: [-34, 0],
-                  }),
-                },
-                {
-                  scale: hudAnim.interpolate({
-                    inputRange: [0, 1],
-                    outputRange: [0.96, 1],
+                    outputRange: [-46, 0],
                   }),
                 },
               ],
             },
           ]}
         >
-          <View
-            style={[
-              styles.topHudPill,
-              getCardShadow(palette, 'glass'),
-              { backgroundColor: palette.glassStrongBg, borderColor: palette.glassBorder },
-            ]}
-          >
+          <View style={styles.topStickyInner}>
             <View style={styles.filterTabGroup}>
               <Pressable
                 onPress={() => {
@@ -1970,7 +2096,6 @@ const styles = StyleSheet.create({
     paddingVertical: 7,
   },
   listContent: {
-    paddingTop: 58,
     paddingBottom: 92,
   },
   threadHeader: {
@@ -2259,21 +2384,20 @@ const styles = StyleSheet.create({
     borderRadius: 16,
     borderWidth: 1,
   },
-  topHudWrap: {
+  topStickyWrap: {
     position: 'absolute',
-    top: 8,
-    left: 12,
-    right: 12,
+    top: 0,
+    left: 0,
+    right: 0,
     zIndex: 20,
+    borderBottomWidth: StyleSheet.hairlineWidth,
   },
-  topHudPill: {
+  topStickyInner: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    paddingHorizontal: 14,
-    paddingVertical: 6,
-    borderRadius: 22,
-    borderWidth: 1,
+    paddingHorizontal: 15,
+    paddingVertical: 9,
     gap: 8,
   },
   bottomHudWrap: {

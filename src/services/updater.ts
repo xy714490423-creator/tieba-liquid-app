@@ -217,6 +217,37 @@ export function parseGitHubReleasePayload(raw: unknown): ReleaseManifest | null 
   };
 }
 
+export function pickNewestManifestCandidate(
+  results: Array<{ manifest: ReleaseManifest; sourceLabel: string }>
+): { manifest: ReleaseManifest; sourceLabel: string } | null {
+  if (!results.length) return null;
+  let best = results[0];
+  for (let i = 1; i < results.length; i++) {
+    const cur = results[i];
+    const curIsNewer = isNewerRelease(cur.manifest, {
+      version: best.manifest.version,
+      versionCode: best.manifest.versionCode,
+    });
+    if (curIsNewer) {
+      best = cur;
+      continue;
+    }
+    const bestIsNewer = isNewerRelease(best.manifest, {
+      version: cur.manifest.version,
+      versionCode: cur.manifest.versionCode,
+    });
+    if (!bestIsNewer) {
+      // Same version: prefer manifest with versionCode + sha256 metadata
+      const curRich = (cur.manifest.versionCode > 0 ? 2 : 0) + (cur.manifest.sha256 ? 1 : 0);
+      const bestRich = (best.manifest.versionCode > 0 ? 2 : 0) + (best.manifest.sha256 ? 1 : 0);
+      if (curRich > bestRich) {
+        best = cur;
+      }
+    }
+  }
+  return best;
+}
+
 export async function checkForAppUpdate(params: {
   currentVersion: string;
   currentVersionCode: number;
@@ -225,18 +256,7 @@ export async function checkForAppUpdate(params: {
   const bust = Date.now();
   const rawManifestUrl = `https://raw.githubusercontent.com/${GITHUB_OWNER}/${GITHUB_REPO}/main/release-manifest.json`;
 
-  const candidates: Array<{ label: string; url: string; kind: 'manifest' | 'github_api' }> = [
-    {
-      label: 'jsDelivr 国内 CDN',
-      url: `https://cdn.jsdelivr.net/gh/${GITHUB_OWNER}/${GITHUB_REPO}@main/release-manifest.json?t=${bust}`,
-      kind: 'manifest',
-    },
-    {
-      label: 'Fastly CDN',
-      url: `https://fastly.jsdelivr.net/gh/${GITHUB_OWNER}/${GITHUB_REPO}@main/release-manifest.json?t=${bust}`,
-      kind: 'manifest',
-    },
-  ];
+  const candidates: Array<{ label: string; url: string; kind: 'manifest' | 'github_api' }> = [];
 
   const cleanCustom = normalizeMirrorPrefix(params.customMirror || '');
   if (cleanCustom) {
@@ -249,45 +269,76 @@ export async function checkForAppUpdate(params: {
 
   candidates.push(
     {
-      label: 'gh-proxy 加速节点',
+      label: 'gh-proxy 实时节点',
       url: `https://gh-proxy.org/${rawManifestUrl}?t=${bust}`,
       kind: 'manifest',
     },
     {
-      label: '香港加速节点',
+      label: '香港实时加速节点',
       url: `https://hk.gh-proxy.org/${rawManifestUrl}?t=${bust}`,
+      kind: 'manifest',
+    },
+    {
+      label: 'ghfast 实时节点',
+      url: `https://ghfast.top/${rawManifestUrl}?t=${bust}`,
       kind: 'manifest',
     },
     {
       label: 'GitHub 官方 API',
       url: `https://api.github.com/repos/${GITHUB_OWNER}/${GITHUB_REPO}/releases/latest`,
       kind: 'github_api',
+    },
+    {
+      label: 'jsDelivr GCore CDN',
+      url: `https://gcore.jsdelivr.net/gh/${GITHUB_OWNER}/${GITHUB_REPO}@main/release-manifest.json?t=${bust}`,
+      kind: 'manifest',
+    },
+    {
+      label: 'jsDelivr 国内 CDN',
+      url: `https://cdn.jsdelivr.net/gh/${GITHUB_OWNER}/${GITHUB_REPO}@main/release-manifest.json?t=${bust}`,
+      kind: 'manifest',
     }
   );
 
-  const errors: string[] = [];
-  for (const source of candidates) {
-    try {
-      const json = await fetchJsonWithTimeout<unknown>(source.url, 5500);
+  // Query all sources concurrently and select the highest versionCode/semver
+  // so stale CDN branch caches never hide a newly published release.
+  const settled = await Promise.allSettled(
+    candidates.map(async (source) => {
+      const json = await fetchJsonWithTimeout<unknown>(source.url, 4800);
       const latest =
         source.kind === 'manifest'
           ? parseManifestPayload(json)
           : parseGitHubReleasePayload(json);
-      if (latest) {
-        return {
-          hasUpdate: isNewerRelease(latest, {
-            version: params.currentVersion,
-            versionCode: params.currentVersionCode,
-          }),
-          currentVersion: params.currentVersion,
-          currentVersionCode: params.currentVersionCode,
-          latest,
-          sourceLabel: source.label,
-        };
+      if (!latest) {
+        throw new Error('返回数据格式无效');
       }
-    } catch (err) {
-      errors.push(`${source.label}: ${err instanceof Error ? err.message : '失败'}`);
+      return { manifest: latest, sourceLabel: source.label };
+    })
+  );
+
+  const validResults: Array<{ manifest: ReleaseManifest; sourceLabel: string }> = [];
+  const errors: string[] = [];
+  settled.forEach((entry, idx) => {
+    if (entry.status === 'fulfilled') {
+      validResults.push(entry.value);
+    } else {
+      const msg = entry.reason instanceof Error ? entry.reason.message : '失败';
+      errors.push(`${candidates[idx].label}: ${msg}`);
     }
+  });
+
+  const best = pickNewestManifestCandidate(validResults);
+  if (best) {
+    return {
+      hasUpdate: isNewerRelease(best.manifest, {
+        version: params.currentVersion,
+        versionCode: params.currentVersionCode,
+      }),
+      currentVersion: params.currentVersion,
+      currentVersionCode: params.currentVersionCode,
+      latest: best.manifest,
+      sourceLabel: best.sourceLabel,
+    };
   }
 
   throw new Error(
