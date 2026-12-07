@@ -87,11 +87,15 @@ export default function BarDetailScreen() {
           const res = await tiebaApi.fetchBarThreads({
             kw,
             page: targetPage,
-            sortType: sortTab === 'new' ? 5 : 0,
+            sortType: sortTab === 'new' ? 1 : 0,
             goodOnly: sortTab === 'good',
             session,
           });
-          setBarInfo(res.bar);
+          setBarInfo((prev) => ({
+            ...res.bar,
+            postNum: res.bar.postNum || prev?.postNum,
+            memberNum: res.bar.memberNum || prev?.memberNum,
+          }));
           if (res.bar.isSigned) setSignedHere(true);
           if (targetPage === 1 && !append) {
             recordVisitedBar(res.bar).catch(() => undefined);

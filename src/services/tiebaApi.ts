@@ -281,7 +281,15 @@ export function parseFrsPagePayload(payload: Record<string, unknown>, fallbackKw
 
   const rawList = asArr<Record<string, unknown>>(payload.thread_list);
   const threads = rawList
-    .filter((row) => isPureTextImageThread(row))
+    .filter((row) => {
+      if (!isPureTextImageThread(row)) return false;
+      // Guard against Baidu injecting cross-bar promo/recommendation threads into a bar's FRS list
+      const rowFid = String(row.fid || row.forum_id || '').trim();
+      if (bar.id && rowFid && rowFid !== '0' && rowFid !== bar.id) {
+        return false;
+      }
+      return true;
+    })
     .map((row) => parseThreadRow(row, userMap, bar.name, bar.avatar, bar.id));
 
   const hasMore =
@@ -738,7 +746,7 @@ export const tiebaApi = {
   async fetchBarThreads(params: {
     kw: string;
     page?: number;
-    sortType?: 0 | 1 | 5; // 0=最新回复, 5=最新发布, 1=只看精品(is_good=1)
+    sortType?: 0 | 1; // 0=最新回复, 1=最新发布 (sort_type=5 is Baidu cross-bar recommendation feed!)
     goodOnly?: boolean;
     session?: TiebaSession | null;
   }) {

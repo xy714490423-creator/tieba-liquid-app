@@ -462,4 +462,20 @@ test('v1.0.5 image markup, official 48 emojis, backspace helper, report URL, and
   const loaded = await storage.loadFavoriteStickers();
   assert.equal(loaded.length, 1);
   assert.equal(loaded[0].id, 'stk1');
+
+  // v1.0.6: parseFrsPagePayload must strictly drop cross-bar threads whose fid != forum.id
+  const frsFiltered = parseFrsPagePayload(
+    {
+      forum: { id: '3255599', name: 'asoul', post_num: 21630908 },
+      page: { current_page: 1, total_page: 2, has_more: 1 },
+      user_list: [{ id: '1', name_show: '吧友A' }],
+      thread_list: [
+        { id: '11265659243', fid: '3255599', title: '本吧正常最新帖', author_id: '1', create_time: 1796600000 },
+        { id: '999888777', fid: '123456', title: '病毒吧跨吧混入帖', author_id: '1', create_time: 1796600001 },
+      ],
+    },
+    'asoul'
+  );
+  assert.equal(frsFiltered.threads.length, 1);
+  assert.equal(frsFiltered.threads[0].tid, '11265659243');
 });
