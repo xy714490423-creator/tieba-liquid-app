@@ -202,19 +202,67 @@ export default function RecommendFeedScreen() {
     };
   }, [recommendRefreshTick]);
 
+  const triggerTabRefresh = useCallback(
+    (targetTab: FeedTab, showFeedback = true) => {
+      const isRec = targetTab === 'recommend';
+      if (isRec) {
+        recommendListRef.current?.scrollToOffset({ offset: 0, animated: true });
+      } else {
+        hotListRef.current?.scrollToOffset({ offset: 0, animated: true });
+      }
+      resetScroll();
+      setRefreshing(true);
+      const task = isRec ? loadRecommend(1, false, true) : loadHotTopics(true);
+      task
+        .then(() => {
+          if (showFeedback) {
+            showToast(isRec ? '已刷新纯净推荐' : '已刷新贴吧热议');
+          }
+        })
+        .finally(() => {
+          setRefreshing(false);
+        });
+    },
+    [loadHotTopics, loadRecommend, resetScroll, showToast]
+  );
+
   const handleSwitchTab = useCallback(
     (nextTab: FeedTab, nextIdx: number, explicitDir?: 1 | -1) => {
-      if (nextTab === activeTab) return;
+      const isDirectTap = explicitDir === undefined;
+      if (nextTab === activeTab) {
+        if (isDirectTap && !refreshing) {
+          triggerTabRefresh(nextTab, true);
+        }
+        return;
+      }
       slideDirRef.current = explicitDir ?? (nextIdx >= activeIdx ? 1 : -1);
       setActiveTab(nextTab);
       animateSwitch();
-      if (nextTab === 'hot' && hotTopics.length === 0) {
+      if (isDirectTap) {
+        if (nextTab === 'hot' && hotTopics.length === 0) {
+          loadHotTopics(false);
+        } else if (nextTab === 'recommend' && threads.length === 0) {
+          loadRecommend(1, false);
+        } else {
+          triggerTabRefresh(nextTab, true);
+        }
+      } else if (nextTab === 'hot' && hotTopics.length === 0) {
         loadHotTopics(false);
       } else if (nextTab === 'recommend' && threads.length === 0) {
         loadRecommend(1, false);
       }
     },
-    [activeTab, activeIdx, animateSwitch, hotTopics.length, threads.length, loadHotTopics, loadRecommend]
+    [
+      activeTab,
+      activeIdx,
+      animateSwitch,
+      hotTopics.length,
+      threads.length,
+      loadHotTopics,
+      loadRecommend,
+      refreshing,
+      triggerTabRefresh,
+    ]
   );
 
   const swipeStateRef = useRef({ activeIdx, handleSwitchTab });

@@ -203,3 +203,5 @@ export interface TiebaUserPostItem {
 }
 
 export type ThemeMode = 'system' | 'light' | 'dark' | 'warm-light' | 'warm-dark';
+
+export type PrevPageLanding = 'bottom' | 'top';

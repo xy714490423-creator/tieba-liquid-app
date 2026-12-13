@@ -1,3 +1,5 @@
+import type { PrevPageLanding } from '../types/tieba';
+
 export function getBjtDayKey(nowMs = Date.now()): string {
   const d = new Date(nowMs + 8 * 3600 * 1000);
   const y = d.getUTCFullYear();
@@ -206,6 +208,55 @@ export function computeDialedPage(rawDigits: string, currentPage: number, totalP
   const n = Number(cleaned);
   if (!Number.isFinite(n) || n < 1) return 1;
   return Math.min(safeTotal, Math.floor(n));
+}
+
+export function isThreadScrollAtBottom(
+  offsetY: number,
+  layoutHeight: number,
+  contentHeight: number,
+  threshold = 56
+): boolean {
+  if (layoutHeight <= 0 || contentHeight <= 0) return false;
+  if (contentHeight <= layoutHeight + 28) return true;
+  return offsetY + layoutHeight >= contentHeight - threshold;
+}
+
+export interface VerticalPullEvaluation {
+  mode: 'next' | 'prev' | 'refresh' | 'first_boundary';
+  ready: boolean;
+  targetPage: number | null;
+  landing?: PrevPageLanding;
+}
+
+export function evaluateVerticalPull(opts: {
+  edge: 'top' | 'bottom';
+  pullDistance: number;
+  startedAtEdge: boolean;
+  currentPage: number;
+  totalPages: number;
+  prevPageLanding?: PrevPageLanding;
+}): VerticalPullEvaluation {
+  const safeTotal = Math.max(1, opts.totalPages || 1);
+  const safePage = Math.max(1, Math.min(safeTotal, opts.currentPage || 1));
+  const threshold = opts.startedAtEdge ? 64 : 86;
+  const ready = opts.pullDistance >= threshold;
+
+  if (opts.edge === 'bottom') {
+    if (safePage < safeTotal) {
+      return { mode: 'next', ready, targetPage: safePage + 1 };
+    }
+    return { mode: 'refresh', ready, targetPage: safePage };
+  }
+
+  if (safePage > 1) {
+    return {
+      mode: 'prev',
+      ready,
+      targetPage: safePage - 1,
+      landing: opts.prevPageLanding === 'top' ? 'top' : 'bottom',
+    };
+  }
+  return { mode: 'first_boundary', ready: false, targetPage: null };
 }
 
 export function matchesBlockedKeyword(text: string, blockedKeywords: string[]): boolean {

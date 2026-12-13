@@ -45,8 +45,8 @@ interface UpdateModalProps {
 }
 
 export function getLocalAppVersionInfo(): { version: string; versionCode: number } {
-  const version = String(Constants.expoConfig?.version || '1.0.4');
-  const versionCode = Number(Constants.expoConfig?.android?.versionCode || 5) || 5;
+  const version = String(Constants.expoConfig?.version || '1.1.0');
+  const versionCode = Number(Constants.expoConfig?.android?.versionCode || 11) || 11;
   return { version, versionCode };
 }
 

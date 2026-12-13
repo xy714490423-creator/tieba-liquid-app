@@ -146,6 +146,8 @@ export default function ProfileScreen() {
     setBackgroundPref,
     cardOpacity,
     setCardOpacity,
+    prevPageLanding,
+    setPrevPageLanding,
     autoSignEnabled,
     setAutoSignEnabled,
     signSummary,
@@ -679,6 +681,66 @@ export default function ProfileScreen() {
         ) : null}
       </View>
 
+      {/* Reading Gesture Preference Card */}
+      <View
+        style={[
+          styles.card,
+          getCardShadow(palette, 'sm'),
+          { backgroundColor: palette.card, borderColor: palette.glassBorder },
+        ]}
+      >
+        <View style={styles.collapseHeader}>
+          <View style={styles.collapseLeft}>
+            <View style={[styles.iconBadge, { backgroundColor: palette.accentSoft }]}>
+              <Ionicons name="swap-vertical-outline" size={18} color={palette.accent} />
+            </View>
+            <View style={{ flex: 1 }}>
+              <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.sectionTitle, { color: palette.text }]}>
+                下拉回上一页落点
+              </Text>
+              <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.rowSub, { color: palette.textMuted }]}>
+                第 2 页及以上触顶下拉翻回上一页时的默认位置；最末页触底上拉可刷新最新回复
+              </Text>
+            </View>
+          </View>
+        </View>
+
+        <View style={styles.landingRow}>
+          {(
+            [
+              { key: 'bottom', label: '上一页底部（连贯阅读）' },
+              { key: 'top', label: '上一页顶部（从头浏览）' },
+            ] as const
+          ).map((opt) => {
+            const active = prevPageLanding === opt.key;
+            return (
+              <Pressable
+                key={opt.key}
+                onPress={() => setPrevPageLanding(opt.key).catch(() => undefined)}
+                style={[
+                  styles.landingChip,
+                  {
+                    backgroundColor: active ? palette.accent : palette.surfaceAlt,
+                    borderColor: active ? palette.accent : palette.glassBorder,
+                  },
+                ]}
+              >
+                <Text
+                  {...ANDROID_SAFE_TEXT_PROPS}
+                  style={{
+                    fontSize: 12.5,
+                    fontWeight: '700',
+                    color: active ? palette.accentText : palette.textSecondary,
+                  }}
+                >
+                  {opt.label}
+                </Text>
+              </Pressable>
+            );
+          })}
+        </View>
+      </View>
+
       {/* Keyword Filter — Navigates to Dedicated Full-Screen /keywords Manager */}
       <Pressable
         onPress={() => router.push('/keywords')}
@@ -1077,5 +1139,18 @@ const styles = StyleSheet.create({
   footerInfo: {
     alignItems: 'center',
     paddingVertical: 8,
+  },
+  landingRow: {
+    flexDirection: 'row',
+    gap: 8,
+  },
+  landingChip: {
+    flex: 1,
+    height: 36,
+    borderRadius: 12,
+    borderWidth: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 8,
   },
 });

@@ -19,8 +19,8 @@ import {
 import {
   FlatList as GHFlatList,
   GestureDetector,
-  RefreshControl as GHRefreshControl,
   usePanGesture,
+  useSimultaneousGestures,
 } from 'react-native-gesture-handler';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
@@ -46,10 +46,13 @@ import { useApp } from '@/context/AppContext';
 import { tiebaApi } from '@/services/tiebaApi';
 import {
   buildTiebaReportUrl,
+  evaluateVerticalPull,
   formatTiebaTime,
+  isThreadScrollAtBottom,
   parseTiebaInternalLink,
   resolveSwipePageTarget,
   resolveTiebaEmojiUrl,
+  type VerticalPullEvaluation,
 } from '@/services/tiebaHelpers';
 import type {
   TiebaContentSegment,
@@ -310,6 +313,8 @@ export default function ThreadDetailScreen() {
   const {
     palette,
     session,
+    prevPageLanding,
+    setPrevPageLanding,
     recordHistory,
     toggleSavedThread,
     isThreadSaved,
@@ -328,9 +333,12 @@ export default function ThreadDetailScreen() {
   const skipNextSortReloadRef = useRef(false);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
+  const refreshingRef = useRef(false);
+  refreshingRef.current = refreshing;
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [viewerUrl, setViewerUrl] = useState<string | null>(null);
   const [dialVisible, setDialVisible] = useState(false);
+  const [pagingSheetVisible, setPagingSheetVisible] = useState(false);
   const [replySheetTarget, setReplySheetTarget] = useState<ReplySheetTarget | null>(null);
   const [actionTarget, setActionTarget] = useState<FloorActionTarget | null>(null);
 
@@ -347,6 +355,7 @@ export default function ThreadDetailScreen() {
 
   const listRef = useRef<React.ComponentRef<typeof GHFlatList<TiebaPostFloor>>>(null);
   const swipeOffsetAnim = useRef(new Animated.Value(0)).current;
+  const verticalOffsetAnim = useRef(new Animated.Value(0)).current;
   const swipeStartXRef = useRef(0);
   const [swipeHint, setSwipeHint] = useState<{
     direction: 'next' | 'prev';
@@ -354,12 +363,37 @@ export default function ThreadDetailScreen() {
     atBoundary: boolean;
   } | null>(null);
   const swipeHintRef = useRef<typeof swipeHint>(null);
+  const [verticalHint, setVerticalHint] = useState<
+    (VerticalPullEvaluation & { edge: 'top' | 'bottom' }) | null
+  >(null);
+  const verticalHintRef = useRef<typeof verticalHint>(null);
+  const scrollMetricsRef = useRef({ y: 0, layoutH: 0, contentH: 0 });
+  const pendingScrollToBottomUntilRef = useRef<number>(0);
+  const pullStateRef = useRef<{
+    startedAtTop: boolean;
+    startedAtBottom: boolean;
+    anchor: { edge: 'top' | 'bottom'; startTy: number } | null;
+    lastEval: VerticalPullEvaluation | null;
+  }>({
+    startedAtTop: false,
+    startedAtBottom: false,
+    anchor: null,
+    lastEval: null,
+  });
 
   const saved = isThreadSaved(tid);
+  const detailRef = useRef(detail);
+  detailRef.current = detail;
+  const prevPageLandingRef = useRef(prevPageLanding);
+  prevPageLandingRef.current = prevPageLanding;
 
   const loadPage = useCallback(
-    async (targetPage: number, isRefresh = false) => {
-      if (!tid) return;
+    async (
+      targetPage: number,
+      isRefresh = false,
+      scrollToBottom = false
+    ): Promise<TiebaThreadDetail | null> => {
+      if (!tid) return null;
       if (!isRefresh) setLoading(true);
       setErrorMsg(null);
       try {
@@ -389,16 +423,38 @@ export default function ThreadDetailScreen() {
           lastReadPage: res.currentPage,
           visitedAt: Date.now(),
         }).catch(() => undefined);
-        if (!isRefresh) {
+        if (scrollToBottom) {
+          pendingScrollToBottomUntilRef.current = Date.now() + 950;
+          setHudShown(true);
+          requestAnimationFrame(() => {
+            listRef.current?.scrollToEnd({ animated: false });
+          });
+          setTimeout(() => {
+            if (Date.now() <= pendingScrollToBottomUntilRef.current) {
+              listRef.current?.scrollToEnd({ animated: false });
+            }
+          }, 260);
+        } else if (!isRefresh) {
+          pendingScrollToBottomUntilRef.current = 0;
           listRef.current?.scrollToOffset({ offset: 0, animated: false });
           lastScrollYRef.current = 0;
+          scrollMetricsRef.current.y = 0;
           setHudShown(true);
           setStickySortShown(false);
+        } else {
+          pendingScrollToBottomUntilRef.current = 0;
+          setHudShown(true);
         }
+        return res;
       } catch (err) {
-        setErrorMsg(err instanceof Error ? err.message : '加载帖子失败');
+        if (!isRefresh) {
+          setErrorMsg(err instanceof Error ? err.message : '加载帖子失败');
+        } else {
+          showToast(err instanceof Error ? err.message : '刷新回复失败');
+        }
+        return null;
       } finally {
-        setLoading(false);
+        if (!isRefresh) setLoading(false);
       }
     },
     [tid, lzOnly, sortMode, session, recordHistory, params.title, params.kw]
@@ -419,21 +475,60 @@ export default function ThreadDetailScreen() {
   }, [lzOnly, sortMode]);
 
   const goPage = useCallback(
-    (nextPage: number) => {
+    (nextPage: number, opts?: { scrollToBottom?: boolean }) => {
       const total = Math.max(1, detail?.totalPage || 1);
       const clamped = Math.max(1, Math.min(total, nextPage));
-      loadPage(clamped, false);
+      loadPage(clamped, false, Boolean(opts?.scrollToBottom));
     },
     [detail?.totalPage, loadPage]
   );
+
+  const refreshLastPage = useCallback(async () => {
+    if (refreshingRef.current) return;
+    const prevDetail = detailRef.current;
+    const curPage = prevDetail?.currentPage || page;
+    const prevCount = prevDetail?.posts.length || 0;
+    const prevTotal = prevDetail?.totalPage || 1;
+    const prevLastPid =
+      prevDetail && prevDetail.posts.length > 0
+        ? prevDetail.posts[prevDetail.posts.length - 1].pid
+        : '';
+
+    setRefreshing(true);
+    try {
+      const res = await loadPage(curPage, true, false);
+      if (!res) return;
+      if (res.totalPage > prevTotal) {
+        showToast(`已刷新 · 发现第 ${res.totalPage} 页，继续上拉可翻页`);
+      } else if (res.posts.length > prevCount) {
+        showToast(`已刷新 · 新增 ${res.posts.length - prevCount} 条回复`);
+      } else if (
+        res.posts.length > 0 &&
+        res.posts[res.posts.length - 1].pid !== prevLastPid
+      ) {
+        showToast('已刷新最新回复');
+      } else {
+        showToast('已是最新回复');
+      }
+    } finally {
+      setRefreshing(false);
+    }
+  }, [loadPage, page]);
 
   const pagerRef = useRef({
     page,
     totalPage: detail?.totalPage || 1,
     loading,
     goPage,
+    refreshLastPage,
   });
-  pagerRef.current = { page, totalPage: detail?.totalPage || 1, loading, goPage };
+  pagerRef.current = {
+    page,
+    totalPage: detail?.totalPage || 1,
+    loading,
+    goPage,
+    refreshLastPage,
+  };
 
   const resetSwipe = useCallback(() => {
     if (swipeHintRef.current !== null) {
@@ -447,6 +542,21 @@ export default function ThreadDetailScreen() {
       bounciness: 4,
     }).start();
   }, [swipeOffsetAnim]);
+
+  const resetVerticalPull = useCallback(() => {
+    pullStateRef.current.anchor = null;
+    pullStateRef.current.lastEval = null;
+    if (verticalHintRef.current !== null) {
+      verticalHintRef.current = null;
+      setVerticalHint(null);
+    }
+    Animated.spring(verticalOffsetAnim, {
+      toValue: 0,
+      useNativeDriver: true,
+      speed: 24,
+      bounciness: 4,
+    }).start();
+  }, [verticalOffsetAnim]);
 
   const swipePanConfig = useMemo(
     () => ({
@@ -489,7 +599,114 @@ export default function ThreadDetailScreen() {
     [resetSwipe, swipeOffsetAnim]
   );
 
+  const verticalPullConfig = useMemo(
+    () => ({
+      disableReanimated: true as const,
+      runOnJS: true,
+      activeOffsetY: [-14, 14] as [number, number],
+      failOffsetX: [-20, 20] as [number, number],
+      onBegin: () => {
+        pendingScrollToBottomUntilRef.current = 0;
+        const { y, layoutH, contentH } = scrollMetricsRef.current;
+        const isShort = layoutH > 0 && contentH > 0 && contentH <= layoutH + 20;
+        const atTop = y <= 4 || isShort;
+        const atBottom =
+          isShort || (layoutH > 0 && contentH > 0 && y + layoutH >= contentH - 12);
+        pullStateRef.current = {
+          startedAtTop: atTop,
+          startedAtBottom: atBottom,
+          anchor: null,
+          lastEval: null,
+        };
+      },
+      onUpdate: (e: { translationY: number }) => {
+        if (pagerRef.current.loading || refreshingRef.current) return;
+        const { y, layoutH, contentH } = scrollMetricsRef.current;
+        const isShort = layoutH > 0 && contentH > 0 && contentH <= layoutH + 20;
+        const atTop = y <= 4 || isShort;
+        const atBottom =
+          isShort || (layoutH > 0 && contentH > 0 && y + layoutH >= contentH - 12);
+        const ty = e.translationY;
+        const state = pullStateRef.current;
+
+        if (!state.anchor) {
+          if (ty < -12 && atBottom) {
+            state.anchor = { edge: 'bottom', startTy: state.startedAtBottom ? 0 : ty };
+          } else if (ty > 12 && atTop) {
+            state.anchor = { edge: 'top', startTy: state.startedAtTop ? 0 : ty };
+          } else {
+            return;
+          }
+        }
+
+        const anchor = state.anchor;
+        const stillAtEdge = anchor.edge === 'bottom' ? atBottom : atTop;
+        const pullDistance =
+          anchor.edge === 'bottom' ? -(ty - anchor.startTy) : ty - anchor.startTy;
+
+        if (!stillAtEdge || pullDistance <= 6) {
+          state.anchor = null;
+          state.lastEval = null;
+          verticalOffsetAnim.setValue(0);
+          if (verticalHintRef.current !== null) {
+            verticalHintRef.current = null;
+            setVerticalHint(null);
+          }
+          return;
+        }
+
+        const { page: cur, totalPage: total } = pagerRef.current;
+        const ev = evaluateVerticalPull({
+          edge: anchor.edge,
+          pullDistance,
+          startedAtEdge:
+            anchor.edge === 'bottom' ? state.startedAtBottom : state.startedAtTop,
+          currentPage: cur,
+          totalPages: total,
+          prevPageLanding: prevPageLandingRef.current,
+        });
+        state.lastEval = ev;
+
+        const maxShift = ev.mode === 'first_boundary' ? 18 : 44;
+        const factor = ev.mode === 'first_boundary' ? 0.2 : 0.36;
+        const shift = Math.min(maxShift, pullDistance * factor);
+        verticalOffsetAnim.setValue(anchor.edge === 'bottom' ? -shift : shift);
+
+        const prev = verticalHintRef.current;
+        if (
+          !prev ||
+          prev.edge !== anchor.edge ||
+          prev.mode !== ev.mode ||
+          prev.ready !== ev.ready ||
+          prev.targetPage !== ev.targetPage
+        ) {
+          const next = { ...ev, edge: anchor.edge };
+          verticalHintRef.current = next;
+          setVerticalHint(next);
+        }
+      },
+      onDeactivate: (e: { canceled: boolean }) => {
+        const pendingEval = pullStateRef.current.lastEval;
+        resetVerticalPull();
+        if (e.canceled || !pendingEval || !pendingEval.ready) return;
+        const { loading: busy, goPage: nav, refreshLastPage: refresh } = pagerRef.current;
+        if (busy || refreshingRef.current) return;
+        if (pendingEval.mode === 'next' && pendingEval.targetPage !== null) {
+          nav(pendingEval.targetPage);
+        } else if (pendingEval.mode === 'prev' && pendingEval.targetPage !== null) {
+          nav(pendingEval.targetPage, { scrollToBottom: pendingEval.landing === 'bottom' });
+        } else if (pendingEval.mode === 'refresh') {
+          refresh().catch(() => undefined);
+        }
+      },
+      onFinalize: resetVerticalPull,
+    }),
+    [resetVerticalPull, verticalOffsetAnim]
+  );
+
   const swipeGesture = usePanGesture(swipePanConfig);
+  const verticalPullGesture = usePanGesture(verticalPullConfig);
+  const combinedGesture = useSimultaneousGestures(swipeGesture, verticalPullGesture);
 
   const subListRef = useRef<React.ComponentRef<typeof FlatList<TiebaSubPost>> | null>(null);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
@@ -543,10 +760,18 @@ export default function ThreadDetailScreen() {
       const y = Math.max(0, e.nativeEvent.contentOffset.y);
       const layoutH = e.nativeEvent.layoutMeasurement.height;
       const contentH = e.nativeEvent.contentSize.height;
+      scrollMetricsRef.current = { y, layoutH, contentH };
+
       const dy = y - lastScrollYRef.current;
       lastScrollYRef.current = y;
 
       const isPastInlineSort = y > Math.max(48, inlineSortTopRef.current + 6);
+
+      if (Date.now() <= pendingScrollToBottomUntilRef.current) {
+        setHudShown(true);
+        setStickySortShown(isPastInlineSort);
+        return;
+      }
 
       if (contentH <= layoutH + 28) {
         setHudShown(true);
@@ -561,7 +786,7 @@ export default function ThreadDetailScreen() {
       if (!isPastInlineSort) {
         setStickySortShown(false);
       }
-      if (contentH > layoutH && y + layoutH >= contentH - 48) {
+      if (isThreadScrollAtBottom(y, layoutH, contentH, 56)) {
         setHudShown(true);
         setStickySortShown(isPastInlineSort);
         return;
@@ -575,6 +800,40 @@ export default function ThreadDetailScreen() {
       }
     },
     [setHudShown, setStickySortShown]
+  );
+
+  const handleListLayout = useCallback(
+    (e: { nativeEvent: { layout: { height: number } } }) => {
+      const layoutH = e.nativeEvent.layout.height;
+      scrollMetricsRef.current.layoutH = layoutH;
+      const { y, contentH } = scrollMetricsRef.current;
+      if (
+        (layoutH > 0 && contentH > 0 && contentH <= layoutH + 28) ||
+        isThreadScrollAtBottom(y, layoutH, contentH, 56)
+      ) {
+        setHudShown(true);
+      }
+    },
+    [setHudShown]
+  );
+
+  const handleContentSizeChange = useCallback(
+    (_w: number, contentH: number) => {
+      scrollMetricsRef.current.contentH = contentH;
+      const layoutH = scrollMetricsRef.current.layoutH;
+      if (Date.now() <= pendingScrollToBottomUntilRef.current) {
+        listRef.current?.scrollToEnd({ animated: false });
+        if (layoutH > 0) {
+          scrollMetricsRef.current.y = Math.max(0, contentH - layoutH);
+        }
+        setHudShown(true);
+        return;
+      }
+      if (layoutH > 0 && contentH > 0 && contentH <= layoutH + 28) {
+        setHudShown(true);
+      }
+    },
+    [setHudShown]
   );
 
   const navigateInternalLink = useCallback(
@@ -913,6 +1172,13 @@ export default function ThreadDetailScreen() {
           ),
           headerRight: () => (
             <View style={styles.headerActions}>
+              <Pressable onPress={() => setPagingSheetVisible(true)} hitSlop={8}>
+                <Ionicons
+                  name="options-outline"
+                  size={20}
+                  color={pagingSheetVisible ? palette.accent : palette.text}
+                />
+              </Pressable>
               <Pressable onPress={handleToggleSave} hitSlop={8}>
                 <Ionicons
                   name={saved ? 'bookmark' : 'bookmark-outline'}
@@ -946,28 +1212,69 @@ export default function ThreadDetailScreen() {
           </View>
         </View>
       ) : (
-        <GestureDetector gesture={swipeGesture}>
-          <Animated.View style={[styles.body, { transform: [{ translateX: swipeOffsetAnim }] }]}>
+        <GestureDetector gesture={combinedGesture}>
+          <Animated.View
+            style={[
+              styles.body,
+              {
+                transform: [
+                  { translateX: swipeOffsetAnim },
+                  { translateY: verticalOffsetAnim },
+                ],
+              },
+            ]}
+          >
             <GHFlatList
               ref={listRef}
+              simultaneousWith={[swipeGesture, verticalPullGesture]}
               data={visiblePosts}
               keyExtractor={(item, idx) => `${item.pid}_${idx}`}
               contentContainerStyle={styles.listContent}
-              overScrollMode="always"
+              overScrollMode="never"
+              bounces={false}
               scrollEventThrottle={16}
+              onLayout={handleListLayout}
+              onContentSizeChange={handleContentSizeChange}
+              onScrollBeginDrag={() => {
+                pendingScrollToBottomUntilRef.current = 0;
+              }}
               onScroll={handleListScroll}
-              refreshControl={
-                <GHRefreshControl
-                  refreshing={refreshing}
-                  onRefresh={async () => {
-                    setRefreshing(true);
-                    await loadPage(page, true);
-                    setRefreshing(false);
-                  }}
-                  colors={[palette.accent]}
-                  progressBackgroundColor={palette.surface}
-                  tintColor={palette.accent}
-                />
+              ListFooterComponent={
+                detail ? (
+                  <View style={styles.listFooterCue}>
+                    {refreshing ? (
+                      <>
+                        <ActivityIndicator size="small" color={palette.accent} />
+                        <Text
+                          {...ANDROID_SAFE_TEXT_PROPS}
+                          style={[styles.listFooterText, { color: palette.accent }]}
+                        >
+                          正在刷新最新回复…
+                        </Text>
+                      </>
+                    ) : page < detail.totalPage ? (
+                      <>
+                        <Ionicons name="chevron-up" size={14} color={palette.textMuted} />
+                        <Text
+                          {...ANDROID_SAFE_TEXT_PROPS}
+                          style={[styles.listFooterText, { color: palette.textMuted }]}
+                        >
+                          继续上拉进入第 {page + 1} 页
+                        </Text>
+                      </>
+                    ) : (
+                      <>
+                        <Ionicons name="refresh-outline" size={13} color={palette.textMuted} />
+                        <Text
+                          {...ANDROID_SAFE_TEXT_PROPS}
+                          style={[styles.listFooterText, { color: palette.textMuted }]}
+                        >
+                          已至最末页 · 继续上拉刷新最新回复
+                        </Text>
+                      </>
+                    )}
+                  </View>
+                ) : undefined
               }
               ListHeaderComponent={
                 detail ? (
@@ -1491,7 +1798,7 @@ export default function ThreadDetailScreen() {
       )}
 
       {/* Subtle Floating Toast */}
-      {toastMsg ? (
+      {toastMsg && !verticalHint ? (
         <View
           pointerEvents="none"
           style={[styles.toastWrap, { bottom: Math.max(72, insets.bottom + 66) }]}
@@ -1723,6 +2030,66 @@ export default function ThreadDetailScreen() {
             </Pressable>
           </View>
         </Animated.View>
+      ) : null}
+
+      {/* Vertical Pull-to-Page / Last-Page Refresh Feedback Pill */}
+      {verticalHint ? (
+        <View
+          pointerEvents="none"
+          style={[
+            styles.verticalHintOverlay,
+            verticalHint.edge === 'top'
+              ? { top: 14 }
+              : { bottom: Math.max(72, insets.bottom + 66) },
+          ]}
+        >
+          <View
+            style={[
+              styles.verticalHintPill,
+              getCardShadow(palette, 'glass'),
+              {
+                backgroundColor: verticalHint.ready ? palette.accent : palette.glassStrongBg,
+                borderColor: verticalHint.ready ? palette.accent : palette.glassBorder,
+              },
+            ]}
+          >
+            <Ionicons
+              name={
+                verticalHint.mode === 'first_boundary'
+                  ? 'ban-outline'
+                  : verticalHint.mode === 'refresh'
+                    ? 'refresh-circle-outline'
+                    : verticalHint.mode === 'next'
+                      ? 'arrow-up-circle-outline'
+                      : 'arrow-down-circle-outline'
+              }
+              size={16}
+              color={verticalHint.ready ? palette.accentText : palette.textSecondary}
+            />
+            <Text
+              {...ANDROID_SAFE_TEXT_PROPS}
+              style={{
+                fontSize: 12.5,
+                fontWeight: '700',
+                color: verticalHint.ready ? palette.accentText : palette.text,
+              }}
+            >
+              {verticalHint.mode === 'first_boundary'
+                ? '已是第一页'
+                : verticalHint.mode === 'refresh'
+                  ? verticalHint.ready
+                    ? '松手刷新最新回复'
+                    : '继续上拉刷新最新回复'
+                  : verticalHint.mode === 'next'
+                    ? verticalHint.ready
+                      ? `松手进入第 ${verticalHint.targetPage} 页`
+                      : `继续上拉进入第 ${verticalHint.targetPage} 页`
+                    : verticalHint.ready
+                      ? `松手返回第 ${verticalHint.targetPage} 页`
+                      : `继续下拉返回第 ${verticalHint.targetPage} 页`}
+            </Text>
+          </View>
+        </View>
       ) : null}
 
       {/* Swipe Paging Feedback */}
@@ -2091,6 +2458,84 @@ export default function ThreadDetailScreen() {
           );
         }}
       />
+      {/* In-Thread Paging Gesture Settings Sheet */}
+      <Modal
+        visible={pagingSheetVisible}
+        transparent
+        animationType="slide"
+        statusBarTranslucent
+        onRequestClose={() => setPagingSheetVisible(false)}
+      >
+        <Pressable
+          style={styles.pagingBackdrop}
+          onPress={() => setPagingSheetVisible(false)}
+        >
+          <Pressable
+            onPress={() => undefined}
+            style={[styles.pagingSheetHost, { paddingBottom: Math.max(16, insets.bottom + 10) }]}
+          >
+            <GlassSurface variant="floating" borderRadius={24} contentStyle={styles.pagingSheetInner}>
+              <View style={styles.pagingHeaderRow}>
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 9, flex: 1 }}>
+                  <View style={[styles.pagingIconBadge, { backgroundColor: palette.accentSoft }]}>
+                    <Ionicons name="swap-vertical-outline" size={16} color={palette.accent} />
+                  </View>
+                  <View style={{ flex: 1 }}>
+                    <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.pagingTitle, { color: palette.text }]}>
+                      翻页手势设置
+                    </Text>
+                    <Text {...ANDROID_SAFE_TEXT_PROPS} style={{ fontSize: 11.5, color: palette.textMuted }}>
+                      下拉返回上一页时的默认落点
+                    </Text>
+                  </View>
+                </View>
+                <Pressable onPress={() => setPagingSheetVisible(false)} hitSlop={10}>
+                  <Ionicons name="close" size={20} color={palette.textSecondary} />
+                </Pressable>
+              </View>
+
+              <View style={styles.pagingBtnRow}>
+                {(
+                  [
+                    { key: 'bottom', label: '上一页底部（连贯阅读）' },
+                    { key: 'top', label: '上一页顶部（从头浏览）' },
+                  ] as const
+                ).map((opt) => {
+                  const active = prevPageLanding === opt.key;
+                  return (
+                    <Pressable
+                      key={opt.key}
+                      onPress={() => setPrevPageLanding(opt.key).catch(() => undefined)}
+                      style={[
+                        styles.pagingChip,
+                        {
+                          backgroundColor: active ? palette.accent : palette.surfaceAlt,
+                          borderColor: active ? palette.accent : palette.glassBorder,
+                        },
+                      ]}
+                    >
+                      <Text
+                        {...ANDROID_SAFE_TEXT_PROPS}
+                        style={{
+                          fontSize: 12.5,
+                          fontWeight: '700',
+                          color: active ? palette.accentText : palette.textSecondary,
+                        }}
+                      >
+                        {opt.label}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+
+              <Text {...ANDROID_SAFE_TEXT_PROPS} style={{ fontSize: 11.5, color: palette.textMuted, lineHeight: 17 }}>
+                非末页触底上拉翻下一页 · 最末页触底上拉刷新最新回复 · 第 2 页及以上触顶下拉回上一页
+              </Text>
+            </GlassSurface>
+          </Pressable>
+        </Pressable>
+      </Modal>
     </View>
   );
 }
@@ -2111,7 +2556,7 @@ const styles = StyleSheet.create({
   headerActions: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 7,
+    gap: 13,
   },
   headerPill: {
     paddingHorizontal: 9,
@@ -2503,6 +2948,78 @@ const styles = StyleSheet.create({
     paddingVertical: 9,
     borderRadius: 20,
     borderWidth: 1.2,
+  },
+  verticalHintOverlay: {
+    position: 'absolute',
+    left: 0,
+    right: 0,
+    alignItems: 'center',
+    zIndex: 26,
+  },
+  verticalHintPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 15,
+    paddingVertical: 9,
+    borderRadius: 20,
+    borderWidth: 1.2,
+  },
+  listFooterCue: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    paddingTop: 12,
+    paddingBottom: 8,
+  },
+  listFooterText: {
+    fontSize: 12,
+    fontWeight: '600',
+  },
+  pagingBackdrop: {
+    flex: 1,
+    backgroundColor: 'rgba(8, 16, 30, 0.24)',
+    justifyContent: 'flex-end',
+  },
+  pagingSheetHost: {
+    paddingHorizontal: 14,
+  },
+  pagingSheetInner: {
+    paddingHorizontal: 16,
+    paddingTop: 15,
+    paddingBottom: 14,
+    gap: 12,
+  },
+  pagingHeaderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 10,
+  },
+  pagingIconBadge: {
+    width: 32,
+    height: 32,
+    borderRadius: 10,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  pagingTitle: {
+    fontSize: 15,
+    fontWeight: '800',
+  },
+  pagingBtnRow: {
+    flexDirection: 'row',
+    gap: 8,
+  },
+  pagingChip: {
+    flex: 1,
+    height: 38,
+    borderRadius: 12,
+    borderWidth: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 8,
   },
   modalRoot: {
     flex: 1,

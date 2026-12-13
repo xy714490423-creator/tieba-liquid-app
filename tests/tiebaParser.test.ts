@@ -24,9 +24,11 @@ import {
   appendTiebaPicturesToContent,
   buildTiebaReportUrl,
   computeDialedPage,
+  evaluateVerticalPull,
   extractTidFromInput,
   formatCount,
   formatTiebaPicTag,
+  isThreadScrollAtBottom,
   matchesBlockedKeyword,
   parseBaiduCookie,
   parseTiebaInternalLink,
@@ -584,4 +586,93 @@ test('v1.0.5 image markup, official 48 emojis, backspace helper, report URL, and
   );
   assert.equal(repliesList.length, 1);
   assert.equal(repliesList[0].contentText, '强烈推荐空洞骑士！');
+});
+
+test('v1.1.0 vertical pull paging, last-page refresh, bottom HUD detection, and prevPageLanding storage', async () => {
+  assert.equal(isThreadScrollAtBottom(0, 800, 620), true);
+  assert.equal(isThreadScrollAtBottom(0, 800, 2200), false);
+  assert.equal(isThreadScrollAtBottom(1360, 800, 2200, 56), true);
+
+  // Non-last page pull up -> next page
+  assert.deepEqual(
+    evaluateVerticalPull({
+      edge: 'bottom',
+      pullDistance: 70,
+      startedAtEdge: true,
+      currentPage: 1,
+      totalPages: 4,
+    }),
+    { mode: 'next', ready: true, targetPage: 2 }
+  );
+
+  // Last page (and 1-page thread) pull up -> refresh latest replies
+  assert.deepEqual(
+    evaluateVerticalPull({
+      edge: 'bottom',
+      pullDistance: 72,
+      startedAtEdge: true,
+      currentPage: 4,
+      totalPages: 4,
+    }),
+    { mode: 'refresh', ready: true, targetPage: 4 }
+  );
+  assert.deepEqual(
+    evaluateVerticalPull({
+      edge: 'bottom',
+      pullDistance: 72,
+      startedAtEdge: true,
+      currentPage: 1,
+      totalPages: 1,
+    }),
+    { mode: 'refresh', ready: true, targetPage: 1 }
+  );
+
+  // Page > 1 pull down -> prev page respecting landing setting
+  assert.deepEqual(
+    evaluateVerticalPull({
+      edge: 'top',
+      pullDistance: 70,
+      startedAtEdge: true,
+      currentPage: 2,
+      totalPages: 4,
+      prevPageLanding: 'bottom',
+    }),
+    { mode: 'prev', ready: true, targetPage: 1, landing: 'bottom' }
+  );
+  assert.deepEqual(
+    evaluateVerticalPull({
+      edge: 'top',
+      pullDistance: 70,
+      startedAtEdge: true,
+      currentPage: 2,
+      totalPages: 4,
+      prevPageLanding: 'top',
+    }),
+    { mode: 'prev', ready: true, targetPage: 1, landing: 'top' }
+  );
+
+  // Page 1 pull down -> first boundary only
+  assert.deepEqual(
+    evaluateVerticalPull({
+      edge: 'top',
+      pullDistance: 120,
+      startedAtEdge: true,
+      currentPage: 1,
+      totalPages: 4,
+    }),
+    { mode: 'first_boundary', ready: false, targetPage: null }
+  );
+
+  // Storage persistence
+  const mem = new Map<string, string>();
+  const storage = createTiebaStorage({
+    async getItem(k) { return mem.get(k) ?? null; },
+    async setItem(k, v) { mem.set(k, v); },
+    async removeItem(k) { mem.delete(k); },
+  });
+  assert.equal(await storage.loadPrevPageLanding(), 'bottom');
+  await storage.savePrevPageLanding('top');
+  assert.equal(await storage.loadPrevPageLanding(), 'top');
+  await storage.savePrevPageLanding('bottom');
+  assert.equal(await storage.loadPrevPageLanding(), 'bottom');
 });

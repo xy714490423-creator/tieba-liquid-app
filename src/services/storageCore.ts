@@ -5,6 +5,7 @@ import {
   type BackgroundPreference,
 } from '../constants/tiebaTheme';
 import type {
+  PrevPageLanding,
   ThemeMode,
   TiebaBarInfo,
   TiebaFavoriteSticker,
@@ -37,6 +38,7 @@ const KEYS = {
   MSG_READ_TS: 'tieba_msg_read_ts_v1',
   UPDATE_CUSTOM_MIRROR: 'tieba_update_custom_mirror_v1',
   FAVORITE_STICKERS: 'tieba_favorite_stickers_v1',
+  PREV_PAGE_LANDING: 'tieba_prev_page_landing_v1',
 };
 
 function safeJsonParse<T>(raw: string | null, fallback: T): T {
@@ -218,6 +220,14 @@ export function createTiebaStorage(kv: KeyValueStorage) {
     },
     async saveFavoriteStickers(stickers: TiebaFavoriteSticker[]): Promise<void> {
       await kv.setItem(KEYS.FAVORITE_STICKERS, JSON.stringify(stickers.slice(0, 120)));
+    },
+
+    async loadPrevPageLanding(): Promise<PrevPageLanding> {
+      const raw = await kv.getItem(KEYS.PREV_PAGE_LANDING);
+      return raw === 'top' ? 'top' : 'bottom';
+    },
+    async savePrevPageLanding(pref: PrevPageLanding): Promise<void> {
+      await kv.setItem(KEYS.PREV_PAGE_LANDING, pref === 'top' ? 'top' : 'bottom');
     },
   };
 }

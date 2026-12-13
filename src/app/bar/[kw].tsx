@@ -49,6 +49,7 @@ export default function BarDetailScreen() {
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const loadingMoreRef = useRef(false);
+  const barListRef = useRef<React.ComponentRef<typeof GHFlatList<TiebaThreadItem>>>(null);
   const listAnim = useRef(new Animated.Value(1)).current;
 
   const animateChange = useCallback(() => {
@@ -122,6 +123,25 @@ export default function BarDetailScreen() {
   useEffect(() => {
     loadThreads(1, false);
   }, [loadThreads]);
+
+  const handleSortTabPress = useCallback(
+    async (targetTab: SortTab) => {
+      barListRef.current?.scrollToOffset({ offset: 0, animated: true });
+      if (sortTab === targetTab) {
+        if (refreshing) return;
+        setRefreshing(true);
+        try {
+          await loadThreads(1, false, undefined, true);
+        } finally {
+          setRefreshing(false);
+        }
+        return;
+      }
+      animateChange();
+      setSortTab(targetTab);
+    },
+    [animateChange, loadThreads, refreshing, sortTab]
+  );
 
   const handleSignBar = async () => {
     if (!session) {
@@ -299,11 +319,7 @@ export default function BarDetailScreen() {
               return (
                 <Pressable
                   key={opt.key}
-                  onPress={() => {
-                    if (sortTab === opt.key) return;
-                    animateChange();
-                    setSortTab(opt.key);
-                  }}
+                  onPress={() => handleSortTabPress(opt.key)}
                   style={[
                     styles.filterChip,
                     {
@@ -341,6 +357,7 @@ export default function BarDetailScreen() {
           </View>
         ) : (
           <GHFlatList
+            ref={barListRef}
             data={visibleThreads}
             keyExtractor={(item, idx) => `${item.tid}_${idx}`}
             contentContainerStyle={visibleThreads.length === 0 ? styles.emptyList : styles.listContent}

@@ -23,6 +23,7 @@ import { tiebaStorage } from '@/services/storage';
 import { tiebaApi } from '@/services/tiebaApi';
 import { getBjtDayKey } from '@/services/tiebaHelpers';
 import type {
+  PrevPageLanding,
   ThemeMode,
   TiebaBarInfo,
   TiebaFavoriteSticker,
@@ -46,6 +47,7 @@ interface AppContextValue {
   palette: TiebaPalette;
   backgroundPref: BackgroundPreference;
   cardOpacity: number;
+  prevPageLanding: PrevPageLanding;
   autoSignEnabled: boolean;
   signSummary: TiebaSignSummary | null;
   signingAll: boolean;
@@ -68,6 +70,7 @@ interface AppContextValue {
   setThemeMode: (mode: ThemeMode) => Promise<void>;
   setBackgroundPref: (pref: BackgroundPreference) => Promise<void>;
   setCardOpacity: (opacity: number, persist?: boolean) => void;
+  setPrevPageLanding: (pref: PrevPageLanding) => Promise<void>;
   setAutoSignEnabled: (enabled: boolean) => Promise<void>;
   refreshFollowedBars: () => Promise<TiebaBarInfo[]>;
   refreshCloudBookmarks: () => Promise<TiebaSavedThread[]>;
@@ -108,6 +111,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [backgroundPref, setBackgroundPrefState] =
     useState<BackgroundPreference>(DEFAULT_BACKGROUND_PREF);
   const [cardOpacity, setCardOpacityState] = useState<number>(DEFAULT_CARD_OPACITY);
+  const [prevPageLanding, setPrevPageLandingState] = useState<PrevPageLanding>('bottom');
   const [autoSignEnabled, setAutoSignEnabledState] = useState(true);
   const [signSummary, setSignSummary] = useState<TiebaSignSummary | null>(null);
   const [signingAll, setSigningAll] = useState(false);
@@ -164,6 +168,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       tiebaStorage.loadDislikedTids(),
       tiebaStorage.loadMsgReadTs(),
       tiebaStorage.loadFavoriteStickers(),
+      tiebaStorage.loadPrevPageLanding(),
     ])
       .then(
         ([
@@ -182,6 +187,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           savedDislikedTids,
           savedReadTs,
           savedStickers,
+          savedPrevLanding,
         ]) => {
           if (!active) return;
           setSessionState(savedSession);
@@ -199,6 +205,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           setDislikedTids(savedDislikedTids);
           setMsgReadTs(savedReadTs);
           setFavoriteStickers(savedStickers);
+          setPrevPageLandingState(savedPrevLanding);
           setIsHydrated(true);
         }
       )
@@ -372,6 +379,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const setAutoSignEnabled = useCallback(async (enabled: boolean) => {
     setAutoSignEnabledState(enabled);
     await tiebaStorage.saveAutoSign(enabled);
+  }, []);
+
+  const setPrevPageLanding = useCallback(async (pref: PrevPageLanding) => {
+    const safe: PrevPageLanding = pref === 'top' ? 'top' : 'bottom';
+    setPrevPageLandingState(safe);
+    await tiebaStorage.savePrevPageLanding(safe);
   }, []);
 
   const recordVisitedBar = useCallback(async (bar: TiebaBarInfo) => {
@@ -615,6 +628,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       palette,
       backgroundPref,
       cardOpacity,
+      prevPageLanding,
       autoSignEnabled,
       signSummary,
       signingAll,
@@ -637,6 +651,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       setThemeMode,
       setBackgroundPref,
       setCardOpacity,
+      setPrevPageLanding,
       setAutoSignEnabled,
       refreshFollowedBars,
       refreshCloudBookmarks,
@@ -671,6 +686,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       palette,
       backgroundPref,
       cardOpacity,
+      prevPageLanding,
       autoSignEnabled,
       signSummary,
       signingAll,
@@ -693,6 +709,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       setThemeMode,
       setBackgroundPref,
       setCardOpacity,
+      setPrevPageLanding,
       setAutoSignEnabled,
       refreshFollowedBars,
       refreshCloudBookmarks,
