@@ -508,6 +508,7 @@ export function parseCloudBookmarksPayload(payload: Record<string, unknown>): Ti
 
 function decodeHtmlText(raw: string): string {
   return raw
+    .replace(/&nbsp;/gi, ' ')
     .replace(/&quot;/g, '"')
     .replace(/&#39;/g, "'")
     .replace(/&amp;/g, '&')
@@ -756,6 +757,158 @@ export function parseUserPostListPayload(
   return items;
 }
 
+export type TiebaSearchSort = 'relevance' | 'latest' | 'hot';
+
+export function parseMoSearchThreadsPayload(
+  payload: Record<string, unknown>,
+  fallbackKw = ''
+): { threads: TiebaThreadItem[]; hasMore: boolean } {
+  const data = asObj(payload.data);
+  const rawList = asArr<Record<string, unknown>>(data.post_list);
+  const seen = new Set<string>();
+  const threads: TiebaThreadItem[] = [];
+
+  for (const row of rawList) {
+    if (!row || typeof row !== 'object') continue;
+    const tid = String(row.tid || row.id || '').trim();
+    if (!tid || tid === '0' || seen.has(tid)) continue;
+
+    // Filter out ads, livestreams, and short-video threads cleanly
+    if (row.is_ad === 1 || row.is_ad === '1' || row.is_livepost === 1 || row.is_livepost === '1') {
+      continue;
+    }
+    if (Number(row.duration || 0) > 0 || Number(asObj(row.video_info).video_duration || 0) > 0) {
+      continue;
+    }
+    const threadType = Number(row.thread_type || 0);
+    if (threadType === 40 || threadType === 41) continue;
+
+    const rawMedia = asArr<Record<string, unknown>>(row.media);
+    if (
+      rawMedia.some(
+        (m) =>
+          m?.type === 'flash' ||
+          m?.type === 'video' ||
+          Number(m?.type) === 5
+      )
+    ) {
+      continue;
+    }
+
+    const title = decodeHtmlText(String(row.title || ''));
+    const abstractRaw = decodeHtmlText(String(row.content || ''));
+    if (!title && !abstractRaw) continue;
+
+    const picUrls: string[] = [];
+    const picSeen = new Set<string>();
+    for (const m of rawMedia) {
+      if (!m) continue;
+      if (m.type !== 'pic' && Number(m.type) !== 3) continue;
+      const u = upgradeHttps(
+        String(m.small_pic || m.water_pic || m.big_pic || m.src_pic || m.origin_pic || '')
+      );
+      if (u && !picSeen.has(u)) {
+        picSeen.add(u);
+        picUrls.push(u);
+      }
+    }
+
+    const fInfo = asObj(row.forum_info);
+    const rawForumName = decodeHtmlText(
+      String(row.forum_name || fInfo.forum_name || row.fname || fallbackKw || '')
+    ).replace(/吧$/, '');
+    const forumAvatar =
+      upgradeHttps(String(fInfo.avatar || row.forum_avatar || '')) || undefined;
+    const fid = String(row.forum_id || row.fid || '').trim() || undefined;
+
+    const u = asObj(row.user || row.author);
+    const authorId = String(u.user_id || u.id || row.author_id || '0').trim() || '0';
+    const authorName =
+      decodeHtmlText(
+        String(u.show_nickname || u.name_show || u.user_name || u.name || '吧友')
+      ) || '吧友';
+    const authorAvatar = resolvePortraitUrl(
+      String(u.portrait || u.portraith || '')
+    );
+
+    const createTime = Number(row.create_time || row.time || 0) || 0;
+    const lastTime = Number(row.modified_time || row.time || row.create_time || 0) || 0;
+
+    seen.add(tid);
+    threads.push({
+      tid,
+      fid,
+      forumName: rawForumName,
+      forumAvatar,
+      title: title || abstractRaw.slice(0, 56) || '无标题帖子',
+      abstractText: abstractRaw && abstractRaw !== title ? abstractRaw : undefined,
+      authorId,
+      authorName,
+      authorAvatar,
+      replyNum: Number(row.post_num ?? row.reply_num ?? 0) || 0,
+      agreeNum: Number(row.like_num ?? row.agree_num ?? 0) || 0,
+      createTime,
+      lastTime,
+      previewImages: picUrls.slice(0, 3),
+      totalImageCount: picUrls.length,
+    });
+  }
+
+  const hasMore = Number(data.has_more ?? 0) === 1;
+  return { threads, hasMore };
+}
+
+export function parseClientSearchPostPayload(
+  payload: Record<string, unknown>,
+  fallbackKw = ''
+): { threads: TiebaThreadItem[]; hasMore: boolean } {
+  const list = asArr<Record<string, unknown>>(payload.post_list);
+  const pageObj = asObj(payload.page);
+  const seen = new Set<string>();
+  const threads: TiebaThreadItem[] = [];
+
+  for (const r of list) {
+    if (!r) continue;
+    const tid = String(r.tid || '').trim();
+    if (!tid || tid === '0' || seen.has(tid)) continue;
+    if (Number(r.thread_type || 0) === 40 || Number(r.thread_type || 0) === 41) continue;
+
+    const title = decodeHtmlText(String(r.title || ''));
+    const content = decodeHtmlText(String(r.content || ''));
+    if (!title && !content) continue;
+
+    const a = asObj(r.author);
+    const authorId = String(a.id || a.user_id || '0').trim() || '0';
+    const authorName =
+      decodeHtmlText(String(a.name_show || a.name || '吧友')) || '吧友';
+    const forumName = decodeHtmlText(String(r.fname || fallbackKw || '')).replace(/吧$/, '');
+    const ts = Number(r.time || 0) || 0;
+
+    seen.add(tid);
+    threads.push({
+      tid,
+      forumName,
+      title: title || content.slice(0, 56) || '无标题帖子',
+      abstractText: content && content !== title ? content : undefined,
+      authorId,
+      authorName,
+      authorAvatar: resolvePortraitUrl(String(a.portrait || '')),
+      replyNum: Number(r.post_num ?? r.reply_num ?? 0) || 0,
+      agreeNum: Number(r.like_num ?? r.agree_num ?? 0) || 0,
+      createTime: ts,
+      lastTime: ts,
+      previewImages: [],
+      totalImageCount: 0,
+    });
+  }
+
+  const hasMore =
+    Number(pageObj.has_more ?? 0) === 1 ||
+    (list.length >= 15 &&
+      Number(pageObj.current_page || 1) < Number(pageObj.total_page || 1));
+  return { threads, hasMore };
+}
+
 export function parseHotTopicsPayload(payload: Record<string, unknown>): TiebaHotTopic[] {
   const list = asArr<Record<string, unknown>>(asObj(asObj(payload.data).bang_topic).topic_list);
   return list
@@ -861,41 +1014,87 @@ export const tiebaApi = {
     return parseFrsPagePayload(payload, params.kw);
   },
 
+  async searchThreads(params: {
+    word: string;
+    kw?: string;
+    page?: number;
+    sort?: TiebaSearchSort;
+    session?: TiebaSession | null;
+  }): Promise<{ threads: TiebaThreadItem[]; hasMore: boolean }> {
+    const word = params.word.trim();
+    const kw = (params.kw || '').trim().replace(/吧$/, '');
+    const page = Math.max(1, params.page || 1);
+    const sort: TiebaSearchSort = params.sort || 'relevance';
+    if (!word) return { threads: [], hasMore: false };
+
+    // 1. Primary: Tieba rich mobile thread search (/mo/q/search/thread) with images, avatars, reply & like counts
+    try {
+      const st = sort === 'latest' ? '1' : sort === 'hot' ? '2' : '5';
+      const qs = new URLSearchParams({
+        st,
+        tt: '1',
+        ct: '2',
+        cv: TIEBA_CLIENT_VERSION,
+        fname: kw,
+        word,
+        pn: String(page),
+        rn: '20',
+        _t: String(Date.now()),
+      });
+      const headers: Record<string, string> = {
+        'User-Agent':
+          'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36',
+        'Cache-Control': 'no-cache',
+      };
+      if (params.session?.bduss) {
+        headers.Cookie = params.session.stoken
+          ? `BDUSS=${params.session.bduss}; STOKEN=${params.session.stoken}`
+          : `BDUSS=${params.session.bduss}`;
+      }
+      const res = await fetch(`${TIEBA_WEB_BASE}/mo/q/search/thread?${qs.toString()}`, {
+        headers,
+        cache: 'no-store',
+      });
+      if (res.ok) {
+        const json = (await res.json()) as Record<string, unknown>;
+        if (Number(json.no ?? -1) === 0 && json.data && typeof json.data === 'object') {
+          return parseMoSearchThreadsPayload(json, kw);
+        }
+      }
+    } catch {
+      // Fall through cleanly to signed client /c/s/searchpost fallback
+    }
+
+    // 2. Fallback: signed Tieba client /c/s/searchpost endpoint
+    const payload = await postTiebaClient(
+      '/c/s/searchpost',
+      {
+        word,
+        kw: kw || undefined,
+        pn: page,
+        rn: 20,
+        only_thread: 1,
+        sm: sort === 'latest' ? 1 : sort === 'hot' ? 2 : 0,
+      },
+      params.session
+    );
+    return parseClientSearchPostPayload(payload, kw);
+  },
+
   async searchThreadsInBar(params: {
     kw: string;
     word: string;
     page?: number;
     session?: TiebaSession | null;
   }): Promise<TiebaThreadItem[]> {
-    const payload = await postTiebaClient(
-      '/c/s/searchpost',
-      {
-        word: params.word.trim(),
-        kw: params.kw,
-        pn: params.page || 1,
-        rn: 20,
-        only_thread: 1,
-        sm: 1,
-      },
-      params.session
-    );
-    const list = asArr<Record<string, unknown>>(payload.post_list);
-    return list
-      .filter((r) => r && r.tid && r.title)
-      .map((r) => ({
-        tid: String(r.tid),
-        forumName: String(r.fname || params.kw),
-        title: String(r.title || '无标题').replace(/<\/?em>/gi, ''),
-        abstractText: String(r.content || '').replace(/<\/?em>/gi, '').trim() || undefined,
-        authorId: '0',
-        authorName: String(asObj(r.author).name_show || asObj(r.author).name || '吧友'),
-        replyNum: 0,
-        agreeNum: 0,
-        createTime: Number(r.time || 0) || 0,
-        lastTime: Number(r.time || 0) || 0,
-        previewImages: [],
-        totalImageCount: 0,
-      }));
+    const res = await tiebaApi.searchThreads({
+      word: params.word,
+      kw: params.kw,
+      page: params.page,
+      sort: 'relevance',
+      session: params.session,
+    });
+    return res.threads;
   },
 
   async fetchSmartRecommendedFeed(params: {

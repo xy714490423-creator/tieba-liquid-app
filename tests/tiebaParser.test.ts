@@ -8,12 +8,14 @@ import { md5Hex, signTiebaParams } from '../src/services/md5';
 import { createTiebaStorage, type KeyValueStorage } from '../src/services/storageCore';
 import {
   isPureTextImageThread,
+  parseClientSearchPostPayload,
   parseCloudBookmarksPayload,
   parseContentSegments,
   parseFrsPagePayload,
   parseHotTopicHtmlThreads,
   parseHotTopicRelateThreads,
   parseHotTopicsPayload,
+  parseMoSearchThreadsPayload,
   parsePbPagePayload,
   parsePersonalizedFeedPayload,
   parseSubFloorPayload,
@@ -675,4 +677,94 @@ test('v1.1.0 vertical pull paging, last-page refresh, bottom HUD detection, and 
   assert.equal(await storage.loadPrevPageLanding(), 'top');
   await storage.savePrevPageLanding('bottom');
   assert.equal(await storage.loadPrevPageLanding(), 'bottom');
+});
+
+test('v1.1.1 global & in-bar post search parsers extract rich media, avatars, counts, and filter videos', () => {
+  const moRes = parseMoSearchThreadsPayload({
+    no: 0,
+    data: {
+      has_more: 1,
+      current_page: 1,
+      post_list: [
+        {
+          tid: '11287740663',
+          title: '<em>鸣潮</em>4.0前瞻有感',
+          content: '在战双七周年前瞻，你扮成<em>怪盗松伦</em>，想说。&nbsp;我都想说。',
+          time: 1797132526,
+          modified_time: 1797363746,
+          create_time: 1797132526,
+          user: {
+            user_name: '空吟119',
+            user_id: 6879163021,
+            portrait: 'https://gss0.bdstatic.com/6LZ1dD3d1sgCo2Kml5_Y_D3/sys/portrait/item/tb.1.abc',
+            show_nickname: '空吟119',
+          },
+          post_num: 10,
+          like_num: 36,
+          duration: 0,
+          forum_id: 3255599,
+          forum_name: 'asoul吧',
+          forum_info: {
+            forum_name: 'asoul',
+            avatar: 'http://tiebapic.baidu.com/forum/asoul.jpg',
+          },
+          media: [
+            {
+              type: 'pic',
+              small_pic: 'http://tiebapic.baidu.com/forum/small1.jpg',
+              big_pic: 'http://tiebapic.baidu.com/forum/big1.jpg',
+            },
+          ],
+        },
+        {
+          tid: '999900001',
+          title: '短视频垃圾帖应被过滤',
+          content: '短视频',
+          duration: 45,
+          forum_name: '短视频',
+        },
+        {
+          tid: '999900002',
+          title: 'flash视频帖应被过滤',
+          content: '视频',
+          media: [{ type: 'video' }],
+        },
+      ],
+    },
+  });
+
+  assert.equal(moRes.hasMore, true);
+  assert.equal(moRes.threads.length, 1);
+  const t = moRes.threads[0];
+  assert.equal(t.tid, '11287740663');
+  assert.equal(t.title, '鸣潮4.0前瞻有感');
+  assert.equal(t.abstractText, '在战双七周年前瞻，你扮成怪盗松伦，想说。 我都想说。');
+  assert.equal(t.forumName, 'asoul');
+  assert.equal(t.forumAvatar, 'https://tiebapic.baidu.com/forum/asoul.jpg');
+  assert.equal(t.authorId, '6879163021');
+  assert.equal(t.authorName, '空吟119');
+  assert.ok(t.authorAvatar?.startsWith('https://'));
+  assert.equal(t.replyNum, 10);
+  assert.equal(t.agreeNum, 36);
+  assert.equal(t.previewImages.length, 1);
+  assert.equal(t.previewImages[0], 'https://tiebapic.baidu.com/forum/small1.jpg');
+
+  const fallbackRes = parseClientSearchPostPayload({
+    page: { current_page: '1', total_page: '4', has_more: '1' },
+    post_list: [
+      {
+        tid: '11291159974',
+        title: '<em>松伦</em>，冷静下来',
+        content: '想想我会怎么做',
+        fname: '鸣潮吧',
+        time: '1797218020',
+        author: { name: '金州伊藤诚', name_show: '如梦令x=t' },
+      },
+    ],
+  });
+  assert.equal(fallbackRes.hasMore, true);
+  assert.equal(fallbackRes.threads.length, 1);
+  assert.equal(fallbackRes.threads[0].forumName, '鸣潮');
+  assert.equal(fallbackRes.threads[0].title, '松伦，冷静下来');
+  assert.equal(fallbackRes.threads[0].authorName, '如梦令x=t');
 });

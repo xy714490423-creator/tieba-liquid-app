@@ -1,11 +1,12 @@
 import { Ionicons } from '@expo/vector-icons';
 import { Image as ExpoImage } from 'expo-image';
-import { useFocusEffect, useRouter } from 'expo-router';
-import React, { useCallback, useEffect, useState } from 'react';
+import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
   BackHandler,
+  FlatList,
   Keyboard,
   Pressable,
   RefreshControl,
@@ -17,19 +18,34 @@ import {
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
+import { TiebaThreadCard } from '@/components/TiebaThreadCard';
 import { POPULAR_BAR_GROUPS } from '@/constants/defaultBars';
 import { ANDROID_SAFE_TEXT_PROPS } from '@/constants/textSafety';
 import { getCardShadow } from '@/constants/tiebaTheme';
 import { useApp } from '@/context/AppContext';
 import { useTabBarScroll } from '@/context/TabBarContext';
-import { tiebaApi } from '@/services/tiebaApi';
-import { extractTidFromInput, formatCount, getBjtDayKey } from '@/services/tiebaHelpers';
-import type { TiebaBarInfo } from '@/types/tieba';
+import { tiebaApi, type TiebaSearchSort } from '@/services/tiebaApi';
+import {
+  extractTidFromInput,
+  formatCount,
+  getBjtDayKey,
+  matchesBlockedKeyword,
+} from '@/services/tiebaHelpers';
+import type { TiebaBarInfo, TiebaThreadItem } from '@/types/tieba';
+
+type SearchTab = 'posts' | 'bars';
+
+const POST_SORT_OPTIONS: Array<{ key: TiebaSearchSort; label: string }> = [
+  { key: 'relevance', label: '综合' },
+  { key: 'latest', label: '最新' },
+  { key: 'hot', label: '热门' },
+];
 
 export default function BarsDirectoryScreen() {
   const router = useRouter();
+  const params = useLocalSearchParams<{ focusSearch?: string }>();
   const insets = useSafeAreaInsets();
-  const { onScroll: handleTabBarScroll } = useTabBarScroll();
+  const { onScroll: handleTabBarScroll, resetScroll } = useTabBarScroll();
   const {
     palette,
     session,
@@ -41,22 +57,62 @@ export default function BarsDirectoryScreen() {
     signingAll,
     signProgressText,
     runSignAllBars,
+    blockedKeywords,
+    blockedBars,
+    blockedAuthors,
+    dislikedTids,
   } = useApp();
 
+  const searchInputRef = useRef<React.ComponentRef<typeof TextInput>>(null);
+  const postListRef = useRef<React.ComponentRef<typeof FlatList<TiebaThreadItem>>>(null);
+  const postReqIdRef = useRef(0);
+  const postLoadingMoreRef = useRef(false);
+
   const [query, setQuery] = useState('');
+  const [searchTab, setSearchTab] = useState<SearchTab>('posts');
+  const [postSort, setPostSort] = useState<TiebaSearchSort>('relevance');
+
   const [searchResults, setSearchResults] = useState<TiebaBarInfo[]>([]);
-  const [searching, setSearching] = useState(false);
+  const [searchingBars, setSearchingBars] = useState(false);
+
+  const [postResults, setPostResults] = useState<TiebaThreadItem[]>([]);
+  const [postPage, setPostPage] = useState(1);
+  const [postHasMore, setPostHasMore] = useState(false);
+  const [searchingPosts, setSearchingPosts] = useState(false);
+  const [loadingMorePosts, setLoadingMorePosts] = useState(false);
+  const [refreshingPosts, setRefreshingPosts] = useState(false);
+  const [postError, setPostError] = useState<string | null>(null);
+
   const [refreshing, setRefreshing] = useState(false);
 
   const trimmed = query.trim();
+  const cleanBarKw = trimmed.replace(/吧$/, '').trim();
   const directTid = extractTidFromInput(trimmed);
   const signedToday = signSummary?.dayKey === getBjtDayKey();
 
+  useEffect(() => {
+    if (!params.focusSearch) return;
+    const t = setTimeout(() => {
+      searchInputRef.current?.focus();
+    }, 120);
+    return () => clearTimeout(t);
+  }, [params.focusSearch]);
+
   const exitSearch = useCallback(() => {
+    postReqIdRef.current += 1;
     setQuery('');
     setSearchResults([]);
+    setPostResults([]);
+    setPostPage(1);
+    setPostHasMore(false);
+    setPostError(null);
+    setSearchingBars(false);
+    setSearchingPosts(false);
+    setLoadingMorePosts(false);
+    postLoadingMoreRef.current = false;
+    resetScroll();
     Keyboard.dismiss();
-  }, []);
+  }, [resetScroll]);
 
   useFocusEffect(
     useCallback(() => {
@@ -71,42 +127,151 @@ export default function BarsDirectoryScreen() {
     }, [query, exitSearch])
   );
 
+  const executePostSearch = useCallback(
+    async (
+      word: string,
+      targetPage: number,
+      append: boolean,
+      sortMode: TiebaSearchSort,
+      isRefresh = false
+    ) => {
+      const cleanWord = word.trim();
+      if (!cleanWord) return;
+      if (append && postLoadingMoreRef.current) return;
+
+      const reqId = ++postReqIdRef.current;
+      if (append) {
+        postLoadingMoreRef.current = true;
+        setLoadingMorePosts(true);
+      } else if (!isRefresh) {
+        setSearchingPosts(true);
+      }
+      setPostError(null);
+
+      try {
+        const res = await tiebaApi.searchThreads({
+          word: cleanWord,
+          page: targetPage,
+          sort: sortMode,
+          session,
+        });
+        if (reqId !== postReqIdRef.current) return;
+        setPostPage(targetPage);
+        setPostHasMore(res.hasMore);
+        setPostResults((prev) => {
+          if (!append) return res.threads;
+          const seen = new Set(prev.map((x) => x.tid));
+          return [...prev, ...res.threads.filter((x) => !seen.has(x.tid))];
+        });
+      } catch (err) {
+        if (reqId !== postReqIdRef.current) return;
+        setPostError(err instanceof Error ? err.message : '搜索帖子失败，请稍后重试');
+      } finally {
+        if (reqId === postReqIdRef.current) {
+          setSearchingPosts(false);
+          setLoadingMorePosts(false);
+          postLoadingMoreRef.current = false;
+        }
+      }
+    },
+    [session]
+  );
+
   // Debounced live bar search
   useEffect(() => {
     if (!trimmed || directTid) {
       setSearchResults([]);
+      setSearchingBars(false);
       return;
     }
     let active = true;
     const timer = setTimeout(async () => {
-      setSearching(true);
+      setSearchingBars(true);
       try {
         const list = await tiebaApi.searchBars(trimmed);
         if (active) setSearchResults(list);
       } catch {
         if (active) setSearchResults([]);
       } finally {
-        if (active) setSearching(false);
+        if (active) setSearchingBars(false);
       }
-    }, 260);
+    }, 240);
     return () => {
       active = false;
       clearTimeout(timer);
     };
   }, [trimmed, directTid]);
 
-  const openBar = (kw: string) => {
-    router.push({ pathname: '/bar/[kw]', params: { kw } });
-  };
+  // Debounced live global post search
+  useEffect(() => {
+    if (!trimmed || directTid) {
+      postReqIdRef.current += 1;
+      setPostResults([]);
+      setPostPage(1);
+      setPostHasMore(false);
+      setPostError(null);
+      setSearchingPosts(false);
+      return;
+    }
+    const timer = setTimeout(() => {
+      executePostSearch(trimmed, 1, false, postSort, false);
+    }, 340);
+    return () => clearTimeout(timer);
+  }, [trimmed, directTid, postSort, executePostSearch]);
 
-  const handleSubmit = () => {
+  const visiblePostResults = useMemo(
+    () =>
+      postResults.filter(
+        (t) =>
+          !dislikedTids.includes(t.tid) &&
+          !(t.forumName && blockedBars.includes(t.forumName)) &&
+          !(t.authorName && blockedAuthors.includes(t.authorName)) &&
+          !matchesBlockedKeyword(t.title, blockedKeywords) &&
+          !matchesBlockedKeyword(t.abstractText || '', blockedKeywords) &&
+          !matchesBlockedKeyword(t.forumName || '', blockedKeywords)
+      ),
+    [postResults, dislikedTids, blockedBars, blockedAuthors, blockedKeywords]
+  );
+
+  const openBar = useCallback(
+    (kw: string) => {
+      const target = kw.replace(/吧$/, '').trim();
+      if (!target) return;
+      router.push({ pathname: '/bar/[kw]', params: { kw: target } });
+    },
+    [router]
+  );
+
+  const handleSubmit = useCallback(() => {
     if (!trimmed) return;
+    Keyboard.dismiss();
     if (directTid) {
       router.push({ pathname: '/thread/[tid]', params: { tid: directTid } });
-    } else {
-      openBar(trimmed.replace(/吧$/, ''));
+      return;
     }
-  };
+    setSearchTab('posts');
+    postListRef.current?.scrollToOffset({ offset: 0, animated: false });
+    executePostSearch(trimmed, 1, false, postSort, false);
+  }, [trimmed, directTid, router, executePostSearch, postSort]);
+
+  const handleSortPress = useCallback(
+    async (nextSort: TiebaSearchSort) => {
+      postListRef.current?.scrollToOffset({ offset: 0, animated: true });
+      resetScroll();
+      if (nextSort === postSort) {
+        if (!trimmed || refreshingPosts) return;
+        setRefreshingPosts(true);
+        try {
+          await executePostSearch(trimmed, 1, false, nextSort, true);
+        } finally {
+          setRefreshingPosts(false);
+        }
+        return;
+      }
+      setPostSort(nextSort);
+    },
+    [postSort, trimmed, refreshingPosts, executePostSearch, resetScroll]
+  );
 
   const handleSignAll = async () => {
     if (!session) {
@@ -125,6 +290,147 @@ export default function BarsDirectoryScreen() {
     }
   };
 
+  const renderDirectBarCard = () => (
+    <Pressable
+      onPress={() => openBar(cleanBarKw)}
+      style={({ pressed }) => [
+        styles.directCard,
+        getCardShadow(palette, 'sm'),
+        {
+          backgroundColor: pressed ? palette.surfaceAlt : palette.card,
+          borderColor: palette.accent,
+        },
+      ]}
+    >
+      <View style={[styles.directIconWrap, { backgroundColor: palette.accentSoft }]}>
+        <Ionicons name="enter-outline" size={17} color={palette.accent} />
+      </View>
+      <View style={styles.directTextCol}>
+        <Text
+          {...ANDROID_SAFE_TEXT_PROPS}
+          style={[styles.directTitle, { color: palette.text }]}
+          numberOfLines={1}
+        >
+          直接进入「{cleanBarKw}吧」
+        </Text>
+        <Text
+          {...ANDROID_SAFE_TEXT_PROPS}
+          style={[styles.directSub, { color: palette.textMuted }]}
+          numberOfLines={1}
+        >
+          输入准确吧名可直接进吧看帖
+        </Text>
+      </View>
+      <Ionicons name="chevron-forward" size={17} color={palette.accent} />
+    </Pressable>
+  );
+
+  const renderPostsHeader = () => {
+    const topBars = searchResults.slice(0, 2);
+    return (
+      <View style={styles.postsHeaderWrap}>
+        {topBars.length > 0 ? (
+          <View
+            style={[
+              styles.matchedBarsBox,
+              getCardShadow(palette, 'sm'),
+              { backgroundColor: palette.card, borderColor: palette.glassBorder },
+            ]}
+          >
+            <View style={styles.matchedBarsHeader}>
+              <View style={styles.matchedBarsTitleRow}>
+                <Ionicons name="compass-outline" size={14} color={palette.accent} />
+                <Text
+                  {...ANDROID_SAFE_TEXT_PROPS}
+                  style={[styles.matchedBarsTitle, { color: palette.textSecondary }]}
+                >
+                  相关贴吧
+                </Text>
+              </View>
+              {searchResults.length > 2 ? (
+                <Pressable onPress={() => setSearchTab('bars')} hitSlop={8}>
+                  <Text
+                    {...ANDROID_SAFE_TEXT_PROPS}
+                    style={[styles.matchedBarsMore, { color: palette.accent }]}
+                  >
+                    全部 {searchResults.length} 个 &gt;
+                  </Text>
+                </Pressable>
+              ) : null}
+            </View>
+
+            {topBars.map((bar, idx) => (
+              <Pressable
+                key={`top_bar_${bar.name}_${idx}`}
+                onPress={() => openBar(bar.name)}
+                style={({ pressed }) => [
+                  styles.matchedBarItem,
+                  idx > 0 && {
+                    borderTopWidth: StyleSheet.hairlineWidth,
+                    borderTopColor: palette.divider,
+                  },
+                  pressed && { opacity: 0.72 },
+                ]}
+              >
+                {bar.avatar ? (
+                  <ExpoImage source={{ uri: bar.avatar }} style={styles.matchedBarAvatar} contentFit="cover" />
+                ) : (
+                  <View style={[styles.matchedBarAvatarFallback, { backgroundColor: palette.accentSoft }]}>
+                    <Ionicons name="snow" size={15} color={palette.accent} />
+                  </View>
+                )}
+                <View style={styles.barRowText}>
+                  <Text
+                    {...ANDROID_SAFE_TEXT_PROPS}
+                    style={[styles.matchedBarName, { color: palette.text }]}
+                    numberOfLines={1}
+                  >
+                    {bar.name}吧
+                  </Text>
+                  <Text
+                    {...ANDROID_SAFE_TEXT_PROPS}
+                    style={[styles.barRowSub, { color: palette.textMuted }]}
+                    numberOfLines={1}
+                  >
+                    {bar.slogan || (bar.memberNum ? `${formatCount(bar.memberNum)} 关注` : '点击进吧看帖')}
+                  </Text>
+                </View>
+                <View style={[styles.enterMiniPill, { backgroundColor: palette.accentSoft }]}>
+                  <Text style={[styles.enterMiniText, { color: palette.accent }]}>进吧</Text>
+                </View>
+              </Pressable>
+            ))}
+          </View>
+        ) : cleanBarKw ? (
+          <Pressable
+            onPress={() => openBar(cleanBarKw)}
+            style={({ pressed }) => [
+              styles.compactDirectBar,
+              getCardShadow(palette, 'sm'),
+              {
+                backgroundColor: pressed ? palette.surfaceAlt : palette.card,
+                borderColor: palette.glassBorder,
+              },
+            ]}
+          >
+            <View style={[styles.compactDirectIcon, { backgroundColor: palette.accentSoft }]}>
+              <Ionicons name="enter-outline" size={14} color={palette.accent} />
+            </View>
+            <Text
+              {...ANDROID_SAFE_TEXT_PROPS}
+              style={[styles.compactDirectText, { color: palette.textSecondary }]}
+              numberOfLines={1}
+            >
+              想找贴吧？试试直接进入「
+              <Text style={{ color: palette.accent, fontWeight: '700' }}>{cleanBarKw}吧</Text>」
+            </Text>
+            <Ionicons name="chevron-forward" size={15} color={palette.textMuted} />
+          </Pressable>
+        ) : null}
+      </View>
+    );
+  };
+
   return (
     <View style={styles.container}>
       {/* Frosted Top Search Header */}
@@ -134,7 +440,7 @@ export default function BarsDirectoryScreen() {
           {
             paddingTop: Math.max(insets.top, 10) + 6,
             backgroundColor: palette.surface,
-            borderBottomColor: palette.divider,
+            borderBottomColor: trimmed && !directTid ? 'transparent' : palette.divider,
           },
         ]}
       >
@@ -155,10 +461,11 @@ export default function BarsDirectoryScreen() {
         >
           <Ionicons name="search-outline" size={16} color={palette.textMuted} />
           <TextInput
+            ref={searchInputRef}
             value={query}
             onChangeText={setQuery}
             onSubmitEditing={handleSubmit}
-            placeholder="搜吧名直达，或粘贴贴吧帖子链接/帖号"
+            placeholder="搜贴吧、搜全站帖子，或粘贴链接/帖号"
             placeholderTextColor={palette.textMuted}
             style={[styles.searchInput, { color: palette.text }]}
             returnKeyType="search"
@@ -173,7 +480,9 @@ export default function BarsDirectoryScreen() {
               onPress={handleSubmit}
               style={[styles.goBtn, { backgroundColor: palette.accent }]}
             >
-              <Text style={[styles.goBtnText, { color: palette.accentText }]}>直达</Text>
+              <Text style={[styles.goBtnText, { color: palette.accentText }]}>
+                {directTid ? '直达' : '搜索'}
+              </Text>
             </Pressable>
           ) : null}
         </View>
@@ -207,7 +516,99 @@ export default function BarsDirectoryScreen() {
         ) : null}
       </View>
 
-      {signProgressText ? (
+      {/* Search Mode Sub-Toolbar: Posts vs Bars + Post Sort Pills */}
+      {trimmed && !directTid ? (
+        <View
+          style={[
+            styles.searchToolbar,
+            {
+              backgroundColor: palette.surface,
+              borderBottomColor: palette.divider,
+            },
+          ]}
+        >
+          <View style={[styles.modeSwitchTrack, { backgroundColor: palette.surfaceAlt }]}>
+            <Pressable
+              onPress={() => setSearchTab('posts')}
+              style={[
+                styles.modeSwitchBtn,
+                searchTab === 'posts' && [
+                  styles.modeSwitchBtnActive,
+                  { backgroundColor: palette.accent },
+                ],
+              ]}
+            >
+              <Text
+                {...ANDROID_SAFE_TEXT_PROPS}
+                style={[
+                  styles.modeSwitchText,
+                  {
+                    color: searchTab === 'posts' ? palette.accentText : palette.textSecondary,
+                  },
+                ]}
+              >
+                全站帖子
+              </Text>
+            </Pressable>
+
+            <Pressable
+              onPress={() => setSearchTab('bars')}
+              style={[
+                styles.modeSwitchBtn,
+                searchTab === 'bars' && [
+                  styles.modeSwitchBtnActive,
+                  { backgroundColor: palette.accent },
+                ],
+              ]}
+            >
+              <Text
+                {...ANDROID_SAFE_TEXT_PROPS}
+                style={[
+                  styles.modeSwitchText,
+                  {
+                    color: searchTab === 'bars' ? palette.accentText : palette.textSecondary,
+                  },
+                ]}
+              >
+                贴吧{searchResults.length > 0 ? ` ${searchResults.length}` : ''}
+              </Text>
+            </Pressable>
+          </View>
+
+          {searchTab === 'posts' ? (
+            <View style={styles.sortRow}>
+              {POST_SORT_OPTIONS.map((opt) => {
+                const active = postSort === opt.key;
+                return (
+                  <Pressable
+                    key={opt.key}
+                    onPress={() => handleSortPress(opt.key)}
+                    style={[
+                      styles.sortChip,
+                      {
+                        backgroundColor: active ? palette.accentSoft : 'transparent',
+                        borderColor: active ? palette.accent : palette.glassBorder,
+                      },
+                    ]}
+                  >
+                    <Text
+                      {...ANDROID_SAFE_TEXT_PROPS}
+                      style={[
+                        styles.sortChipText,
+                        { color: active ? palette.accent : palette.textSecondary },
+                      ]}
+                    >
+                      {opt.label}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+          ) : null}
+        </View>
+      ) : null}
+
+      {signProgressText && !trimmed ? (
         <View style={[styles.progressBar, { backgroundColor: palette.accentSoft }]}>
           <ActivityIndicator size="small" color={palette.accent} />
           <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.progressText, { color: palette.accent }]}>
@@ -216,71 +617,227 @@ export default function BarsDirectoryScreen() {
         </View>
       ) : null}
 
-      <ScrollView
-        contentContainerStyle={styles.scrollContent}
-        keyboardShouldPersistTaps="handled"
-        showsVerticalScrollIndicator={false}
-        onScroll={handleTabBarScroll}
-        scrollEventThrottle={16}
-        refreshControl={
-          <RefreshControl
-            refreshing={refreshing}
-            onRefresh={async () => {
-              setRefreshing(true);
-              await refreshFollowedBars();
-              setRefreshing(false);
-            }}
-            colors={[palette.accent]}
-            progressBackgroundColor={palette.surface}
-            tintColor={palette.accent}
-          />
-        }
-      >
-        {/* Search Mode */}
-        {trimmed ? (
-          <View style={styles.section}>
-            {directTid ? (
-              <Pressable
-                onPress={() => router.push({ pathname: '/thread/[tid]', params: { tid: directTid } })}
+      {/* Direct Thread ID Mode */}
+      {trimmed && directTid ? (
+        <ScrollView
+          contentContainerStyle={styles.scrollContent}
+          keyboardShouldPersistTaps="handled"
+          showsVerticalScrollIndicator={false}
+        >
+          <Pressable
+            onPress={() => router.push({ pathname: '/thread/[tid]', params: { tid: directTid } })}
+            style={({ pressed }) => [
+              styles.directCard,
+              getCardShadow(palette, 'sm'),
+              {
+                backgroundColor: pressed ? palette.surfaceAlt : palette.card,
+                borderColor: palette.accent,
+              },
+            ]}
+          >
+            <View style={[styles.directIconWrap, { backgroundColor: palette.accentSoft }]}>
+              <Ionicons name="document-text-outline" size={18} color={palette.accent} />
+            </View>
+            <View style={styles.directTextCol}>
+              <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.directTitle, { color: palette.text }]}>
+                直达帖子 #{directTid}
+              </Text>
+              <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.directSub, { color: palette.textMuted }]}>
+                点击立即打开该贴详情
+              </Text>
+            </View>
+            <Ionicons name="chevron-forward" size={17} color={palette.accent} />
+          </Pressable>
+        </ScrollView>
+      ) : trimmed && searchTab === 'posts' ? (
+        /* Global Post Search Mode */
+        <FlatList
+          ref={postListRef}
+          data={visiblePostResults}
+          keyExtractor={(item) => `search_post_${item.tid}`}
+          keyboardShouldPersistTaps="handled"
+          keyboardDismissMode="on-drag"
+          showsVerticalScrollIndicator={false}
+          contentContainerStyle={styles.postListContent}
+          onScroll={handleTabBarScroll}
+          scrollEventThrottle={16}
+          ListHeaderComponent={renderPostsHeader}
+          renderItem={({ item }) => (
+            <TiebaThreadCard
+              item={item}
+              showBarBadge
+              onPress={() => router.push({ pathname: '/thread/[tid]', params: { tid: item.tid } })}
+              onBarPress={(kw) => openBar(kw)}
+            />
+          )}
+          refreshControl={
+            <RefreshControl
+              refreshing={refreshingPosts}
+              onRefresh={async () => {
+                setRefreshingPosts(true);
+                await executePostSearch(trimmed, 1, false, postSort, true);
+                setRefreshingPosts(false);
+              }}
+              colors={[palette.accent]}
+              progressBackgroundColor={palette.surface}
+              tintColor={palette.accent}
+            />
+          }
+          onEndReachedThreshold={0.35}
+          onEndReached={() => {
+            if (postHasMore && !searchingPosts && !loadingMorePosts) {
+              executePostSearch(trimmed, postPage + 1, true, postSort, false);
+            }
+          }}
+          ListEmptyComponent={
+            searchingPosts ? (
+              <View
                 style={[
-                  styles.directCard,
-                  { backgroundColor: palette.accentSoft, borderColor: palette.accent },
+                  styles.statusCard,
+                  getCardShadow(palette, 'sm'),
+                  { backgroundColor: palette.card, borderColor: palette.glassBorder },
                 ]}
               >
-                <Ionicons name="document-text-outline" size={18} color={palette.accent} />
-                <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.directText, { color: palette.accent }]}>
-                  直达帖子 #{directTid}
-                </Text>
-                <Ionicons name="chevron-forward" size={16} color={palette.accent} />
-              </Pressable>
-            ) : (
-              <Pressable
-                onPress={() => openBar(trimmed.replace(/吧$/, ''))}
-                style={[
-                  styles.directCard,
-                  { backgroundColor: palette.accentSoft, borderColor: palette.accent },
-                ]}
-              >
-                <Ionicons name="enter-outline" size={18} color={palette.accent} />
-                <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.directText, { color: palette.accent }]}>
-                  直接进入「{trimmed.replace(/吧$/, '')}吧」
-                </Text>
-                <Ionicons name="chevron-forward" size={16} color={palette.accent} />
-              </Pressable>
-            )}
-
-            {searching ? (
-              <View style={styles.loadingRow}>
                 <ActivityIndicator size="small" color={palette.accent} />
-                <Text style={{ color: palette.textSecondary, fontSize: 13 }}>正在搜索贴吧…</Text>
+                <Text
+                  {...ANDROID_SAFE_TEXT_PROPS}
+                  style={{ color: palette.textSecondary, fontSize: 13.5 }}
+                >
+                  正在全站搜索「{trimmed}」的帖子…
+                </Text>
               </View>
+            ) : postError ? (
+              <Pressable
+                onPress={() => executePostSearch(trimmed, 1, false, postSort, false)}
+                style={[
+                  styles.statusCard,
+                  getCardShadow(palette, 'sm'),
+                  { backgroundColor: palette.card, borderColor: palette.glassBorder },
+                ]}
+              >
+                <Ionicons name="alert-circle-outline" size={20} color={palette.accent} />
+                <Text
+                  {...ANDROID_SAFE_TEXT_PROPS}
+                  style={{ color: palette.textSecondary, fontSize: 13, textAlign: 'center' }}
+                >
+                  {postError}（点击重试）
+                </Text>
+              </Pressable>
             ) : (
-              searchResults.map((bar, idx) => (
+              <View
+                style={[
+                  styles.statusCard,
+                  getCardShadow(palette, 'sm'),
+                  { backgroundColor: palette.card, borderColor: palette.glassBorder },
+                ]}
+              >
+                <Ionicons name="search-outline" size={22} color={palette.textMuted} />
+                <Text
+                  {...ANDROID_SAFE_TEXT_PROPS}
+                  style={{ color: palette.textSecondary, fontSize: 13.5 }}
+                >
+                  没有搜到与「{trimmed}」相关的纯图文帖子
+                </Text>
+              </View>
+            )
+          }
+          ListFooterComponent={
+            loadingMorePosts ? (
+              <View style={styles.footerLoading}>
+                <ActivityIndicator size="small" color={palette.accent} />
+                <Text style={{ color: palette.textMuted, fontSize: 12 }}>正在加载更多结果…</Text>
+              </View>
+            ) : visiblePostResults.length > 0 && !postHasMore ? (
+              <View style={styles.footerEnd}>
+                <Text style={{ color: palette.textMuted, fontSize: 11.5 }}>— 已展示全部相关帖子 —</Text>
+              </View>
+            ) : undefined
+          }
+        />
+      ) : (
+        /* Bar Search Tab OR Default Directory Mode */
+        <ScrollView
+          contentContainerStyle={styles.scrollContent}
+          keyboardShouldPersistTaps="handled"
+          showsVerticalScrollIndicator={false}
+          onScroll={handleTabBarScroll}
+          scrollEventThrottle={16}
+          refreshControl={
+            !trimmed ? (
+              <RefreshControl
+                refreshing={refreshing}
+                onRefresh={async () => {
+                  setRefreshing(true);
+                  await refreshFollowedBars();
+                  setRefreshing(false);
+                }}
+                colors={[palette.accent]}
+                progressBackgroundColor={palette.surface}
+                tintColor={palette.accent}
+              />
+            ) : undefined
+          }
+        >
+          {trimmed ? (
+            <View style={styles.section}>
+              {renderDirectBarCard()}
+
+              {searchingBars ? (
+                <View
+                  style={[
+                    styles.statusCardNoMargin,
+                    getCardShadow(palette, 'sm'),
+                    { backgroundColor: palette.card, borderColor: palette.glassBorder },
+                  ]}
+                >
+                  <ActivityIndicator size="small" color={palette.accent} />
+                  <Text style={{ color: palette.textSecondary, fontSize: 13 }}>正在搜索匹配贴吧…</Text>
+                </View>
+              ) : searchResults.length > 0 ? (
+                searchResults.map((bar, idx) => (
+                  <Pressable
+                    key={`${bar.name}_${idx}`}
+                    onPress={() => openBar(bar.name)}
+                    style={({ pressed }) => [
+                      styles.barRow,
+                      getCardShadow(palette, 'sm'),
+                      {
+                        backgroundColor: pressed ? palette.surfaceAlt : palette.card,
+                        borderColor: palette.glassBorder,
+                      },
+                    ]}
+                  >
+                    {bar.avatar ? (
+                      <ExpoImage source={{ uri: bar.avatar }} style={styles.barRowAvatar} contentFit="cover" />
+                    ) : (
+                      <View style={[styles.barRowAvatarFallback, { backgroundColor: palette.accentSoft }]}>
+                        <Ionicons name="snow" size={18} color={palette.accent} />
+                      </View>
+                    )}
+                    <View style={styles.barRowText}>
+                      <Text
+                        {...ANDROID_SAFE_TEXT_PROPS}
+                        style={[styles.barRowName, { color: palette.text }]}
+                        numberOfLines={1}
+                      >
+                        {bar.name}吧
+                      </Text>
+                      <Text
+                        {...ANDROID_SAFE_TEXT_PROPS}
+                        style={[styles.barRowSub, { color: palette.textMuted }]}
+                        numberOfLines={1}
+                      >
+                        {bar.slogan || (bar.memberNum ? `${formatCount(bar.memberNum)} 关注` : '点击进入看帖')}
+                      </Text>
+                    </View>
+                    <Ionicons name="chevron-forward" size={16} color={palette.textMuted} />
+                  </Pressable>
+                ))
+              ) : (
                 <Pressable
-                  key={`${bar.name}_${idx}`}
-                  onPress={() => openBar(bar.name)}
+                  onPress={() => setSearchTab('posts')}
                   style={({ pressed }) => [
-                    styles.barRow,
+                    styles.statusCardNoMargin,
                     getCardShadow(palette, 'sm'),
                     {
                       backgroundColor: pressed ? palette.surfaceAlt : palette.card,
@@ -288,30 +845,79 @@ export default function BarsDirectoryScreen() {
                     },
                   ]}
                 >
-                  {bar.avatar ? (
-                    <ExpoImage source={{ uri: bar.avatar }} style={styles.barRowAvatar} contentFit="cover" />
-                  ) : (
-                    <View style={[styles.barRowAvatarFallback, { backgroundColor: palette.accentSoft }]}>
-                      <Ionicons name="snow" size={18} color={palette.accent} />
-                    </View>
-                  )}
-                  <View style={styles.barRowText}>
-                    <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.barRowName, { color: palette.text }]} numberOfLines={1}>
-                      {bar.name}吧
-                    </Text>
-                    <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.barRowSub, { color: palette.textMuted }]} numberOfLines={1}>
-                      {bar.slogan || (bar.memberNum ? `${formatCount(bar.memberNum)} 关注` : '点击进入看帖')}
-                    </Text>
-                  </View>
-                  <Ionicons name="chevron-forward" size={16} color={palette.textMuted} />
+                  <Ionicons name="newspaper-outline" size={18} color={palette.accent} />
+                  <Text
+                    {...ANDROID_SAFE_TEXT_PROPS}
+                    style={{ color: palette.textSecondary, fontSize: 13 }}
+                  >
+                    没有找到同名贴吧，去查看全站「
+                    <Text style={{ color: palette.accent, fontWeight: '700' }}>{trimmed}</Text>
+                    」相关帖子 &gt;
+                  </Text>
                 </Pressable>
-              ))
-            )}
-          </View>
-        ) : (
-          <>
-            {/* Recently Visited Bars */}
-            {visitedBars.length > 0 ? (
+              )}
+            </View>
+          ) : (
+            <>
+              {/* Recently Visited Bars */}
+              {visitedBars.length > 0 ? (
+                <View style={styles.section}>
+                  <View
+                    style={[
+                      styles.sectionHeaderGlass,
+                      { backgroundColor: palette.glassBg, borderColor: palette.glassBorder },
+                    ]}
+                  >
+                    <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.sectionTitle, { color: palette.text }]}>
+                      最近常逛
+                    </Text>
+                    <Pressable onPress={() => clearVisitedBars()} hitSlop={8}>
+                      <Text style={[styles.clearText, { color: palette.textMuted }]}>清空</Text>
+                    </Pressable>
+                  </View>
+
+                  <View style={styles.tileGrid}>
+                    {visitedBars.slice(0, 8).map((bar) => (
+                      <View key={`vis_${bar.name}`} style={styles.tileSlot}>
+                        <Pressable
+                          onPress={() => openBar(bar.name)}
+                          style={({ pressed }) => [
+                            styles.tileCard,
+                            getCardShadow(palette, 'sm'),
+                            {
+                              backgroundColor: pressed ? palette.surfaceAlt : palette.card,
+                              borderColor: palette.glassBorder,
+                            },
+                          ]}
+                        >
+                          <View
+                            pointerEvents="none"
+                            style={[styles.tileSheen, { backgroundColor: palette.glassSheen }]}
+                          />
+                          {bar.avatar ? (
+                            <ExpoImage source={{ uri: bar.avatar }} style={styles.tileAvatar} contentFit="cover" />
+                          ) : (
+                            <View style={[styles.tileAvatarFallback, { backgroundColor: palette.accentSoft }]}>
+                              <Text style={{ color: palette.accent, fontWeight: '700', fontSize: 15 }}>
+                                {bar.name.slice(0, 1)}
+                              </Text>
+                            </View>
+                          )}
+                          <Text
+                            {...ANDROID_SAFE_TEXT_PROPS}
+                            style={[styles.tileName, { color: palette.text }]}
+                            numberOfLines={2}
+                          >
+                            {bar.name}
+                          </Text>
+                        </Pressable>
+                      </View>
+                    ))}
+                  </View>
+                </View>
+              ) : null}
+
+              {/* Followed Bars (Logged-in) */}
               <View style={styles.section}>
                 <View
                   style={[
@@ -319,117 +925,122 @@ export default function BarsDirectoryScreen() {
                     { backgroundColor: palette.glassBg, borderColor: palette.glassBorder },
                   ]}
                 >
-                  <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.sectionTitle, { color: palette.text }]}>
-                    最近常逛
-                  </Text>
-                  <Pressable onPress={() => clearVisitedBars()} hitSlop={8}>
-                    <Text style={[styles.clearText, { color: palette.textMuted }]}>清空</Text>
-                  </Pressable>
-                </View>
-
-                <View style={styles.tileGrid}>
-                  {visitedBars.slice(0, 8).map((bar) => (
-                    <View key={`vis_${bar.name}`} style={styles.tileSlot}>
-                      <Pressable
-                        onPress={() => openBar(bar.name)}
-                        style={({ pressed }) => [
-                          styles.tileCard,
-                          getCardShadow(palette, 'sm'),
-                          {
-                            backgroundColor: pressed ? palette.surfaceAlt : palette.card,
-                            borderColor: palette.glassBorder,
-                          },
-                        ]}
-                      >
-                        <View
-                          pointerEvents="none"
-                          style={[styles.tileSheen, { backgroundColor: palette.glassSheen }]}
-                        />
-                        {bar.avatar ? (
-                          <ExpoImage source={{ uri: bar.avatar }} style={styles.tileAvatar} contentFit="cover" />
-                        ) : (
-                          <View style={[styles.tileAvatarFallback, { backgroundColor: palette.accentSoft }]}>
-                            <Text style={{ color: palette.accent, fontWeight: '700', fontSize: 15 }}>
-                              {bar.name.slice(0, 1)}
-                            </Text>
-                          </View>
-                        )}
-                        <Text
-                          {...ANDROID_SAFE_TEXT_PROPS}
-                          style={[styles.tileName, { color: palette.text }]}
-                          numberOfLines={2}
-                        >
-                          {bar.name}
-                        </Text>
-                      </Pressable>
-                    </View>
-                  ))}
-                </View>
-              </View>
-            ) : null}
-
-            {/* Followed Bars (Logged-in) */}
-            <View style={styles.section}>
-              <View
-                style={[
-                  styles.sectionHeaderGlass,
-                  { backgroundColor: palette.glassBg, borderColor: palette.glassBorder },
-                ]}
-              >
-                <View style={styles.sectionTitleRow}>
-                  <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.sectionTitle, { color: palette.text }]}>
-                    我关注的吧
-                  </Text>
-                  {followedBars.length > 0 ? (
-                    <View style={[styles.countPill, { backgroundColor: palette.accentSoft }]}>
-                      <Text style={[styles.countPillText, { color: palette.accent }]}>
-                        {followedBars.length}
-                      </Text>
-                    </View>
-                  ) : null}
-                </View>
-                {session ? (
-                  <Pressable onPress={handleSignAll} disabled={signingAll} hitSlop={8}>
-                    <Text style={[styles.actionLink, { color: palette.accent }]}>
-                      {signingAll ? '签到中…' : signedToday ? '今日已全签' : '一键签到'}
+                  <View style={styles.sectionTitleRow}>
+                    <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.sectionTitle, { color: palette.text }]}>
+                      我关注的吧
                     </Text>
+                    {followedBars.length > 0 ? (
+                      <View style={[styles.countPill, { backgroundColor: palette.accentSoft }]}>
+                        <Text style={[styles.countPillText, { color: palette.accent }]}>
+                          {followedBars.length}
+                        </Text>
+                      </View>
+                    ) : null}
+                  </View>
+                  {session ? (
+                    <Pressable onPress={handleSignAll} disabled={signingAll} hitSlop={8}>
+                      <Text style={[styles.actionLink, { color: palette.accent }]}>
+                        {signingAll ? '签到中…' : signedToday ? '今日已全签' : '一键签到'}
+                      </Text>
+                    </Pressable>
+                  ) : (
+                    <Pressable onPress={() => router.push('/login')} hitSlop={8}>
+                      <Text style={[styles.actionLink, { color: palette.accent }]}>登录同步</Text>
+                    </Pressable>
+                  )}
+                </View>
+
+                {!session ? (
+                  <Pressable
+                    onPress={() => router.push('/login')}
+                    style={[
+                      styles.loginBanner,
+                      getCardShadow(palette, 'sm'),
+                      { backgroundColor: palette.card, borderColor: palette.glassBorder },
+                    ]}
+                  >
+                    <Ionicons name="cloud-done-outline" size={20} color={palette.accent} />
+                    <Text
+                      {...ANDROID_SAFE_TEXT_PROPS}
+                      style={[styles.loginBannerText, { color: palette.textSecondary }]}
+                    >
+                      登录百度贴吧账号，同步关注的吧并开启每日一键自动签到
+                    </Text>
+                    <Ionicons name="chevron-forward" size={16} color={palette.textMuted} />
                   </Pressable>
+                ) : followedBars.length === 0 ? (
+                  <View style={[styles.emptyBox, { backgroundColor: palette.card, borderColor: palette.glassBorder }]}>
+                    <Text style={{ color: palette.textMuted, fontSize: 13 }}>
+                      下拉刷新同步你的关注贴吧列表
+                    </Text>
+                  </View>
                 ) : (
-                  <Pressable onPress={() => router.push('/login')} hitSlop={8}>
-                    <Text style={[styles.actionLink, { color: palette.accent }]}>登录同步</Text>
-                  </Pressable>
+                  <View style={styles.tileGrid}>
+                    {followedBars.map((bar) => (
+                      <View key={`fol_${bar.name}`} style={styles.tileSlot}>
+                        <Pressable
+                          onPress={() => openBar(bar.name)}
+                          style={({ pressed }) => [
+                            styles.tileCard,
+                            getCardShadow(palette, 'sm'),
+                            {
+                              backgroundColor: pressed ? palette.surfaceAlt : palette.card,
+                              borderColor: palette.glassBorder,
+                            },
+                          ]}
+                        >
+                          <View
+                            pointerEvents="none"
+                            style={[styles.tileSheen, { backgroundColor: palette.glassSheen }]}
+                          />
+                          {bar.avatar ? (
+                            <ExpoImage source={{ uri: bar.avatar }} style={styles.tileAvatar} contentFit="cover" />
+                          ) : (
+                            <View style={[styles.tileAvatarFallback, { backgroundColor: palette.accentSoft }]}>
+                              <Text style={{ color: palette.accent, fontWeight: '700', fontSize: 15 }}>
+                                {bar.name.slice(0, 1)}
+                              </Text>
+                            </View>
+                          )}
+                          <Text
+                            {...ANDROID_SAFE_TEXT_PROPS}
+                            style={[styles.tileName, { color: palette.text }]}
+                            numberOfLines={2}
+                          >
+                            {bar.name}
+                          </Text>
+                          {bar.levelId ? (
+                            <Text style={[styles.tileLv, { color: palette.accent }]}>
+                              Lv.{bar.levelId}
+                            </Text>
+                          ) : null}
+                        </Pressable>
+                      </View>
+                    ))}
+                  </View>
                 )}
               </View>
 
-              {!session ? (
-                <Pressable
-                  onPress={() => router.push('/login')}
-                  style={[
-                    styles.loginBanner,
-                    getCardShadow(palette, 'sm'),
-                    { backgroundColor: palette.card, borderColor: palette.glassBorder },
-                  ]}
-                >
-                  <Ionicons name="cloud-done-outline" size={20} color={palette.accent} />
-                  <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.loginBannerText, { color: palette.textSecondary }]}>
-                    登录百度贴吧账号，同步关注的吧并开启每日一键自动签到
-                  </Text>
-                  <Ionicons name="chevron-forward" size={16} color={palette.textMuted} />
-                </Pressable>
-              ) : followedBars.length === 0 ? (
-                <View style={[styles.emptyBox, { backgroundColor: palette.card, borderColor: palette.glassBorder }]}>
-                  <Text style={{ color: palette.textMuted, fontSize: 13 }}>
-                    下拉刷新同步你的关注贴吧列表
-                  </Text>
-                </View>
-              ) : (
-                <View style={styles.tileGrid}>
-                  {followedBars.map((bar) => (
-                    <View key={`fol_${bar.name}`} style={styles.tileSlot}>
+              {/* Popular Preset Bars */}
+              {POPULAR_BAR_GROUPS.map((group) => (
+                <View key={group.id} style={styles.section}>
+                  <View
+                    style={[
+                      styles.sectionHeaderGlass,
+                      { backgroundColor: palette.glassBg, borderColor: palette.glassBorder },
+                    ]}
+                  >
+                    <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.sectionTitle, { color: palette.text }]}>
+                      {group.title}
+                    </Text>
+                  </View>
+                  <View style={styles.chipWrap}>
+                    {group.bars.map((b) => (
                       <Pressable
-                        onPress={() => openBar(bar.name)}
+                        key={b.name}
+                        onPress={() => openBar(b.name)}
                         style={({ pressed }) => [
-                          styles.tileCard,
+                          styles.presetCard,
                           getCardShadow(palette, 'sm'),
                           {
                             backgroundColor: pressed ? palette.surfaceAlt : palette.card,
@@ -437,79 +1048,29 @@ export default function BarsDirectoryScreen() {
                           },
                         ]}
                       >
-                        <View
-                          pointerEvents="none"
-                          style={[styles.tileSheen, { backgroundColor: palette.glassSheen }]}
-                        />
-                        {bar.avatar ? (
-                          <ExpoImage source={{ uri: bar.avatar }} style={styles.tileAvatar} contentFit="cover" />
-                        ) : (
-                          <View style={[styles.tileAvatarFallback, { backgroundColor: palette.accentSoft }]}>
-                            <Text style={{ color: palette.accent, fontWeight: '700', fontSize: 15 }}>
-                              {bar.name.slice(0, 1)}
-                            </Text>
-                          </View>
-                        )}
                         <Text
                           {...ANDROID_SAFE_TEXT_PROPS}
-                          style={[styles.tileName, { color: palette.text }]}
-                          numberOfLines={2}
+                          style={[styles.presetName, { color: palette.text }]}
+                          numberOfLines={1}
                         >
-                          {bar.name}
+                          {b.name}吧
                         </Text>
-                        {bar.levelId ? (
-                          <Text style={[styles.tileLv, { color: palette.accent }]}>
-                            Lv.{bar.levelId}
-                          </Text>
-                        ) : null}
+                        <Text
+                          {...ANDROID_SAFE_TEXT_PROPS}
+                          style={[styles.presetDesc, { color: palette.textMuted }]}
+                          numberOfLines={1}
+                        >
+                          {b.desc}
+                        </Text>
                       </Pressable>
-                    </View>
-                  ))}
+                    ))}
+                  </View>
                 </View>
-              )}
-            </View>
-
-            {/* Popular Preset Bars */}
-            {POPULAR_BAR_GROUPS.map((group) => (
-              <View key={group.id} style={styles.section}>
-                <View
-                  style={[
-                    styles.sectionHeaderGlass,
-                    { backgroundColor: palette.glassBg, borderColor: palette.glassBorder },
-                  ]}
-                >
-                  <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.sectionTitle, { color: palette.text }]}>
-                    {group.title}
-                  </Text>
-                </View>
-                <View style={styles.chipWrap}>
-                  {group.bars.map((b) => (
-                    <Pressable
-                      key={b.name}
-                      onPress={() => openBar(b.name)}
-                      style={({ pressed }) => [
-                        styles.presetCard,
-                        getCardShadow(palette, 'sm'),
-                        {
-                          backgroundColor: pressed ? palette.surfaceAlt : palette.card,
-                          borderColor: palette.glassBorder,
-                        },
-                      ]}
-                    >
-                      <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.presetName, { color: palette.text }]} numberOfLines={1}>
-                        {b.name}吧
-                      </Text>
-                      <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.presetDesc, { color: palette.textMuted }]} numberOfLines={1}>
-                        {b.desc}
-                      </Text>
-                    </Pressable>
-                  ))}
-                </View>
-              </View>
-            ))}
-          </>
-        )}
-      </ScrollView>
+              ))}
+            </>
+          )}
+        </ScrollView>
+      )}
     </View>
   );
 }
@@ -571,6 +1132,52 @@ const styles = StyleSheet.create({
     fontSize: 12,
     fontWeight: '700',
   },
+  searchToolbar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 12,
+    paddingBottom: 9,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    gap: 8,
+  },
+  modeSwitchTrack: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    borderRadius: 15,
+    padding: 3,
+    gap: 2,
+  },
+  modeSwitchBtn: {
+    paddingHorizontal: 12,
+    paddingVertical: 5,
+    borderRadius: 12,
+  },
+  modeSwitchBtnActive: {
+    shadowColor: '#000',
+    shadowOpacity: 0.08,
+    shadowRadius: 4,
+    shadowOffset: { width: 0, height: 1 },
+  },
+  modeSwitchText: {
+    fontSize: 12.5,
+    fontWeight: '700',
+  },
+  sortRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  sortChip: {
+    paddingHorizontal: 10,
+    paddingVertical: 4.5,
+    borderRadius: 12,
+    borderWidth: 1,
+  },
+  sortChipText: {
+    fontSize: 11.5,
+    fontWeight: '700',
+  },
   progressBar: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -588,6 +1195,123 @@ const styles = StyleSheet.create({
     paddingTop: 12,
     paddingBottom: 98,
     gap: 14,
+  },
+  postListContent: {
+    paddingTop: 10,
+    paddingBottom: 98,
+  },
+  postsHeaderWrap: {
+    paddingHorizontal: 12,
+    marginBottom: 5,
+  },
+  matchedBarsBox: {
+    borderRadius: 17,
+    borderWidth: 1,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+  },
+  matchedBarsHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: 4,
+  },
+  matchedBarsTitleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+  },
+  matchedBarsTitle: {
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  matchedBarsMore: {
+    fontSize: 11.5,
+    fontWeight: '700',
+  },
+  matchedBarItem: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    paddingVertical: 7,
+  },
+  matchedBarAvatar: {
+    width: 34,
+    height: 34,
+    borderRadius: 10,
+  },
+  matchedBarAvatarFallback: {
+    width: 34,
+    height: 34,
+    borderRadius: 10,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  matchedBarName: {
+    fontSize: 13.5,
+    fontWeight: '700',
+  },
+  enterMiniPill: {
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    borderRadius: 11,
+  },
+  enterMiniText: {
+    fontSize: 11.5,
+    fontWeight: '700',
+  },
+  compactDirectBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+    borderRadius: 15,
+    borderWidth: 1,
+  },
+  compactDirectIcon: {
+    width: 24,
+    height: 24,
+    borderRadius: 8,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  compactDirectText: {
+    flex: 1,
+    fontSize: 12.5,
+  },
+  statusCard: {
+    marginHorizontal: 12,
+    marginTop: 8,
+    paddingHorizontal: 16,
+    paddingVertical: 22,
+    borderRadius: 18,
+    borderWidth: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 9,
+  },
+  statusCardNoMargin: {
+    paddingHorizontal: 16,
+    paddingVertical: 18,
+    borderRadius: 16,
+    borderWidth: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+  },
+  footerLoading: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+    paddingVertical: 16,
+  },
+  footerEnd: {
+    alignItems: 'center',
+    paddingVertical: 14,
   },
   section: {
     gap: 8,
@@ -723,23 +1447,29 @@ const styles = StyleSheet.create({
   directCard: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 8,
-    paddingHorizontal: 14,
-    paddingVertical: 12,
-    borderRadius: 14,
+    gap: 11,
+    paddingHorizontal: 13,
+    paddingVertical: 11,
+    borderRadius: 16,
     borderWidth: 1,
   },
-  directText: {
+  directIconWrap: {
+    width: 36,
+    height: 36,
+    borderRadius: 11,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  directTextCol: {
     flex: 1,
+    gap: 2,
+  },
+  directTitle: {
     fontSize: 14,
     fontWeight: '700',
   },
-  loadingRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 8,
-    paddingVertical: 20,
+  directSub: {
+    fontSize: 11.5,
   },
   barRow: {
     flexDirection: 'row',

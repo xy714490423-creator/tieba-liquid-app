@@ -71,18 +71,19 @@ export default function BarDetailScreen() {
 
       try {
         if (word.trim()) {
-          const list = await tiebaApi.searchThreadsInBar({
+          const res = await tiebaApi.searchThreads({
             kw,
             word: word.trim(),
             page: targetPage,
+            sort: 'relevance',
             session,
           });
           setPage(targetPage);
-          setHasMore(list.length >= 10);
+          setHasMore(res.hasMore);
           setThreads((prev) => {
-            if (!append) return list;
+            if (!append) return res.threads;
             const seen = new Set(prev.map((x) => x.tid));
-            return [...prev, ...list.filter((x) => !seen.has(x.tid))];
+            return [...prev, ...res.threads.filter((x) => !seen.has(x.tid))];
           });
         } else {
           const res = await tiebaApi.fetchBarThreads({

@@ -370,7 +370,12 @@ export default function RecommendFeedScreen() {
           </View>
 
           <Pressable
-            onPress={() => router.push('/(tabs)/bars')}
+            onPress={() =>
+              router.push({
+                pathname: '/(tabs)/bars',
+                params: { focusSearch: String(Date.now()) },
+              })
+            }
             style={[
               styles.quickSearchBtn,
               { backgroundColor: palette.glassBg, borderColor: palette.glassBorder },
