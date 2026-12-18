@@ -18,6 +18,7 @@ import {
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
+import { AiPolishBar } from '@/components/AiPolishBar';
 import { EmojiStickerPanel, type EmojiPanelTab } from '@/components/EmojiStickerPanel';
 import { GlacierBackdrop } from '@/components/GlacierBackdrop';
 import { ANDROID_SAFE_TEXT_PROPS } from '@/constants/textSafety';
@@ -445,6 +446,13 @@ export default function ComposeScreen() {
               </View>
             ) : null}
           </View>
+
+          <AiPolishBar
+            draft={content}
+            onApplyDraft={setContent}
+            threadTitle={threadTitle || title}
+            quotePreview={quotePreview}
+          />
 
           {statusText ? (
             <View style={styles.statusBanner}>

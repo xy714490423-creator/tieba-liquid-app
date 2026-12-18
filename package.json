@@ -1,6 +1,6 @@
 {
   "name": "tieba-liquid-app",
-  "version": "1.1.2",
+  "version": "1.2.0",
   "main": "expo-router/entry",
   "dependencies": {
     "@expo/ui": "~58.1.0",
@@ -42,7 +42,7 @@
     "android": "expo start --android",
     "ios": "expo start --ios",
     "web": "expo start --web",
-    "test": "tsc -p tsconfig.test.json && node --test .test-dist/tests/tiebaParser.test.js",
+    "test": "tsc -p tsconfig.test.json && node --test .test-dist/tests/tiebaParser.test.js .test-dist/tests/aiAssistant.test.js",
     "typecheck": "tsc --noEmit",
     "build:apk": "npx eas-cli build -p android --profile preview"
   },

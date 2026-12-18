@@ -17,6 +17,8 @@
     "src/constants/tiebaTheme.ts",
     "src/constants/tiebaEmojis.ts",
     "src/constants/defaultBars.ts",
+    "src/constants/aiProviders.ts",
+    "src/services/aiAssistant.ts",
     "src/services/md5.ts",
     "src/services/tiebaHelpers.ts",
     "src/services/tiebaApi.ts",

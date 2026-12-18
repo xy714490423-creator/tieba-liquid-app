@@ -43,6 +43,7 @@ export function FloorActionSheetModal({
   onToggleSave,
   onReport,
   onBlockAuthor,
+  onAskAi,
 }: {
   target: FloorActionTarget | null;
   onClose: () => void;
@@ -54,6 +55,7 @@ export function FloorActionSheetModal({
   onToggleSave: () => Promise<void>;
   onReport: (target: FloorActionTarget) => void;
   onBlockAuthor: (target: FloorActionTarget) => void;
+  onAskAi?: (target: FloorActionTarget) => void;
 }) {
   const insets = useSafeAreaInsets();
   const { palette } = useApp();
@@ -165,8 +167,24 @@ export function FloorActionSheetModal({
         },
       ];
 
+  const askAiAction: ActionItem[] = onAskAi
+    ? [
+        {
+          key: 'ask_ai',
+          label: '问 AI',
+          icon: 'sparkles-outline',
+          color: palette.accent,
+          onPress: () => {
+            onClose();
+            onAskAi(target);
+          },
+        },
+      ]
+    : [];
+
   const row2: ActionItem[] = hasImage
     ? [
+        ...askAiAction,
         {
           key: 'fav',
           label: target.isSaved ? '已收藏' : '收藏',
@@ -197,7 +215,7 @@ export function FloorActionSheetModal({
             onBlockAuthor(target);
           },
         },
-        ...(hasText
+        ...(hasText && !onAskAi
           ? [
               {
                 key: 'copy',
@@ -213,6 +231,7 @@ export function FloorActionSheetModal({
           : []),
       ]
     : [
+        ...askAiAction,
         {
           key: 'report',
           label: '举报',

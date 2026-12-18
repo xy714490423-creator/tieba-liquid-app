@@ -32,6 +32,7 @@ import {
 } from '@/constants/tiebaTheme';
 import { useApp } from '@/context/AppContext';
 import { useTabBarScroll } from '@/context/TabBarContext';
+import { useAiConfig } from '@/services/aiStorage';
 import { getBjtDayKey } from '@/services/tiebaHelpers';
 import type { UpdateCheckResult } from '@/services/updater';
 
@@ -167,6 +168,7 @@ export default function ProfileScreen() {
 
   const [themeExpanded, setThemeExpanded] = useState(false);
   const [savedExpanded, setSavedExpanded] = useState(false);
+  const { config: aiConfig, runtime: aiRuntime } = useAiConfig();
 
   const signedToday = signSummary?.dayKey === getBjtDayKey();
   const displaySavedThreads = session ? cloudSavedThreads : savedThreads;
@@ -740,6 +742,52 @@ export default function ProfileScreen() {
           })}
         </View>
       </View>
+
+      {/* Universal Multi-Provider AI Assistant Settings Card */}
+      <Pressable
+        onPress={() => router.push('/ai-settings' as any)}
+        style={[
+          styles.card,
+          getCardShadow(palette, 'sm'),
+          { backgroundColor: palette.card, borderColor: palette.glassBorder },
+        ]}
+      >
+        <View style={styles.collapseHeader}>
+          <View style={styles.collapseLeft}>
+            <View style={[styles.iconBadge, { backgroundColor: palette.accentSoft }]}>
+              <Ionicons name="sparkles-outline" size={18} color={palette.accent} />
+            </View>
+            <View style={{ flex: 1 }}>
+              <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.sectionTitle, { color: palette.text }]}>
+                AI 助手设置
+              </Text>
+              <Text
+                {...ANDROID_SAFE_TEXT_PROPS}
+                numberOfLines={1}
+                style={[styles.rowSub, { color: palette.textMuted }]}
+              >
+                {!aiConfig.enabled
+                  ? '已关闭 · 点击重新启用'
+                  : aiRuntime.isConfigured
+                    ? `已就绪 · ${aiRuntime.shortLabel}`
+                    : '支持谷歌 / 火山方舟 / DeepSeek / OpenAI 自定义端口'}
+              </Text>
+            </View>
+          </View>
+          <View style={[styles.expandBadge, { backgroundColor: palette.surfaceAlt, borderColor: palette.glassBorder }]}>
+            <Text
+              style={{
+                fontSize: 11.5,
+                fontWeight: '700',
+                color: aiConfig.enabled && aiRuntime.isConfigured ? palette.accent : palette.textSecondary,
+              }}
+            >
+              {aiConfig.enabled && aiRuntime.isConfigured ? '已开启' : '配置'}
+            </Text>
+            <Ionicons name="chevron-forward" size={14} color={palette.textSecondary} />
+          </View>
+        </View>
+      </Pressable>
 
       {/* Keyword Filter — Navigates to Dedicated Full-Screen /keywords Manager */}
       <Pressable

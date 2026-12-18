@@ -1,6 +1,7 @@
 import { Ionicons } from '@expo/vector-icons';
 import { Image as ExpoImage } from 'expo-image';
 import * as ImagePicker from 'expo-image-picker';
+import { useRouter } from 'expo-router';
 import React, { useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
@@ -18,6 +19,7 @@ import {
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
+import { AiPolishBar } from '@/components/AiPolishBar';
 import { EmojiStickerPanel, type EmojiPanelTab } from '@/components/EmojiStickerPanel';
 import { ANDROID_SAFE_TEXT_PROPS } from '@/constants/textSafety';
 import { deleteLastEmojiOrChar } from '@/constants/tiebaEmojis';
@@ -69,6 +71,7 @@ export function ReplySheetModal({
   onOpenWebFallback: (draft: string) => void;
 }) {
   const insets = useSafeAreaInsets();
+  const router = useRouter();
   const { palette, session, favoriteStickers } = useApp();
   const inputRef = useRef<React.ComponentRef<typeof TextInput> | null>(null);
 
@@ -399,6 +402,18 @@ export function ReplySheetModal({
               style={[styles.input, { color: palette.text }]}
             />
           </View>
+
+          <AiPolishBar
+            compact
+            draft={content}
+            onApplyDraft={setContent}
+            threadTitle={threadTitle}
+            quotePreview={target.quotePreview}
+            onOpenSettingsOverride={() => {
+              onClose();
+              router.push('/ai-settings' as any);
+            }}
+          />
 
           {/* Official-style Action Toolbar: 🖼️ + 😊 + ❤️ + @ + 发表 */}
           <View style={styles.toolbarRow}>

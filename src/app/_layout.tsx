@@ -151,6 +151,7 @@ function RootNavigator() {
         <Stack.Screen name="keywords" options={{ title: '纯净关键词屏蔽' }} />
         <Stack.Screen name="web-view" options={{ title: '贴吧网页版' }} />
         <Stack.Screen name="login" options={{ title: '登录百度贴吧账号' }} />
+        <Stack.Screen name="ai-settings" options={{ title: 'AI 助手设置' }} />
       </Stack>
 
       {clipPrompt ? (

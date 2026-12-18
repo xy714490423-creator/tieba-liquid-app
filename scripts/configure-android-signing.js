@@ -32,3 +32,14 @@ if (!content.includes('signingConfig signingConfigs.release')) {
 
 fs.writeFileSync(gradlePath, content, 'utf8');
 console.log('Successfully configured release signing in android/app/build.gradle');
+
+// Allow local/LAN HTTP OpenAI-compatible ports (e.g. http://192.168.x.x:11434/v1) on Android 9+
+const manifestPath = path.join(process.cwd(), 'android', 'app', 'src', 'main', 'AndroidManifest.xml');
+if (fs.existsSync(manifestPath)) {
+  let manifest = fs.readFileSync(manifestPath, 'utf8');
+  if (!manifest.includes('android:usesCleartextTraffic=')) {
+    manifest = manifest.replace('<application ', '<application android:usesCleartextTraffic="true" ');
+    fs.writeFileSync(manifestPath, manifest, 'utf8');
+    console.log('Enabled android:usesCleartextTraffic="true" in AndroidManifest.xml');
+  }
+}

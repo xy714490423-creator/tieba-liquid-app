@@ -1,0 +1,417 @@
+export type AiProtocol = 'google' | 'anthropic' | 'openai';
+
+export type AiProviderId =
+  | 'google_ai_studio'
+  | 'openai_custom'
+  | 'openai'
+  | 'claude'
+  | 'deepseek'
+  | 'volcengine'
+  | 'moonshot'
+  | 'qwen'
+  | 'zhipu'
+  | 'siliconflow'
+  | 'openrouter'
+  | 'groq'
+  | 'minimax'
+  | 'ollama';
+
+export interface AiBillingRoute {
+  id: string;
+  label: string;
+  shortTag: string;
+  badge: string;
+  tone: 'safe' | 'warn';
+  baseUrl: string;
+  protocol: AiProtocol;
+  hint: string;
+  keyLabel?: string;
+}
+
+export interface AiProviderDefinition {
+  id: AiProviderId;
+  name: string;
+  shortName: string;
+  protocol: AiProtocol;
+  defaultBaseUrl: string;
+  keyLabel: string;
+  keyOptional?: boolean;
+  editableUrlByDefault?: boolean;
+  supportsVision: boolean;
+  models: string[];
+  modelPlaceholder?: string;
+  modelHint?: string;
+  defaultRouteId?: string;
+  routes?: AiBillingRoute[];
+}
+
+export interface AiSavedProfile {
+  id: string;
+  name: string;
+  providerId: AiProviderId;
+  routeId?: string;
+  model: string;
+  customUrl?: string;
+  builtIn?: boolean;
+}
+
+export const AI_PROVIDERS: AiProviderDefinition[] = [
+  {
+    id: 'google_ai_studio',
+    name: 'Google AI Studio',
+    shortName: 'Google',
+    protocol: 'google',
+    defaultBaseUrl: 'https://generativelanguage.googleapis.com',
+    keyLabel: 'Google AI Studio API 密钥',
+    supportsVision: true,
+    models: [
+      'gemini-4-hydrogen',
+      'gemini-3.6-flash',
+      'gemini-3.8-flash',
+      'gemini-3.5-flash-lite',
+    ],
+    modelHint: '免费层（未绑卡）不产生费用；若触发 429 限流可切换其它 Flash 模型。',
+  },
+  {
+    id: 'openai_custom',
+    name: '自定义（兼容 OpenAI · 端口/网址）',
+    shortName: '自定义API',
+    protocol: 'openai',
+    defaultBaseUrl: 'http://192.168.1.20:11434/v1',
+    keyLabel: '自定义 API 密钥（本地可留空）',
+    keyOptional: true,
+    editableUrlByDefault: true,
+    supportsVision: true,
+    models: ['gpt-4o-mini', 'qwen2.5:14b', 'deepseek-r1:8b', 'llama-3.3-70b'],
+    modelPlaceholder: '输入任意模型 ID，或点右侧「选择 / 拉取」',
+    modelHint: '支持任意 OpenAI 兼容地址或局域网端口（如 http://IP:端口/v1），末尾带不带 /v1 均自动兼容。',
+  },
+  {
+    id: 'volcengine',
+    name: '火山引擎（火山方舟 / 豆包）',
+    shortName: '火山方舟',
+    protocol: 'openai',
+    defaultBaseUrl: 'https://ark.cn-beijing.volces.com/api/plan/v3',
+    keyLabel: '火山方舟 API 密钥',
+    supportsVision: true,
+    models: [
+      'doubao-1-5-pro-32k',
+      'doubao-1-5-lite-32k',
+      'doubao-1-5-vision-pro-32k',
+    ],
+    modelPlaceholder: '填预置模型 ID 或控制台接入点 ep-xxxxxx',
+    modelHint: '火山方舟既支持预置模型 ID，也支持粘贴「在线推理」里的 ep- 开头推理接入点 ID。',
+    defaultRouteId: 'plan',
+    routes: [
+      {
+        id: 'plan',
+        label: '订阅套餐 · plan/v3',
+        shortTag: '订阅',
+        badge: '防误扣费',
+        tone: 'safe',
+        baseUrl: 'https://ark.cn-beijing.volces.com/api/plan/v3',
+        protocol: 'openai',
+        hint: '走订阅套餐额度（api/plan/v3）；已购套餐请勿填普通 v3，否则会产生额外按量费用。',
+        keyLabel: '火山方舟套餐 API 密钥',
+      },
+      {
+        id: 'coding',
+        label: 'Coding Plan · coding',
+        shortTag: 'Coding',
+        badge: '编程套餐',
+        tone: 'safe',
+        baseUrl: 'https://ark.cn-beijing.volces.com/api/coding/v3',
+        protocol: 'openai',
+        hint: 'Coding Plan 编程套餐专用端点，请搭配套餐内支持的模型与专属 Key 使用。',
+        keyLabel: '火山方舟 Coding Plan 密钥',
+      },
+      {
+        id: 'payg',
+        label: '按量直付 · v3',
+        shortTag: '按量',
+        badge: '余额扣费',
+        tone: 'warn',
+        baseUrl: 'https://ark.cn-beijing.volces.com/api/v3',
+        protocol: 'openai',
+        hint: '当前为标准按量付费端点（api/v3），直接扣除账户余额；已买订阅请切回 plan/v3。',
+        keyLabel: '火山方舟按量 API 密钥',
+      },
+    ],
+  },
+  {
+    id: 'deepseek',
+    name: 'DeepSeek',
+    shortName: 'DeepSeek',
+    protocol: 'openai',
+    defaultBaseUrl: 'https://api.deepseek.com/v1',
+    keyLabel: 'DeepSeek API 密钥',
+    supportsVision: false,
+    models: ['deepseek-chat', 'deepseek-reasoner'],
+  },
+  {
+    id: 'openai',
+    name: 'OpenAI 官方',
+    shortName: 'OpenAI',
+    protocol: 'openai',
+    defaultBaseUrl: 'https://api.openai.com/v1',
+    keyLabel: 'OpenAI API 密钥',
+    supportsVision: true,
+    models: ['gpt-4.1-mini', 'gpt-4.1', 'o4-mini', 'gpt-4o-mini'],
+  },
+  {
+    id: 'claude',
+    name: 'Anthropic Claude',
+    shortName: 'Claude',
+    protocol: 'anthropic',
+    defaultBaseUrl: 'https://api.anthropic.com',
+    keyLabel: 'Claude API 密钥',
+    supportsVision: true,
+    models: ['claude-sonnet-4-5', 'claude-haiku-4-5', 'claude-3-7-sonnet-latest'],
+  },
+  {
+    id: 'zhipu',
+    name: '智谱 AI (GLM)',
+    shortName: '智谱GLM',
+    protocol: 'openai',
+    defaultBaseUrl: 'https://open.bigmodel.cn/api/coding/paas/v4',
+    keyLabel: '智谱 API 密钥',
+    supportsVision: true,
+    models: ['glm-4-flash', 'glm-4-plus', 'glm-4.5', 'glm-4v-flash'],
+    defaultRouteId: 'coding',
+    routes: [
+      {
+        id: 'coding',
+        label: 'GLM Coding 套餐',
+        shortTag: '套餐',
+        badge: '扣套餐额度',
+        tone: 'safe',
+        baseUrl: 'https://open.bigmodel.cn/api/coding/paas/v4',
+        protocol: 'openai',
+        hint: '走 GLM Coding Plan 专属端点，避免误刷普通余额；与标准 API Key 隔离不互通。',
+        keyLabel: '智谱 Coding 套餐密钥',
+      },
+      {
+        id: 'payg',
+        label: '标准按量 / 资源包',
+        shortTag: '按量',
+        badge: '通用 API',
+        tone: 'warn',
+        baseUrl: 'https://open.bigmodel.cn/api/paas/v4',
+        protocol: 'openai',
+        hint: '智谱标准开放平台按量/资源包端点（api/paas/v4）。',
+        keyLabel: '智谱标准 API 密钥',
+      },
+    ],
+  },
+  {
+    id: 'qwen',
+    name: '通义千问 (阿里云百炼)',
+    shortName: '百炼Qwen',
+    protocol: 'openai',
+    defaultBaseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+    keyLabel: '百炼 / DashScope API 密钥',
+    supportsVision: true,
+    models: ['qwen-plus', 'qwen-turbo', 'qwen-max', 'qwen-vl-max'],
+    defaultRouteId: 'payg',
+    routes: [
+      {
+        id: 'payg',
+        label: '标准按量付费',
+        shortTag: '按量',
+        badge: '余额扣费',
+        tone: 'warn',
+        baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+        protocol: 'openai',
+        hint: '百炼标准按量/资源包端点，使用常规百炼 API Key。',
+        keyLabel: '百炼标准 API 密钥',
+      },
+      {
+        id: 'coding',
+        label: '百炼 Coding Plan',
+        shortTag: 'Coding',
+        badge: 'sk-sp- 专属 Key',
+        tone: 'safe',
+        baseUrl: 'https://coding.dashscope.aliyuncs.com/v1',
+        protocol: 'openai',
+        hint: '与按量 Key 不互通，须配 sk-sp- 开头专属 Key；官方条款仅限交互式工具用途。',
+        keyLabel: '百炼 Coding Plan 密钥 (sk-sp-)',
+      },
+    ],
+  },
+  {
+    id: 'moonshot',
+    name: 'Moonshot AI (Kimi)',
+    shortName: 'Kimi',
+    protocol: 'openai',
+    defaultBaseUrl: 'https://api.moonshot.cn/v1',
+    keyLabel: 'Moonshot / Kimi API 密钥',
+    supportsVision: false,
+    models: ['kimi-k2', 'moonshot-v1-32k', 'k3.1-pro'],
+    defaultRouteId: 'payg',
+    routes: [
+      {
+        id: 'payg',
+        label: '标准按量 · moonshot.cn',
+        shortTag: '按量',
+        badge: '通用按量',
+        tone: 'warn',
+        baseUrl: 'https://api.moonshot.cn/v1',
+        protocol: 'openai',
+        hint: '开放平台标准按量计费端点（platform.moonshot.cn）。',
+        keyLabel: 'Moonshot 开放平台密钥',
+      },
+      {
+        id: 'kimi_code',
+        label: 'Kimi Code 会员通道',
+        shortTag: 'Code',
+        badge: 'Claude 协议',
+        tone: 'safe',
+        baseUrl: 'https://api.kimi.com/coding/',
+        protocol: 'anthropic',
+        hint: '走 api.kimi.com/coding/（自动切换 Claude 协议）；需 Kimi Code 专属 Key，仅建议交互用途。',
+        keyLabel: 'Kimi Code 专属密钥',
+      },
+    ],
+  },
+  {
+    id: 'minimax',
+    name: 'MiniMax (海螺)',
+    shortName: 'MiniMax',
+    protocol: 'openai',
+    defaultBaseUrl: 'https://api.minimaxi.com/v1',
+    keyLabel: 'MiniMax API 密钥',
+    supportsVision: false,
+    models: ['MiniMax-M4', 'MiniMax-Text-01', 'abab6.5s-chat'],
+    defaultRouteId: 'cn_token_plan',
+    routes: [
+      {
+        id: 'cn_token_plan',
+        label: '国内版 / Token Plan',
+        shortTag: '国内版',
+        badge: 'minimaxi.com',
+        tone: 'safe',
+        baseUrl: 'https://api.minimaxi.com/v1',
+        protocol: 'openai',
+        hint: '国内账号及 Token Plan 请用 minimaxi.com（带 i），否则鉴权会报错 401。',
+        keyLabel: 'MiniMax 国内版密钥',
+      },
+      {
+        id: 'intl',
+        label: '国际版 / Global',
+        shortTag: '国际版',
+        badge: 'minimax.io',
+        tone: 'warn',
+        baseUrl: 'https://api.minimax.io/v1',
+        protocol: 'openai',
+        hint: '海外站 minimax.io 账号与 Key 专用，与国内版账号不互通。',
+        keyLabel: 'MiniMax 国际版密钥',
+      },
+    ],
+  },
+  {
+    id: 'siliconflow',
+    name: '硅基流动 (SiliconFlow)',
+    shortName: '硅基流动',
+    protocol: 'openai',
+    defaultBaseUrl: 'https://api.siliconflow.cn/v1',
+    keyLabel: 'SiliconFlow API 密钥',
+    supportsVision: true,
+    models: [
+      'deepseek-ai/DeepSeek-V3',
+      'Qwen/Qwen2.5-7B-Instruct',
+      'Qwen/Qwen2.5-VL-72B-Instruct',
+    ],
+  },
+  {
+    id: 'openrouter',
+    name: 'OpenRouter',
+    shortName: 'OpenRouter',
+    protocol: 'openai',
+    defaultBaseUrl: 'https://openrouter.ai/api/v1',
+    keyLabel: 'OpenRouter API 密钥',
+    supportsVision: true,
+    models: [
+      'google/gemini-2.5-flash',
+      'anthropic/claude-sonnet-4',
+      'openai/gpt-4.1-mini',
+    ],
+  },
+  {
+    id: 'groq',
+    name: 'Groq',
+    shortName: 'Groq',
+    protocol: 'openai',
+    defaultBaseUrl: 'https://api.groq.com/openai/v1',
+    keyLabel: 'Groq API 密钥',
+    supportsVision: false,
+    models: ['llama-3.3-70b-versatile', 'qwen-qwq-32b'],
+  },
+  {
+    id: 'ollama',
+    name: '本地 Ollama（端口 11434）',
+    shortName: 'Ollama',
+    protocol: 'openai',
+    defaultBaseUrl: 'http://127.0.0.1:11434/v1',
+    keyLabel: 'API 密钥（Ollama 默认可留空）',
+    keyOptional: true,
+    editableUrlByDefault: true,
+    supportsVision: true,
+    models: ['qwen2.5:7b', 'gemma3:12b', 'deepseek-r1:8b'],
+    modelHint: '手机连电脑局域网 Ollama 时，请把 127.0.0.1 改为电脑局域网 IP（如 http://192.168.x.x:11434/v1）。',
+  },
+];
+
+export const DEFAULT_AI_PROFILES: AiSavedProfile[] = [
+  {
+    id: 'builtin_google',
+    name: '谷歌官KEY',
+    providerId: 'google_ai_studio',
+    model: 'gemini-4-hydrogen',
+    builtIn: true,
+  },
+  {
+    id: 'builtin_volcengine',
+    name: '火山方舟',
+    providerId: 'volcengine',
+    routeId: 'plan',
+    model: 'doubao-1-5-pro-32k',
+    builtIn: true,
+  },
+  {
+    id: 'builtin_deepseek',
+    name: 'DeepSeek',
+    providerId: 'deepseek',
+    model: 'deepseek-chat',
+    builtIn: true,
+  },
+  {
+    id: 'builtin_custom',
+    name: '自定义/本地',
+    providerId: 'openai_custom',
+    model: 'gpt-4o-mini',
+    builtIn: true,
+  },
+];
+
+export function getProviderById(id: string | undefined): AiProviderDefinition {
+  return AI_PROVIDERS.find((p) => p.id === id) || AI_PROVIDERS[0];
+}
+
+export function getActiveRoute(
+  provider: AiProviderDefinition,
+  selectedRouteId?: string
+): AiBillingRoute | null {
+  if (!provider.routes || provider.routes.length === 0) return null;
+  const targetId = selectedRouteId || provider.defaultRouteId;
+  return provider.routes.find((r) => r.id === targetId) || provider.routes[0];
+}
+
+export function makeSlotKey(providerId: AiProviderId, routeId?: string | null): string {
+  return routeId ? `${providerId}::${routeId}` : providerId;
+}
+
+export function getProtocolLabel(protocol: AiProtocol): string {
+  if (protocol === 'google') return 'Google 原生';
+  if (protocol === 'anthropic') return 'Claude 原生';
+  return 'OpenAI 兼容';
+}

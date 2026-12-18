@@ -28,6 +28,8 @@ import {
   copyTextNative,
   saveImageToGalleryNative,
 } from '../../../modules/tieba-cookie-bridge';
+import { AiThreadChatModal, type AiChatFocusFloor } from '@/components/AiThreadChatModal';
+import { AiThreadSummaryCard } from '@/components/AiThreadSummaryCard';
 import {
   FloorActionSheetModal,
   type FloorActionTarget,
@@ -43,6 +45,12 @@ import {
 import { ANDROID_SAFE_TEXT_PROPS } from '@/constants/textSafety';
 import { getCardShadow } from '@/constants/tiebaTheme';
 import { useApp } from '@/context/AppContext';
+import {
+  summarizeThreadWithAi,
+  type AiThreadFloorInput,
+  type AiThreadSummaryData,
+} from '@/services/aiAssistant';
+import { fetchImagesAsBase64, useAiConfig } from '@/services/aiStorage';
 import { tiebaApi } from '@/services/tiebaApi';
 import {
   buildTiebaReportUrl,
@@ -341,6 +349,16 @@ export default function ThreadDetailScreen() {
   const [pagingSheetVisible, setPagingSheetVisible] = useState(false);
   const [replySheetTarget, setReplySheetTarget] = useState<ReplySheetTarget | null>(null);
   const [actionTarget, setActionTarget] = useState<FloorActionTarget | null>(null);
+
+  // AI Assistant state
+  const { config: aiConfig, runtime: aiRuntime } = useAiConfig();
+  const [aiSummaryVisible, setAiSummaryVisible] = useState(false);
+  const [aiSummaryLoading, setAiSummaryLoading] = useState(false);
+  const [aiSummaryError, setAiSummaryError] = useState<string | null>(null);
+  const [aiSummaryData, setAiSummaryData] = useState<AiThreadSummaryData | null>(null);
+  const [aiSummaryFloorCount, setAiSummaryFloorCount] = useState(0);
+  const [aiChatVisible, setAiChatVisible] = useState(false);
+  const [aiChatFocusFloor, setAiChatFocusFloor] = useState<AiChatFocusFloor | null>(null);
 
   // In-place tree-nested sub-floor expansion state + long sub-post text toggle
   const [inlineSubMap, setInlineSubMap] = useState<Record<string, InlineSubFloorState>>({});
@@ -1141,6 +1159,135 @@ export default function ThreadDetailScreen() {
     });
   };
 
+  const aiFloorsInput = useMemo<AiThreadFloorInput[]>(() => {
+    if (!visiblePosts.length) return [];
+    return visiblePosts.map((fl) => {
+      const textParts: string[] = [];
+      const imageUrls: string[] = [];
+      for (const seg of fl.content) {
+        if (seg.type === 'image') {
+          const u = seg.originUrl || seg.imageUrl;
+          if (u) imageUrls.push(u);
+        } else if (seg.type === 'emoji') {
+          textParts.push(`[${seg.emojiLabel || '表情'}]`);
+        } else if (seg.text) {
+          textParts.push(seg.text);
+        }
+      }
+      const subSnippet = (fl.subPosts || [])
+        .slice(0, 3)
+        .map((sp) => `[楼中楼 ${sp.authorName}: ${getSubPostPlainText(sp).slice(0, 90)}]`)
+        .join(' ');
+      const mainPlain = textParts.join('').trim();
+      return {
+        floor: fl.floor,
+        floorLabel: fl.floor === 1 ? '1楼(主楼)' : fl.floor > 1 ? `${fl.floor}楼` : '热评',
+        author: fl.authorName,
+        isOp: fl.isLz,
+        text: subSnippet ? `${mainPlain} ${subSnippet}` : mainPlain,
+        imageUrls: Array.from(new Set(imageUrls)),
+      };
+    });
+  }, [visiblePosts]);
+
+  const runAiSummary = useCallback(async () => {
+    if (!detail || aiSummaryLoading) return;
+    if (!aiRuntime.isConfigured) {
+      setAiSummaryVisible(true);
+      setAiSummaryError('尚未配置 AI 密钥或模型，点下方按钮前往「AI 助手设置」填入即可使用。');
+      return;
+    }
+    setAiSummaryVisible(true);
+    setAiSummaryLoading(true);
+    setAiSummaryError(null);
+    try {
+      let images = undefined;
+      if (aiConfig.autoVision && aiRuntime.supportsVision && aiFloorsInput[0]?.imageUrls?.length) {
+        images = await fetchImagesAsBase64(aiFloorsInput[0].imageUrls, {
+          referer: 'https://tieba.baidu.com/',
+          maxImages: 2,
+        });
+      }
+      const { data, includedCount } = await summarizeThreadWithAi({
+        endpoint: aiRuntime,
+        communityName: '百度贴吧',
+        boardName: resolvedBarName ? `${resolvedBarName}吧` : undefined,
+        title: detail.title || params.title || `帖子 #${tid}`,
+        floors: aiFloorsInput,
+        maxFloors: aiConfig.floorLimit,
+        images,
+      });
+      setAiSummaryData(data);
+      setAiSummaryFloorCount(includedCount);
+    } catch (err) {
+      setAiSummaryError(err instanceof Error ? err.message : '生成省流总结失败，请重试');
+    } finally {
+      setAiSummaryLoading(false);
+    }
+  }, [
+    aiConfig.autoVision,
+    aiConfig.floorLimit,
+    aiFloorsInput,
+    aiRuntime,
+    aiSummaryLoading,
+    detail,
+    params.title,
+    resolvedBarName,
+    tid,
+  ]);
+
+  const handleToggleAiSummary = useCallback(() => {
+    if (aiSummaryVisible) {
+      setAiSummaryVisible(false);
+      return;
+    }
+    if (aiSummaryData) {
+      setAiSummaryVisible(true);
+      return;
+    }
+    runAiSummary();
+  }, [aiSummaryData, aiSummaryVisible, runAiSummary]);
+
+  const handleCopyAiSummary = useCallback(async () => {
+    if (!aiSummaryData) return;
+    const lines = [
+      `【AI 省流】${detail?.title || ''}`,
+      aiSummaryData.conclusion,
+      ...aiSummaryData.bullets.map(
+        (b) => `• ${b.text}${b.floors.length ? ` (${b.floors.map((n) => `${n}楼`).join(' ')})` : ''}`
+      ),
+    ];
+    await copyTextNative(lines.join('\n'));
+    showToast('已复制 AI 省流总结');
+  }, [aiSummaryData, detail?.title, showToast]);
+
+  const handleJumpFloorFromAi = useCallback(
+    (floorNum: number) => {
+      const idx = visiblePosts.findIndex((p) => p.floor === floorNum);
+      if (idx >= 0) {
+        try {
+          listRef.current?.scrollToIndex({ index: idx, animated: true, viewPosition: 0.12 });
+          showToast(floorNum <= 1 ? '已定位到主楼' : `已定位到 ${floorNum}楼`);
+        } catch {
+          showToast(`${floorNum}楼 在当前页`);
+        }
+      } else {
+        showToast(`${floorNum}楼 不在当前页，可通过页码跳转查看`);
+      }
+    },
+    [showToast, visiblePosts]
+  );
+
+  const handleAskFloorFromAction = useCallback((t: FloorActionTarget) => {
+    setAiChatFocusFloor({
+      floorLabel: t.floor && t.floor > 1 ? `${t.floor}楼` : '主楼',
+      author: t.authorName,
+      text: t.text,
+      imageUrls: t.imageUrl ? [t.imageUrl] : undefined,
+    });
+    setAiChatVisible(true);
+  }, []);
+
   return (
     <View style={styles.container}>
       <GlacierBackdrop />
@@ -1172,6 +1319,38 @@ export default function ThreadDetailScreen() {
           ),
           headerRight: () => (
             <View style={styles.headerActions}>
+              {aiConfig.enabled ? (
+                <Pressable
+                  onPress={handleToggleAiSummary}
+                  hitSlop={8}
+                  style={{
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    gap: 3,
+                    paddingHorizontal: 9,
+                    paddingVertical: 4,
+                    borderRadius: 999,
+                    borderWidth: 1,
+                    borderColor: palette.accent,
+                    backgroundColor: aiSummaryVisible ? palette.accent : palette.accentSoft,
+                  }}
+                >
+                  <Ionicons
+                    name="sparkles"
+                    size={12}
+                    color={aiSummaryVisible ? palette.accentText : palette.accent}
+                  />
+                  <Text
+                    style={{
+                      fontSize: 11,
+                      fontWeight: '800',
+                      color: aiSummaryVisible ? palette.accentText : palette.accent,
+                    }}
+                  >
+                    AI
+                  </Text>
+                </Pressable>
+              ) : null}
               <Pressable onPress={() => setPagingSheetVisible(true)} hitSlop={8}>
                 <Ionicons
                   name="options-outline"
@@ -1278,136 +1457,158 @@ export default function ThreadDetailScreen() {
               }
               ListHeaderComponent={
                 detail ? (
-                  <View
-                    style={[
-                      styles.threadHeader,
-                      { backgroundColor: palette.surface, borderBottomColor: palette.divider },
-                    ]}
-                  >
-                    <Text selectable {...ANDROID_SAFE_TEXT_PROPS} style={[styles.threadTitle, { color: palette.text }]}>
-                      {detail.title}
-                    </Text>
-                    <View style={styles.threadMetaRow}>
-                      {detail.forumName ? (
-                        <Pressable
-                          onPress={() =>
-                            router.push({ pathname: '/bar/[kw]', params: { kw: detail.forumName } })
-                          }
-                          style={[styles.barBadge, { backgroundColor: palette.accentSoft }]}
-                        >
-                          <Text style={{ fontSize: 11.5, fontWeight: '700', color: palette.accent }}>
-                            {detail.forumName}吧
-                          </Text>
-                        </Pressable>
-                      ) : null}
-                      <Text style={{ fontSize: 12, color: palette.textMuted }}>
-                        {detail.replyNum} 回复 · 第 {detail.currentPage}/{detail.totalPage} 页
-                      </Text>
-                    </View>
-
-                    {/* Official / v1.0.6 Flat Full-Width Sort & Filter Bar below thread title */}
+                  <View>
                     <View
-                      onLayout={(e) => {
-                        const topY = e.nativeEvent.layout.y;
-                        if (topY > 20) inlineSortTopRef.current = topY;
-                      }}
-                      style={[styles.sortBar, { borderTopColor: palette.divider }]}
+                      style={[
+                        styles.threadHeader,
+                        { backgroundColor: palette.surface, borderBottomColor: palette.divider },
+                      ]}
                     >
-                      <View style={styles.filterTabGroup}>
-                        <Pressable
-                          onPress={() => {
-                            if (lzOnly) {
-                              setLzOnly(false);
-                              setPage(1);
+                      <Text selectable {...ANDROID_SAFE_TEXT_PROPS} style={[styles.threadTitle, { color: palette.text }]}>
+                        {detail.title}
+                      </Text>
+                      <View style={styles.threadMetaRow}>
+                        {detail.forumName ? (
+                          <Pressable
+                            onPress={() =>
+                              router.push({ pathname: '/bar/[kw]', params: { kw: detail.forumName } })
                             }
-                          }}
-                          hitSlop={6}
-                          style={styles.filterTabBtn}
-                        >
-                          <Text
-                            {...ANDROID_SAFE_TEXT_PROPS}
-                            style={[
-                              styles.filterTabText,
-                              {
-                                color: !lzOnly ? palette.text : palette.textMuted,
-                                fontWeight: !lzOnly ? '800' : '500',
-                              },
-                            ]}
+                            style={[styles.barBadge, { backgroundColor: palette.accentSoft }]}
                           >
-                            全部回复
-                          </Text>
-                        </Pressable>
-                        <Pressable
-                          onPress={() => {
-                            if (!lzOnly) {
-                              setLzOnly(true);
-                              setPage(1);
-                            }
-                          }}
-                          hitSlop={6}
-                          style={styles.filterTabBtn}
-                        >
-                          <Text
-                            {...ANDROID_SAFE_TEXT_PROPS}
-                            style={[
-                              styles.filterTabText,
-                              {
-                                color: lzOnly ? palette.accent : palette.textMuted,
-                                fontWeight: lzOnly ? '800' : '500',
-                              },
-                            ]}
-                          >
-                            只看楼主
-                          </Text>
-                        </Pressable>
+                            <Text style={{ fontSize: 11.5, fontWeight: '700', color: palette.accent }}>
+                              {detail.forumName}吧
+                            </Text>
+                          </Pressable>
+                        ) : null}
+                        <Text style={{ fontSize: 12, color: palette.textMuted }}>
+                          {detail.replyNum} 回复 · 第 {detail.currentPage}/{detail.totalPage} 页
+                        </Text>
                       </View>
 
+                      {/* Official / v1.0.6 Flat Full-Width Sort & Filter Bar below thread title */}
                       <View
-                        style={[
-                          styles.sortLinearPill,
-                          { backgroundColor: palette.surfaceAlt, borderColor: palette.glassBorder },
-                        ]}
+                        onLayout={(e) => {
+                          const topY = e.nativeEvent.layout.y;
+                          if (topY > 20) inlineSortTopRef.current = topY;
+                        }}
+                        style={[styles.sortBar, { borderTopColor: palette.divider }]}
                       >
-                        {(detail.supportsHotSort === false
-                          ? SORT_OPTIONS.filter((opt) => opt.key !== 'hot')
-                          : SORT_OPTIONS
-                        ).map((opt) => {
-                          const active = sortMode === opt.key;
-                          return (
-                            <Pressable
-                              key={opt.key}
-                              onPress={() => {
-                                if (sortMode !== opt.key) {
-                                  setSortMode(opt.key);
-                                  setPage(1);
-                                }
-                              }}
+                        <View style={styles.filterTabGroup}>
+                          <Pressable
+                            onPress={() => {
+                              if (lzOnly) {
+                                setLzOnly(false);
+                                setPage(1);
+                              }
+                            }}
+                            hitSlop={6}
+                            style={styles.filterTabBtn}
+                          >
+                            <Text
+                              {...ANDROID_SAFE_TEXT_PROPS}
                               style={[
-                                styles.sortLinearBtn,
-                                active
-                                  ? {
-                                      backgroundColor: palette.accent,
-                                    }
-                                  : null,
+                                styles.filterTabText,
+                                {
+                                  color: !lzOnly ? palette.text : palette.textMuted,
+                                  fontWeight: !lzOnly ? '800' : '500',
+                                },
                               ]}
                             >
-                              <Text
-                                {...ANDROID_SAFE_TEXT_PROPS}
+                              全部回复
+                            </Text>
+                          </Pressable>
+                          <Pressable
+                            onPress={() => {
+                              if (!lzOnly) {
+                                setLzOnly(true);
+                                setPage(1);
+                              }
+                            }}
+                            hitSlop={6}
+                            style={styles.filterTabBtn}
+                          >
+                            <Text
+                              {...ANDROID_SAFE_TEXT_PROPS}
+                              style={[
+                                styles.filterTabText,
+                                {
+                                  color: lzOnly ? palette.accent : palette.textMuted,
+                                  fontWeight: lzOnly ? '800' : '500',
+                                },
+                              ]}
+                            >
+                              只看楼主
+                            </Text>
+                          </Pressable>
+                        </View>
+
+                        <View
+                          style={[
+                            styles.sortLinearPill,
+                            { backgroundColor: palette.surfaceAlt, borderColor: palette.glassBorder },
+                          ]}
+                        >
+                          {(detail.supportsHotSort === false
+                            ? SORT_OPTIONS.filter((opt) => opt.key !== 'hot')
+                            : SORT_OPTIONS
+                          ).map((opt) => {
+                            const active = sortMode === opt.key;
+                            return (
+                              <Pressable
+                                key={opt.key}
+                                onPress={() => {
+                                  if (sortMode !== opt.key) {
+                                    setSortMode(opt.key);
+                                    setPage(1);
+                                  }
+                                }}
                                 style={[
-                                  styles.sortLinearText,
-                                  {
-                                    color: active ? palette.accentText : palette.textSecondary,
-                                    fontWeight: active ? '800' : '600',
-                                  },
+                                  styles.sortLinearBtn,
+                                  active
+                                    ? {
+                                        backgroundColor: palette.accent,
+                                      }
+                                    : null,
                                 ]}
                               >
-                                {opt.label}
-                              </Text>
-                            </Pressable>
-                          );
-                        })}
+                                <Text
+                                  {...ANDROID_SAFE_TEXT_PROPS}
+                                  style={[
+                                    styles.sortLinearText,
+                                    {
+                                      color: active ? palette.accentText : palette.textSecondary,
+                                      fontWeight: active ? '800' : '600',
+                                    },
+                                  ]}
+                                >
+                                  {opt.label}
+                                </Text>
+                              </Pressable>
+                            );
+                          })}
+                        </View>
                       </View>
                     </View>
+
+                    {aiConfig.enabled ? (
+                      <AiThreadSummaryCard
+                        visible={aiSummaryVisible}
+                        loading={aiSummaryLoading}
+                        error={aiSummaryError}
+                        data={aiSummaryData}
+                        includedCount={aiSummaryFloorCount}
+                        modelLabel={aiRuntime.shortLabel}
+                        onClose={() => setAiSummaryVisible(false)}
+                        onRegenerate={runAiSummary}
+                        onCopy={handleCopyAiSummary}
+                        onOpenChat={() => {
+                          setAiChatFocusFloor(null);
+                          setAiChatVisible(true);
+                        }}
+                        onOpenSettings={() => router.push('/ai-settings' as any)}
+                        onJumpFloor={handleJumpFloorFromAi}
+                      />
+                    ) : null}
                   </View>
                 ) : undefined
               }
@@ -1458,24 +1659,62 @@ export default function ThreadDetailScreen() {
                       </Text>
                     </View>
 
-                    <View
-                      style={[
-                        styles.floorPill,
-                        {
-                          backgroundColor:
-                            item.floor === 0 ? palette.accentSoft : palette.surfaceAlt,
-                        },
-                      ]}
-                    >
-                      <Text
-                        style={{
-                          fontSize: 11,
-                          fontWeight: '700',
-                          color: item.floor === 0 ? palette.accent : palette.textSecondary,
-                        }}
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                      {aiConfig.enabled ? (
+                        <Pressable
+                          onPress={() => {
+                            const plain = item.content
+                              .map((s) => (s.type === 'emoji' ? `[${s.emojiLabel || '表情'}]` : s.type === 'image' ? '' : s.text || ''))
+                              .join('')
+                              .trim();
+                            const imgs = item.content
+                              .filter((s) => s.type === 'image')
+                              .map((s) => s.originUrl || s.imageUrl || '')
+                              .filter(Boolean);
+                            setAiChatFocusFloor({
+                              floorLabel: item.floor === 1 ? '主楼' : item.floor > 1 ? `${item.floor}楼` : '热评',
+                              author: item.authorName,
+                              text: plain,
+                              imageUrls: imgs.length > 0 ? imgs : undefined,
+                            });
+                            setAiChatVisible(true);
+                          }}
+                          hitSlop={6}
+                          style={{
+                            flexDirection: 'row',
+                            alignItems: 'center',
+                            gap: 2,
+                            paddingHorizontal: 7,
+                            paddingVertical: 3,
+                            borderRadius: 999,
+                            backgroundColor: palette.accentSoft,
+                          }}
+                        >
+                          <Ionicons name="sparkles-outline" size={11} color={palette.accent} />
+                          <Text style={{ fontSize: 10.5, fontWeight: '700', color: palette.accent }}>
+                            问AI
+                          </Text>
+                        </Pressable>
+                      ) : null}
+                      <View
+                        style={[
+                          styles.floorPill,
+                          {
+                            backgroundColor:
+                              item.floor === 0 ? palette.accentSoft : palette.surfaceAlt,
+                          },
+                        ]}
                       >
-                        {item.floor === 1 ? '主楼' : item.floor > 1 ? `${item.floor}楼` : '热评'}
-                      </Text>
+                        <Text
+                          style={{
+                            fontSize: 11,
+                            fontWeight: '700',
+                            color: item.floor === 0 ? palette.accent : palette.textSecondary,
+                          }}
+                        >
+                          {item.floor === 1 ? '主楼' : item.floor > 1 ? `${item.floor}楼` : '热评'}
+                        </Text>
+                      </View>
                     </View>
                   </Pressable>
 
@@ -2351,6 +2590,18 @@ export default function ThreadDetailScreen() {
 
       <ImageViewerModal url={viewerUrl} onClose={() => setViewerUrl(null)} />
 
+      {aiConfig.enabled ? (
+        <AiThreadChatModal
+          visible={aiChatVisible}
+          threadTitle={detail?.title || params.title || `帖子 #${tid}`}
+          boardName={resolvedBarName}
+          floors={aiFloorsInput}
+          focusFloor={aiChatFocusFloor}
+          onClose={() => setAiChatVisible(false)}
+          onOpenSettings={() => router.push('/ai-settings' as any)}
+        />
+      ) : null}
+
       <ReplySheetModal
         visible={Boolean(replySheetTarget)}
         target={replySheetTarget}
@@ -2381,6 +2632,7 @@ export default function ThreadDetailScreen() {
       <FloorActionSheetModal
         target={actionTarget}
         onClose={() => setActionTarget(null)}
+        onAskAi={aiConfig.enabled ? handleAskFloorFromAction : undefined}
         onAddSticker={async (imgUrl) => {
           try {
             const res = await addFavoriteSticker(imgUrl);
