@@ -1,11 +1,11 @@
 {
-  "version": "1.1.1",
-  "versionCode": 12,
-  "tag": "v1.1.1",
-  "apkName": "tieba-liquid-app-v1.1.1.apk",
-  "apkSize": 42649141,
-  "sha256": "BC9EEAFEC97329BAF38CFBEB94F0A56CE33486C31AC302AC196B99EF03D26BEA",
-  "githubUrl": "https://github.com/xy714490423-creator/tieba-liquid-app/releases/download/v1.1.1/tieba-liquid-app-v1.1.1.apk",
-  "publishedAt": "2026-12-17T14:52:11.408Z",
-  "notes": "• 新增全站搜帖子：不用先进贴吧，在「进吧」页输入任意关键词即可直接搜索全站相关帖子，支持按「综合 / 最新 / 热门」排序、下拉刷新与上拉翻页，并自动过滤短视频与广告\n• 搜索界面支持「全站帖子 / 贴吧」自由切换，搜帖子列表顶部还会同步展示相关贴吧，找吧、看帖同屏一步到位\n• 吧内搜帖同步升级：在贴吧内按关键词搜帖时，现在也能完整显示帖子配图缩略图、作者头像、回复数与点赞数，点击头像可直接查看主页\n• 优化搜索页直达卡片与提示卡片背景清晰度，在浅蓝星空等明亮壁纸下文字依然清晰好读，同时点击首页右上角「搜吧/帖」会自动弹出输入框"
+  "version": "1.1.2",
+  "versionCode": 13,
+  "tag": "v1.1.2",
+  "apkName": "tieba-liquid-app-v1.1.2.apk",
+  "apkSize": 42670001,
+  "sha256": "0A14A0A406FFFA933B928C3A9133ACE6920CEB49ACCBA33B8D5AB83D0395085F",
+  "githubUrl": "https://github.com/xy714490423-creator/tieba-liquid-app/releases/download/v1.1.2/tieba-liquid-app-v1.1.2.apk",
+  "publishedAt": "2026-12-18T09:42:27.189Z",
+  "notes": "• 帖子与头像大图预览全新升级手势缩放：支持双指捏合无级放大（1x～5x 指哪缩放到哪）、双击任意位置快速定点放大/还原、放大后单指自由拖拽平移查看长图小字细节，顶部同步新增「还原」快捷胶囊\n• 贴吧分享链接与官方唤醒协议三重接管：注册接管百度贴吧官方唤醒协议（com.baidu.tieba://、tieba:// 等）与贴吧分享域名（tieba.baidu.com/p/*、c.tieba.baidu.com、mr.baidu.com 短链自动解包），浏览器或 QQ 内点击分享帖/点「打开贴吧 APP」可直接跳进本应用对应帖子，不再跳转官方下载页\n• 接入安卓系统「分享 / 更多打开方式」面板与剪贴板口令智能识别：在微信内可通过系统更多打开方式直达本应用，或复制分享链接切回 APP 点击顶部毛玻璃提示条一键秒开帖子"
 }
