@@ -2,14 +2,14 @@
   "expo": {
     "name": "百度贴吧纯净版",
     "slug": "tieba-liquid-app",
-    "version": "1.1.1",
+    "version": "1.1.2",
     "orientation": "portrait",
     "icon": "./assets/images/icon.png",
     "scheme": "tiebaliquidapp",
     "userInterfaceStyle": "automatic",
     "android": {
       "package": "cn.tieba.liquidglass",
-      "versionCode": 12,
+      "versionCode": 13,
       "adaptiveIcon": {
         "backgroundColor": "#C8EBFE",
         "foregroundImage": "./assets/images/android-icon-foreground.png",
@@ -18,6 +18,43 @@
       "predictiveBackGestureEnabled": false,
       "permissions": [
         "android.permission.RECORD_AUDIO"
+      ],
+      "intentFilters": [
+        {
+          "action": "VIEW",
+          "data": [
+            { "scheme": "com.baidu.tieba" },
+            { "scheme": "tieba" },
+            { "scheme": "tbfrs" },
+            { "scheme": "tbpb" }
+          ],
+          "category": ["BROWSABLE", "DEFAULT"]
+        },
+        {
+          "action": "VIEW",
+          "autoVerify": false,
+          "data": [
+            { "scheme": "https", "host": "tieba.baidu.com", "pathPrefix": "/p/" },
+            { "scheme": "http", "host": "tieba.baidu.com", "pathPrefix": "/p/" },
+            { "scheme": "https", "host": "tieba.baidu.com", "pathPrefix": "/f" },
+            { "scheme": "http", "host": "tieba.baidu.com", "pathPrefix": "/f" },
+            { "scheme": "https", "host": "tieba.baidu.com", "pathPrefix": "/mo/" },
+            { "scheme": "https", "host": "c.tieba.baidu.com" },
+            { "scheme": "http", "host": "c.tieba.baidu.com" },
+            { "scheme": "https", "host": "tiebac.baidu.com" },
+            { "scheme": "https", "host": "wapp.baidu.com" },
+            { "scheme": "https", "host": "jump2.bdimg.com", "pathPrefix": "/p/" },
+            { "scheme": "https", "host": "mr.baidu.com" }
+          ],
+          "category": ["BROWSABLE", "DEFAULT"]
+        },
+        {
+          "action": "SEND",
+          "data": [
+            { "mimeType": "text/plain" }
+          ],
+          "category": ["DEFAULT"]
+        }
       ]
     },
     "web": {
@@ -54,7 +91,7 @@
       },
       "eas": {
         "projectId": "87543188-12ca-4611-90de-d3ca29754933"
-      }
+        }
     }
   }
 }

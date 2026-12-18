@@ -83,10 +83,8 @@ export function parseBaiduCookie(raw: string): { bduss: string; stoken?: string 
 export function extractTidFromInput(raw: string): string | null {
   const t = raw.trim();
   if (!t) return null;
-  const urlMatch = t.match(/(?:tieba\.baidu\.com|jump2\.bdimg\.com|tiebac\.baidu\.com)\/p\/(\d{7,14})/i);
-  if (urlMatch?.[1]) return urlMatch[1];
-  const kzMatch = t.match(/[?&](?:kz|tid)=(\d{7,14})/i);
-  if (kzMatch?.[1] && /tieba\.baidu\.com|bdimg\.com/i.test(t)) return kzMatch[1];
+  const parsed = parseTiebaInternalLink(t);
+  if (parsed?.kind === 'thread') return parsed.tid;
   if (/^\d{8,14}$/.test(t)) return t;
   return null;
 }
@@ -96,23 +94,128 @@ export type TiebaInternalLink =
   | { kind: 'bar'; kw: string }
   | { kind: 'topic'; topicId: string; topicName: string };
 
+function safeDecode(val: string): string {
+  let cur = val;
+  for (let i = 0; i < 2; i++) {
+    try {
+      const next = decodeURIComponent(cur);
+      if (next === cur) break;
+      cur = next;
+    } catch {
+      break;
+    }
+  }
+  return cur;
+}
+
 /**
- * Parse internal Tieba links (thread, bar, hot topic, safecheck redirect wrappers)
- * so tapping in-app links navigates natively instead of launching an external browser.
+ * Extracts a Baidu / Tieba short redirect URL (e.g. https://mr.baidu.com/r/xxxx)
+ * from mixed WeChat/QQ share text when the URL requires HTTP 301/302 resolution to reveal tid.
+ */
+export function extractTiebaShortRedirectUrl(rawInput?: string): string | null {
+  if (!rawInput) return null;
+  const matches = rawInput.match(/https?:\/\/[A-Za-z0-9\-._~:/?#[\]@!$&'*+,;=%]+/gi);
+  if (!matches) return null;
+  for (const candidate of matches) {
+    const cleaned = candidate.replace(/[,.!?;:)]+$/, '');
+    if (parseTiebaInternalLink(cleaned)) continue;
+    if (
+      /^https?:\/\/(?:mr\.baidu\.com|mbd\.baidu\.com|dwz\.cn|tieba\.baidu\.com\/mo\/q\/)/i.test(
+        cleaned
+      )
+    ) {
+      return cleaned;
+    }
+  }
+  return null;
+}
+
+export function buildTiebaRouteFromLink(target: TiebaInternalLink): string {
+  if (target.kind === 'thread') {
+    return target.page && target.page > 1
+      ? `/thread/${target.tid}?page=${target.page}`
+      : `/thread/${target.tid}`;
+  }
+  if (target.kind === 'bar') {
+    return `/bar/${encodeURIComponent(target.kw)}`;
+  }
+  return `/topic/${encodeURIComponent(target.topicId)}?name=${encodeURIComponent(target.topicName)}`;
+}
+
+/**
+ * Parse internal Tieba links, official Baidu Tieba wakeup schemes (com.baidu.tieba://, tieba://, tbpb://, tbfrs://),
+ * mobile share pages (c.tieba.baidu.com, jump2.bdimg.com, wapp.baidu.com), and mixed WeChat/QQ share copy-text
+ * so shared links open directly inside our app instead of redirecting to Baidu's APK download page.
  */
 export function parseTiebaInternalLink(rawUrl?: string): TiebaInternalLink | null {
   if (!rawUrl) return null;
   let url = rawUrl.trim();
   if (!url) return null;
 
-  // Unwrap Baidu checkurl / safecheck redirect wrappers if they contain a URL query param
+  // If input is mixed share text (e.g. "【百度贴吧】神贴 https://tieba.baidu.com/p/9123456789?share=9105 快看"),
+  // extract the embedded scheme or http(s) URL first.
+  if (/\s/.test(url) || (!/^[a-z][a-z0-9+.-]*:\/\//i.test(url) && url.includes('://'))) {
+    const embedded = url.match(
+      /(?:com\.baidu\.tieba|tiebaliquidapp|tieba|tbpb|tbfrs|https?):\/\/[^\s"'<>【】（）()，。！？、；：《》“”‘’]+/i
+    );
+    if (embedded?.[0]) {
+      url = embedded[0].replace(/[，。！？、；：,.!?;:）)]+$/, '');
+    }
+  }
+
+  // Handle our own app scheme: tiebaliquidapp://thread/123456 or tiebaliquidapp://bar/xxx
+  const selfThread = url.match(/^tiebaliquidapp:\/\/thread\/(\d{6,15})/i);
+  if (selfThread?.[1]) {
+    const pnM = url.match(/[?&]page=(\d+)/i);
+    return {
+      kind: 'thread',
+      tid: selfThread[1],
+      page: pnM?.[1] ? Math.max(1, Number(pnM[1]) || 1) : undefined,
+    };
+  }
+  const selfBar = url.match(/^tiebaliquidapp:\/\/bar\/([^/?#]+)/i);
+  if (selfBar?.[1]) {
+    const kw = safeDecode(selfBar[1]).trim();
+    if (kw) return { kind: 'bar', kw };
+  }
+
+  // 0. Official Baidu Tieba wakeup URI schemes:
+  //    com.baidu.tieba://unidispatch/pb?tid=9123456789 or params=%7B%22tid%22%3A%229123456789%22%7D
+  //    com.baidu.tieba://unidispatch/frs?kw=%E5%AD%99%E7%AC%91%E5%B7%9D
+  //    tieba://pb/9123456789 | tbpb://tieba.baidu.com/tid=9123456789 | tbfrs://...
+  if (/^(?:com\.baidu\.tieba|tieba|tbpb|tbfrs):\/\//i.test(url)) {
+    const decodedWhole = safeDecode(url);
+
+    const directSchemeTid =
+      url.match(/[?&](?:tid|kz|thread_id)=(\d{6,15})/i)?.[1] ||
+      decodedWhole.match(/(?:[?&]|["'])(?:tid|kz|thread_id)(?:["']\s*:\s*["']?|=)(\d{6,15})/i)?.[1] ||
+      decodedWhole.match(/(?:\/pb\/|\/p\/)(\d{6,15})/i)?.[1];
+    if (directSchemeTid) {
+      const pnMatch = decodedWhole.match(/[?&](?:pn|page)=(\d+)/i);
+      return {
+        kind: 'thread',
+        tid: directSchemeTid,
+        page: pnMatch?.[1] ? Math.max(1, Number(pnMatch[1]) || 1) : undefined,
+      };
+    }
+
+    const schemeKwRaw =
+      url.match(/[?&](?:kw|fname|word|forum_name)=([^&#]+)/i)?.[1] ||
+      decodedWhole.match(/["'](?:kw|fname|forum_name)["']\s*:\s*["']([^"']+)["']/i)?.[1];
+    if (schemeKwRaw) {
+      const kw = safeDecode(schemeKwRaw.replace(/\+/g, ' ')).trim();
+      if (kw) return { kind: 'bar', kw };
+    }
+  }
+
+  // Unwrap Baidu checkurl / safecheck / jump redirect wrappers if they contain a nested url/target param
   try {
-    if (/checkurl|safecheck/i.test(url)) {
-      const m = url.match(/[?&]url=([^&#]+)/i);
+    if (/checkurl|safecheck|mo\/q\/checkurl/i.test(url)) {
+      const m = url.match(/[?&](?:url|target|u)=([^&#]+)/i);
       if (m?.[1]) {
-        const decoded = decodeURIComponent(m[1]);
-        if (/^https?:\/\//i.test(decoded)) {
-          url = decoded;
+        const decoded = safeDecode(m[1]);
+        if (/^(?:https?|com\.baidu\.tieba|tieba):\/\//i.test(decoded)) {
+          return parseTiebaInternalLink(decoded);
         }
       }
     }
@@ -120,12 +223,12 @@ export function parseTiebaInternalLink(rawUrl?: string): TiebaInternalLink | nul
     // ignore malformed percent encoding
   }
 
-  // 1. Thread URL: /p/12345678 or ?kz=12345678
+  // 1. Thread URL: /p/12345678 across tieba.baidu.com, c.tieba.baidu.com, tiebac.baidu.com, jump2.bdimg.com, wapp.baidu.com
   const pMatch = url.match(
-    /(?:^|\/\/[^/]*(?:tieba\.baidu\.com|bdimg\.com|tiebac\.baidu\.com))\/p\/(\d{6,14})/i
+    /(?:^|\/\/[^/]*(?:tieba\.baidu\.com|bdimg\.com|tiebac\.baidu\.com|wapp\.baidu\.com))\/p\/(\d{6,15})/i
   );
   if (pMatch?.[1]) {
-    const pnMatch = url.match(/[?&]pn=(\d+)/i);
+    const pnMatch = url.match(/[?&](?:pn|page)=(\d+)/i);
     return {
       kind: 'thread',
       tid: pMatch[1],
@@ -133,13 +236,14 @@ export function parseTiebaInternalLink(rawUrl?: string): TiebaInternalLink | nul
     };
   }
 
-  const isTiebaHost = /(?:^|\/\/)[^/]*(?:tieba\.baidu\.com|tiebac\.baidu\.com|wapp\.baidu\.com)/i.test(
-    url
-  );
+  const isTiebaHost =
+    /(?:^|\/\/)[^/]*(?:tieba\.baidu\.com|tiebac\.baidu\.com|wapp\.baidu\.com|bdimg\.com)/i.test(
+      url
+    );
   if (isTiebaHost) {
-    const kzMatch = url.match(/[?&](?:kz|tid)=(\d{6,14})/i);
+    const kzMatch = url.match(/[?&](?:kz|tid|z)=(\d{6,15})/i);
     if (kzMatch?.[1]) {
-      const pnMatch = url.match(/[?&]pn=(\d+)/i);
+      const pnMatch = url.match(/[?&](?:pn|page)=(\d+)/i);
       return {
         kind: 'thread',
         tid: kzMatch[1],
@@ -151,22 +255,18 @@ export function parseTiebaInternalLink(rawUrl?: string): TiebaInternalLink | nul
     if (/\/hottopic\/browse\/hottopic/i.test(url)) {
       const idM = url.match(/[?&]topic_id=([^&#]+)/i);
       const nameM = url.match(/[?&]topic_name=([^&#]+)/i);
-      const topicId = idM?.[1] ? decodeURIComponent(idM[1]) : '';
-      const topicName = nameM?.[1] ? decodeURIComponent(nameM[1].replace(/\+/g, ' ')) : '';
+      const topicId = idM?.[1] ? safeDecode(idM[1]) : '';
+      const topicName = nameM?.[1] ? safeDecode(nameM[1].replace(/\+/g, ' ')) : '';
       if (topicId || topicName) {
         return { kind: 'topic', topicId: topicId || topicName, topicName: topicName || topicId };
       }
     }
 
-    // 3. Bar / Forum link: /f?kw=xxx
-    const kwMatch = url.match(/[?&]kw=([^&#]+)/i);
+    // 3. Bar / Forum link: /f?kw=xxx or ?fname=xxx
+    const kwMatch = url.match(/[?&](?:kw|fname|word)=([^&#]+)/i);
     if (kwMatch?.[1]) {
-      try {
-        const kw = decodeURIComponent(kwMatch[1].replace(/\+/g, ' ')).trim();
-        if (kw) return { kind: 'bar', kw };
-      } catch {
-        // ignore
-      }
+      const kw = safeDecode(kwMatch[1].replace(/\+/g, ' ')).trim();
+      if (kw) return { kind: 'bar', kw };
     }
   }
 

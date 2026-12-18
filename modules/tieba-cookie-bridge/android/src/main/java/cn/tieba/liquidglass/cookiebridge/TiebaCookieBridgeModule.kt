@@ -29,6 +29,35 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 class TiebaCookieBridgeModule : Module() {
   private val downloadCancelled = AtomicBoolean(false)
+  @Volatile private var pendingIncomingShare: String? = null
+
+  private fun extractShareTextFromIntent(intent: Intent?): String? {
+    if (intent == null) return null
+    if (intent.getBooleanExtra("__tieba_share_consumed__", false)) return null
+    return when (intent.action) {
+      Intent.ACTION_SEND -> {
+        val extraText = intent.getStringExtra(Intent.EXTRA_TEXT)?.trim()
+        val clipText = intent.clipData?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.text?.toString()?.trim()
+        val chosen = if (!extraText.isNullOrBlank()) extraText else clipText
+        if (!chosen.isNullOrBlank()) {
+          intent.putExtra("__tieba_share_consumed__", true)
+          chosen
+        } else {
+          null
+        }
+      }
+      Intent.ACTION_VIEW -> {
+        val dataStr = intent.dataString?.trim()
+        if (!dataStr.isNullOrBlank() && !dataStr.startsWith("tiebaliquidapp://", ignoreCase = true)) {
+          intent.putExtra("__tieba_share_consumed__", true)
+          dataStr
+        } else {
+          null
+        }
+      }
+      else -> null
+    }
+  }
 
   private fun readImageBytes(ctx: Context, source: String): ByteArray {
     val trimmed = source.trim()
@@ -127,7 +156,18 @@ class TiebaCookieBridgeModule : Module() {
   override fun definition() = ModuleDefinition {
     Name("TiebaCookieBridge")
 
-    Events("onDownloadProgress")
+    Events("onDownloadProgress", "onIncomingShare")
+
+    OnNewIntent { intent ->
+      val extracted = extractShareTextFromIntent(intent)
+      if (!extracted.isNullOrBlank()) {
+        pendingIncomingShare = extracted
+        try {
+          sendEvent("onIncomingShare", mapOf("payload" to extracted))
+        } catch (_: Exception) {
+        }
+      }
+    }
 
     AsyncFunction("getCookieAsync") { url: String ->
       val cm = CookieManager.getInstance()
@@ -158,6 +198,71 @@ class TiebaCookieBridgeModule : Module() {
       clipboard.setPrimaryClip(clip)
       true
     }.runOnQueue(Queues.MAIN)
+
+    AsyncFunction("getClipboardTextAsync") {
+      val ctx = appContext.reactContext ?: return@AsyncFunction ""
+      try {
+        val clipboard = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+          ?: return@AsyncFunction ""
+        val clip = clipboard.primaryClip ?: return@AsyncFunction ""
+        if (clip.itemCount <= 0) return@AsyncFunction ""
+        val raw = clip.getItemAt(0)?.coerceToText(ctx)?.toString()?.trim() ?: ""
+        if (raw.length > 2048) raw.substring(0, 2048) else raw
+      } catch (_: Exception) {
+        ""
+      }
+    }.runOnQueue(Queues.MAIN)
+
+    AsyncFunction("consumeIncomingShareAsync") {
+      val queued = pendingIncomingShare
+      if (!queued.isNullOrBlank()) {
+        pendingIncomingShare = null
+        return@AsyncFunction queued
+      }
+      val fromActivity = extractShareTextFromIntent(appContext.currentActivity?.intent)
+      fromActivity ?: ""
+    }.runOnQueue(Queues.MAIN)
+
+    AsyncFunction("resolveRedirectUrlAsync") { shortUrl: String ->
+      var current = shortUrl.trim()
+      if (!current.startsWith("http://", ignoreCase = true) && !current.startsWith("https://", ignoreCase = true)) {
+        return@AsyncFunction current
+      }
+      var hops = 0
+      while (hops < 6) {
+        var conn: HttpURLConnection? = null
+        try {
+          conn = (URL(current).openConnection() as HttpURLConnection).apply {
+            instanceFollowRedirects = false
+            connectTimeout = 5000
+            readTimeout = 5000
+            requestMethod = "GET"
+            setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36")
+          }
+          val code = conn.responseCode
+          if (code in listOf(301, 302, 303, 307, 308)) {
+            val loc = conn.getHeaderField("Location")?.trim()
+            if (loc.isNullOrBlank()) break
+            val nextUrl = if (loc.contains("://")) loc else URL(URL(current), loc).toString()
+            current = nextUrl
+            if (!current.startsWith("http://", ignoreCase = true) && !current.startsWith("https://", ignoreCase = true)) {
+              break
+            }
+            if (Regex("""/p/\d{6,15}|[?&](?:tid|kz)=\d{6,15}""", RegexOption.IGNORE_CASE).containsMatchIn(current)) {
+              break
+            }
+            hops += 1
+            continue
+          }
+          break
+        } catch (_: Exception) {
+          break
+        } finally {
+          conn?.disconnect()
+        }
+      }
+      current
+    }
 
     AsyncFunction("cancelApkDownloadAsync") {
       downloadCancelled.set(true)

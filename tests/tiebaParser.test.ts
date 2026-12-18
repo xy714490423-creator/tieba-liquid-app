@@ -25,8 +25,10 @@ import {
 import {
   appendTiebaPicturesToContent,
   buildTiebaReportUrl,
+  buildTiebaRouteFromLink,
   computeDialedPage,
   evaluateVerticalPull,
+  extractTiebaShortRedirectUrl,
   extractTidFromInput,
   formatCount,
   formatTiebaPicTag,
@@ -767,4 +769,52 @@ test('v1.1.1 global & in-bar post search parsers extract rich media, avatars, co
   assert.equal(fallbackRes.threads[0].forumName, '鸣潮');
   assert.equal(fallbackRes.threads[0].title, '松伦，冷静下来');
   assert.equal(fallbackRes.threads[0].authorName, '如梦令x=t');
+});
+
+test('parseTiebaInternalLink intercepts official com.baidu.tieba schemes, web share URLs, mixed WeChat text, and short links', () => {
+  // 1. Official Baidu Tieba wakeup scheme with query tid
+  const wake1 = parseTiebaInternalLink(
+    'com.baidu.tieba://unidispatch/pb?obj_locate=pb_wise&tid=9876543210&fr=sharewise'
+  );
+  assert.deepEqual(wake1, { kind: 'thread', tid: '9876543210', page: undefined });
+  assert.equal(buildTiebaRouteFromLink(wake1!), '/thread/9876543210');
+
+  // 2. Official wakeup scheme with URL-encoded JSON params={"tid":"9123456789"}
+  const wakeJson = parseTiebaInternalLink(
+    'com.baidu.tieba://unidispatch/pb?params=%7B%22tid%22%3A%229123456789%22%2C%22pn%22%3A2%7D'
+  );
+  assert.equal(wakeJson?.kind, 'thread');
+  if (wakeJson?.kind === 'thread') {
+    assert.equal(wakeJson.tid, '9123456789');
+  }
+
+  // 3. Official wakeup scheme for forum/bar
+  const wakeBar = parseTiebaInternalLink(
+    'com.baidu.tieba://unidispatch/frs?kw=%E9%B8%A3%E6%BD%AE&fr=wise'
+  );
+  assert.deepEqual(wakeBar, { kind: 'bar', kw: '鸣潮' });
+  assert.equal(buildTiebaRouteFromLink(wakeBar!), `/bar/${encodeURIComponent('鸣潮')}`);
+
+  // 4. Mobile c.tieba.baidu.com share link & mixed WeChat share copy-text
+  const mixedWechat = parseTiebaInternalLink(
+    '【百度贴吧】大家快来看看这个神贴 https://c.tieba.baidu.com/p/9556677889?share=9105&fr=sharewise&pn=3 点击查看'
+  );
+  assert.deepEqual(mixedWechat, { kind: 'thread', tid: '9556677889', page: 3 });
+  assert.equal(buildTiebaRouteFromLink(mixedWechat!), '/thread/9556677889?page=3');
+
+  // 5. Baidu checkurl redirect wrapper unwrapping
+  const checkWrapped = parseTiebaInternalLink(
+    'https://tieba.baidu.com/mo/q/checkurl?url=https%3A%2F%2Ftieba.baidu.com%2Fp%2F9112233445'
+  );
+  assert.deepEqual(checkWrapped, { kind: 'thread', tid: '9112233445', page: undefined });
+
+  // 6. Short redirect URL extraction (mr.baidu.com)
+  const shortUrl = extractTiebaShortRedirectUrl(
+    '贴吧分享：https://mr.baidu.com/r/1aBcDeFg?f=cp&u=123456，复制到贴吧打开'
+  );
+  assert.equal(shortUrl, 'https://mr.baidu.com/r/1aBcDeFg?f=cp&u=123456');
+  assert.equal(
+    extractTiebaShortRedirectUrl('https://tieba.baidu.com/p/9112233445'),
+    null
+  );
 });
