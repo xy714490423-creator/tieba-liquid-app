@@ -2,10 +2,13 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useEffect, useState } from 'react';
 
 import {
+  clampAiFloorLimit,
   DEFAULT_AI_PROFILES,
   getActiveRoute,
   getProviderById,
   makeSlotKey,
+  resolveSlotModelValue,
+  stripLegacyBuiltInProfiles,
   type AiBillingRoute,
   type AiProtocol,
   type AiProviderDefinition,
@@ -51,7 +54,7 @@ export function createDefaultAiConfig(): AiAssistantConfig {
   return {
     enabled: true,
     activeProviderId: 'google_ai_studio',
-    activeProfileId: 'builtin_google',
+    activeProfileId: null,
     floorLimit: 50,
     autoVision: true,
     selectedRoutes: {
@@ -66,11 +69,6 @@ export function createDefaultAiConfig(): AiAssistantConfig {
   };
 }
 
-function clampFloorLimit(raw: number): number {
-  if (!Number.isFinite(raw)) return 50;
-  return Math.max(20, Math.min(150, Math.round(raw / 10) * 10));
-}
-
 function mergeHydratedConfig(raw: unknown): AiAssistantConfig {
   const base = createDefaultAiConfig();
   if (!raw || typeof raw !== 'object') return base;
@@ -81,15 +79,10 @@ function mergeHydratedConfig(raw: unknown): AiAssistantConfig {
   );
 
   const savedProfiles = Array.isArray(obj.profiles)
-    ? (obj.profiles as AiSavedProfile[]).filter(
-        (p) => p && typeof p.id === 'string' && typeof p.name === 'string'
-      )
+    ? stripLegacyBuiltInProfiles(obj.profiles as AiSavedProfile[])
     : [];
-  const existingIds = new Set(savedProfiles.map((p) => p.id));
-  const mergedProfiles = [
-    ...DEFAULT_AI_PROFILES.filter((d) => !existingIds.has(d.id)),
-    ...savedProfiles,
-  ];
+  const mergedProfiles = [...savedProfiles];
+  const validProfileIds = new Set(mergedProfiles.map((p) => p.id));
 
   const slots: Record<string, AiSlotConfig> = {};
   if (obj.slots && typeof obj.slots === 'object') {
@@ -111,14 +104,19 @@ function mergeHydratedConfig(raw: unknown): AiAssistantConfig {
     }
   }
 
+  const nextActiveProfileId =
+    typeof obj.activeProfileId === 'string' && validProfileIds.has(obj.activeProfileId)
+      ? obj.activeProfileId
+      : null;
+
   return {
     enabled: typeof obj.enabled === 'boolean' ? obj.enabled : base.enabled,
     activeProviderId: provider.id,
-    activeProfileId:
-      typeof obj.activeProfileId === 'string' || obj.activeProfileId === null
-        ? obj.activeProfileId
-        : base.activeProfileId,
-    floorLimit: clampFloorLimit(Number(obj.floorLimit)),
+    activeProfileId: nextActiveProfileId,
+    floorLimit:
+      typeof obj.floorLimit === 'number'
+        ? clampAiFloorLimit(obj.floorLimit)
+        : base.floorLimit,
     autoVision: typeof obj.autoVision === 'boolean' ? obj.autoVision : base.autoVision,
     selectedRoutes: {
       ...base.selectedRoutes,
@@ -226,7 +224,7 @@ export function getSlotForConfig(
   if (existing) {
     return {
       ...existing,
-      model: existing.model || provider.models[0] || '',
+      model: resolveSlotModelValue(existing.model, provider.models[0] || ''),
     };
   }
   return {
@@ -247,10 +245,10 @@ export function resolveEffectiveAiRuntime(config: AiAssistantConfig): EffectiveA
   const defaultUrl = route ? route.baseUrl : provider.defaultBaseUrl;
   const baseUrl = (slot.customUrl && slot.customUrl.trim()) || defaultUrl;
   const apiKey = slot.apiKey.trim();
-  const model = slot.model.trim() || provider.models[0] || '';
+  const model = slot.model.trim();
   const isConfigured = Boolean(baseUrl && model && (apiKey || provider.keyOptional));
   const routeSuffix = route ? `(${route.shortTag})` : '';
-  const shortLabel = `${provider.shortName}${routeSuffix} · ${model || '未选模型'}`;
+  const shortLabel = `${provider.shortName}${routeSuffix} · ${model || '未填写模型'}`;
   const displayLabel = `${provider.name}${route ? ` · ${route.shortTag}` : ''}`;
 
   return {
@@ -273,11 +271,10 @@ export function resolveEffectiveAiRuntime(config: AiAssistantConfig): EffectiveA
 export async function recordVerifiedModel(
   slotKey: string,
   model: string,
-  providerId: AiProviderId
+  _providerId: AiProviderId
 ): Promise<void> {
   const cleanModel = model.trim();
   if (!cleanModel) return;
-  const provider = getProviderById(providerId);
   await updateAiConfig((prev) => {
     const existing = prev.slots[slotKey] || {
       apiKey: '',
@@ -295,7 +292,7 @@ export async function recordVerifiedModel(
         ...prev.slots,
         [slotKey]: {
           ...existing,
-          model: existing.model || provider.models[0] || cleanModel,
+          model: existing.model.trim() || cleanModel,
           recentModels: nextRecent,
           lastVerifiedAt: Date.now(),
         },

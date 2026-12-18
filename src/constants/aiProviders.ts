@@ -361,37 +361,34 @@ export const AI_PROVIDERS: AiProviderDefinition[] = [
   },
 ];
 
-export const DEFAULT_AI_PROFILES: AiSavedProfile[] = [
-  {
-    id: 'builtin_google',
-    name: '谷歌官KEY',
-    providerId: 'google_ai_studio',
-    model: 'gemini-4-hydrogen',
-    builtIn: true,
-  },
-  {
-    id: 'builtin_volcengine',
-    name: '火山方舟',
-    providerId: 'volcengine',
-    routeId: 'plan',
-    model: 'doubao-1-5-pro-32k',
-    builtIn: true,
-  },
-  {
-    id: 'builtin_deepseek',
-    name: 'DeepSeek',
-    providerId: 'deepseek',
-    model: 'deepseek-chat',
-    builtIn: true,
-  },
-  {
-    id: 'builtin_custom',
-    name: '自定义/本地',
-    providerId: 'openai_custom',
-    model: 'gpt-4o-mini',
-    builtIn: true,
-  },
-];
+export const DEFAULT_AI_PROFILES: AiSavedProfile[] = [];
+
+export const AI_FLOOR_LIMIT_OPTIONS = [20, 40, 50, 80, 120, 0] as const;
+export const AI_ALL_FLOORS_SAFETY_CAP = 500;
+
+export function clampAiFloorLimit(raw: number): number {
+  if (raw === 0) return 0;
+  if (!Number.isFinite(raw) || raw < 0) return 50;
+  return Math.max(20, Math.min(120, Math.round(raw / 10) * 10));
+}
+
+export function stripLegacyBuiltInProfiles(profiles: AiSavedProfile[]): AiSavedProfile[] {
+  return profiles.filter(
+    (p) =>
+      Boolean(p) &&
+      typeof p.id === 'string' &&
+      typeof p.name === 'string' &&
+      !p.builtIn &&
+      !p.id.startsWith('builtin_')
+  );
+}
+
+export function resolveSlotModelValue(
+  existingModel: string | undefined,
+  fallbackDefault: string
+): string {
+  return typeof existingModel === 'string' ? existingModel : fallbackDefault;
+}
 
 export function getProviderById(id: string | undefined): AiProviderDefinition {
   return AI_PROVIDERS.find((p) => p.id === id) || AI_PROVIDERS[0];

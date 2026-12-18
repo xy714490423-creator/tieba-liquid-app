@@ -57,6 +57,9 @@ export default function AiSettingsScreen() {
   const activeModel = runtime.model;
 
   const modelSourceBadge = useMemo(() => {
+    if (!activeModel) {
+      return { text: '未填写', bg: palette.dangerSoft, color: palette.danger };
+    }
     if (slot.recentModels.includes(activeModel)) {
       return { text: '最近已验证', bg: palette.successSoft, color: palette.success };
     }
@@ -286,7 +289,7 @@ export default function AiSettingsScreen() {
                 启用 AI 助手
               </Text>
               <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.subText, { color: palette.textMuted }]}>
-                关闭后隐藏帖子顶栏「✨ AI」、单楼问 AI 与回帖润色入口
+                关闭后隐藏帖子顶栏「✨ AI」与回帖润色入口
               </Text>
             </View>
             <Switch
@@ -322,40 +325,56 @@ export default function AiSettingsScreen() {
             </Pressable>
           </View>
 
-          <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.chipStrip}>
-            {config.profiles.map((prof) => {
-              const active = config.activeProfileId === prof.id;
-              return (
-                <Pressable
-                  key={prof.id}
-                  onPress={() => handleApplyProfile(prof)}
-                  onLongPress={() => handleDeleteProfile(prof)}
-                  style={[
-                    styles.profileChip,
-                    {
-                      backgroundColor: active ? palette.accentSoft : palette.surfaceAlt,
-                      borderColor: active ? palette.accent : palette.glassBorder,
-                    },
-                  ]}
-                >
-                  <Text
-                    {...ANDROID_SAFE_TEXT_PROPS}
+          {config.profiles.length === 0 ? (
+            <View
+              style={[
+                styles.emptyPresetBox,
+                { backgroundColor: palette.surfaceAlt, borderColor: palette.divider },
+              ]}
+            >
+              <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.emptyPresetText, { color: palette.textMuted }]}>
+                暂无保存的预设，配置好下方连接后点右上角「+ 另存预设」即可一键保存切换
+              </Text>
+            </View>
+          ) : (
+            <ScrollView
+              horizontal
+              showsHorizontalScrollIndicator={false}
+              style={styles.chipScroll}
+              contentContainerStyle={styles.chipStrip}
+            >
+              {config.profiles.map((prof) => {
+                const active = config.activeProfileId === prof.id;
+                return (
+                  <Pressable
+                    key={prof.id}
+                    onPress={() => handleApplyProfile(prof)}
+                    onLongPress={() => handleDeleteProfile(prof)}
                     style={[
-                      styles.profileChipText,
-                      { color: active ? palette.accent : palette.textSecondary },
+                      styles.profileChip,
+                      {
+                        backgroundColor: active ? palette.accentSoft : palette.surfaceAlt,
+                        borderColor: active ? palette.accent : palette.glassBorder,
+                      },
                     ]}
                   >
-                    {prof.name}
-                  </Text>
-                  {!prof.builtIn ? (
+                    <Text
+                      {...ANDROID_SAFE_TEXT_PROPS}
+                      style={[
+                        styles.profileChipText,
+                        { color: active ? palette.accent : palette.textSecondary },
+                      ]}
+                    >
+                      {prof.name}
+                    </Text>
                     <Pressable onPress={() => handleDeleteProfile(prof)} hitSlop={6}>
                       <Ionicons name="close-circle" size={14} color={palette.textMuted} />
                     </Pressable>
-                  ) : null}
-                </Pressable>
-              );
-            })}
-          </ScrollView>
+                  </Pressable>
+                );
+              })}
+            </ScrollView>
+          )}
         </View>
 
         <View
@@ -579,23 +598,34 @@ export default function AiSettingsScreen() {
             </View>
 
             <View style={styles.modelRow}>
-              <TextInput
-                value={slot.model}
-                onChangeText={(txt) => updateCurrentSlot({ model: txt })}
-                placeholder={provider.modelPlaceholder || '输入任意模型 ID 或点右侧选择'}
-                placeholderTextColor={palette.textMuted}
-                autoCapitalize="none"
-                autoCorrect={false}
+              <View
                 style={[
-                  styles.textInput,
-                  styles.modelInputFlex,
+                  styles.modelInputWrap,
                   {
                     backgroundColor: palette.surfaceAlt,
-                    borderColor: palette.accent,
-                    color: palette.text,
+                    borderColor: activeModel ? palette.accent : palette.danger,
                   },
                 ]}
-              />
+              >
+                <TextInput
+                  value={slot.model}
+                  onChangeText={(txt) => updateCurrentSlot({ model: txt })}
+                  placeholder={provider.modelPlaceholder || '输入任意模型 ID 或点右侧选择'}
+                  placeholderTextColor={palette.textMuted}
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                  style={[styles.modelInputInner, { color: palette.text }]}
+                />
+                {slot.model.length > 0 ? (
+                  <Pressable
+                    onPress={() => updateCurrentSlot({ model: '' })}
+                    hitSlop={8}
+                    style={styles.clearModelBtn}
+                  >
+                    <Ionicons name="close-circle" size={17} color={palette.textMuted} />
+                  </Pressable>
+                ) : null}
+              </View>
               <Pressable
                 onPress={() => {
                   setModelSearch('');
@@ -632,11 +662,11 @@ export default function AiSettingsScreen() {
               省流 / 追问默认读取楼层上限
             </Text>
             <Text style={[styles.floorNumText, { color: palette.accent }]}>
-              {config.floorLimit} 层
+              {config.floorLimit === 0 ? '全部（≤500层）' : `${config.floorLimit} 层`}
             </Text>
           </View>
           <View style={styles.floorStepRow}>
-            {[20, 40, 50, 80, 120].map((cap) => {
+            {[20, 40, 50, 80, 120, 0].map((cap) => {
               const active = config.floorLimit === cap;
               return (
                 <Pressable
@@ -656,12 +686,19 @@ export default function AiSettingsScreen() {
                       { color: active ? palette.accentText : palette.textSecondary },
                     ]}
                   >
-                    {cap}楼
+                    {cap === 0 ? '全部' : `${cap}楼`}
                   </Text>
                 </Pressable>
               );
             })}
           </View>
+          {config.floorLimit === 0 ? (
+            <View style={[styles.routeHintBox, { backgroundColor: palette.goldSoft }]}>
+              <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.routeHintText, { color: palette.gold }]}>
+                「全部」会顺序多页抓楼（硬上限 500 层防风控），超长帖自动保留首尾并抽样中间楼层，消耗额度与耗时相对更高。
+              </Text>
+            </View>
+          ) : null}
 
           <View style={[styles.switchRow, styles.dividerTop, { borderTopColor: palette.divider }]}>
             <View style={{ flex: 1, gap: 2 }}>
@@ -670,7 +707,7 @@ export default function AiSettingsScreen() {
               </Text>
               <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.subText, { color: palette.textMuted }]}>
                 {provider.supportsVision
-                  ? '省流和追问时最多附带 2 张配图一并理解'
+                  ? '省流和追问时默认附带主楼/指定楼层配图（最多 2 张）；追问相册传图最多 10 张'
                   : '当前服务商以纯文本为主，已自动跳过传图'}
               </Text>
             </View>
@@ -1035,6 +1072,15 @@ const styles = StyleSheet.create({
   },
   miniBtn: { paddingHorizontal: 10, paddingVertical: 5, borderRadius: 8 },
   miniBtnText: { fontSize: 12, fontWeight: '700' },
+  emptyPresetBox: {
+    borderRadius: 11,
+    borderWidth: 1,
+    borderStyle: 'dashed',
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+  },
+  emptyPresetText: { fontSize: 12, lineHeight: 18 },
+  chipScroll: { flexGrow: 0, flexShrink: 0 },
   chipStrip: { gap: 8 },
   profileChip: {
     flexDirection: 'row',
@@ -1095,6 +1141,23 @@ const styles = StyleSheet.create({
   },
   helperText: { fontSize: 11.5, lineHeight: 17 },
   modelRow: { flexDirection: 'row', alignItems: 'center', gap: 8 },
+  modelInputWrap: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    borderRadius: 12,
+    borderWidth: 1,
+    paddingLeft: 12,
+    paddingRight: 8,
+  },
+  modelInputInner: {
+    flex: 1,
+    paddingVertical: 10,
+    fontSize: 13,
+  },
+  clearModelBtn: {
+    padding: 3,
+  },
   modelInputFlex: { flex: 1 },
   pickerTriggerBtn: {
     paddingHorizontal: 12,
@@ -1104,11 +1167,13 @@ const styles = StyleSheet.create({
   },
   pickerTriggerText: { fontSize: 12.5, fontWeight: '800' },
   floorNumText: { fontSize: 13.5, fontWeight: '800' },
-  floorStepRow: { flexDirection: 'row', gap: 7 },
+  floorStepRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 6 },
   capChip: {
-    flex: 1,
+    flexGrow: 1,
+    minWidth: 50,
     alignItems: 'center',
     paddingVertical: 7,
+    paddingHorizontal: 6,
     borderRadius: 10,
     borderWidth: 1,
   },

@@ -47,6 +47,7 @@ export interface AiThreadFloorInput {
   isOp?: boolean;
   text: string;
   imageUrls?: string[];
+  page?: number;
 }
 
 export interface AiSummaryBullet {
@@ -70,6 +71,7 @@ export interface AiThreadSummaryData {
   bullets: AiSummaryBullet[];
   stances: AiSummaryStance[];
   jargons: AiSummaryJargon[];
+  suggestedQuestions?: string[];
   latencyMs?: number;
   model?: string;
 }
@@ -206,6 +208,12 @@ export function formatFriendlyAiHttpError(status: number, detail: string): AiReq
   if (status === 404) {
     return new AiRequestError(
       `接口地址或模型 ID 不存在 (404)，请检查模型名称与端点路径${shortDetail}`,
+      { status }
+    );
+  }
+  if (status === 413) {
+    return new AiRequestError(
+      `所选图片或内容总体积超过接口限制 (413)，建议删减几张图片后再发${shortDetail}`,
       { status }
     );
   }
@@ -612,6 +620,70 @@ export async function testAiConnection(
   };
 }
 
+export function stripHtmlTags(raw: string): string {
+  if (!raw) return '';
+  return raw
+    .replace(/<br\s*\/?>/gi, ' ')
+    .replace(/<[^>]+>/g, '')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&#x27;|&apos;/gi, "'")
+    .replace(/&amp;/gi, '&')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function extractMentionedFloorsFromQuestion(question: string): number[] {
+  if (!question) return [];
+  const found: number[] = [];
+  const regex = /#(\d{1,5})\b|第?\s*(\d{1,5})\s*楼/g;
+  let m: RegExpExecArray | null;
+  while ((m = regex.exec(question)) !== null) {
+    const n = Number(m[1] || m[2]);
+    if (Number.isFinite(n) && n >= 0 && !found.includes(n)) {
+      found.push(n);
+    }
+  }
+  return found.slice(0, 6);
+}
+
+export function extractAllFloorRefsFromReply(text: string): number[] {
+  if (!text) return [];
+  const found: number[] = [];
+  const regex = /#(\d{1,5})\b|第?\s*(\d{1,5})\s*楼/g;
+  let m: RegExpExecArray | null;
+  while ((m = regex.exec(text)) !== null) {
+    const n = Number(m[1] || m[2]);
+    if (Number.isFinite(n) && n >= 0 && !found.includes(n)) {
+      found.push(n);
+    }
+  }
+  return found.slice(0, 16);
+}
+
+export function findMentionedAuthorsInQuestion(
+  question: string,
+  floors: AiThreadFloorInput[]
+): string[] {
+  const qLower = question.trim().toLowerCase();
+  if (!qLower || floors.length === 0) return [];
+  const matched: string[] = [];
+  const seen = new Set<string>();
+  for (const fl of floors) {
+    const author = (fl.author || '').trim();
+    if (author.length < 2) continue;
+    const key = author.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    if (qLower.includes(key)) {
+      matched.push(author);
+    }
+  }
+  return matched;
+}
+
 export function buildThreadContextText(opts: {
   communityName: string;
   boardName?: string;
@@ -619,35 +691,115 @@ export function buildThreadContextText(opts: {
   floors: AiThreadFloorInput[];
   maxFloors?: number;
   maxTotalChars?: number;
+  priorityAuthors?: string[];
+  priorityFloors?: number[];
 }): { contextText: string; includedCount: number } {
-  const maxFloors = Math.max(1, opts.maxFloors ?? 50);
-  const maxTotalChars = Math.max(2000, opts.maxTotalChars ?? 13500);
-  const lines: string[] = [
+  const isAll = opts.maxFloors === 0;
+  const effectiveMaxFloors = isAll
+    ? Math.min(opts.floors.length, 500)
+    : Math.max(1, opts.maxFloors ?? 50);
+  const defaultChars = isAll ? 56000 : effectiveMaxFloors > 50 ? 22000 : 13500;
+  const maxTotalChars = Math.max(2000, opts.maxTotalChars ?? defaultChars);
+
+  const headerLines: string[] = [
     `【社区】${opts.communityName}${opts.boardName ? ` · ${opts.boardName}` : ''}`,
-    `【标题】${opts.title || '（无标题）'}`,
+    `【标题】${stripHtmlTags(opts.title || '（无标题）')}`,
     '【楼层内容】',
   ];
-  let usedChars = lines.join('\n').length;
-  let includedCount = 0;
+  const headerLen = headerLines.join('\n').length;
 
-  for (const fl of opts.floors.slice(0, maxFloors)) {
-    const cleanText = fl.text.replace(/\s+/g, ' ').trim();
+  const candidates = opts.floors.slice(0, effectiveMaxFloors);
+  if (candidates.length === 0) {
+    return { contextText: headerLines.join('\n'), includedCount: 0 };
+  }
+
+  const formattedEntries = candidates.map((fl, idx) => {
+    const cleanText = stripHtmlTags(fl.text);
     const imgHint =
       fl.imageUrls && fl.imageUrls.length > 0 ? ` [含${fl.imageUrls.length}张配图]` : '';
     const body = cleanText ? cleanText.slice(0, 560) : imgHint ? '(纯图回复)' : '(空内容)';
     const opTag = fl.isOp ? '[楼主]' : '';
     const entry = `${fl.floorLabel} ${fl.author}${opTag}：${body}${imgHint}`;
-    if (usedChars + entry.length + 1 > maxTotalChars && includedCount > 0) {
-      break;
-    }
-    lines.push(entry);
-    usedChars += entry.length + 1;
-    includedCount += 1;
+    return { idx, fl, entry };
+  });
+
+  const totalNeeded =
+    headerLen + formattedEntries.reduce((sum, item) => sum + item.entry.length + 1, 0);
+
+  if (totalNeeded <= maxTotalChars) {
+    return {
+      contextText: [...headerLines, ...formattedEntries.map((i) => i.entry)].join('\n'),
+      includedCount: formattedEntries.length,
+    };
   }
 
+  const priorityAuthorSet = new Set(
+    (opts.priorityAuthors || []).map((a) => a.trim().toLowerCase()).filter(Boolean)
+  );
+  const priorityFloorSet = new Set(opts.priorityFloors || []);
+
+  const selectedIndices = new Set<number>();
+  let usedChars = headerLen;
+
+  const tryAdd = (index: number): boolean => {
+    if (selectedIndices.has(index)) return true;
+    const item = formattedEntries[index];
+    if (!item) return false;
+    if (usedChars + item.entry.length + 1 > maxTotalChars && selectedIndices.size > 0) {
+      return false;
+    }
+    selectedIndices.add(index);
+    usedChars += item.entry.length + 1;
+    return true;
+  };
+
+  // 1. Always preserve OP first
+  tryAdd(0);
+
+  // 2. Preserve explicitly mentioned authors & floor numbers 100% first
+  if (priorityAuthorSet.size > 0 || priorityFloorSet.size > 0) {
+    for (const item of formattedEntries) {
+      const authorLower = (item.fl.author || '').trim().toLowerCase();
+      if (priorityAuthorSet.has(authorLower) || priorityFloorSet.has(item.fl.floor)) {
+        tryAdd(item.idx);
+      }
+    }
+  }
+
+  // 3. Preserve early context (head) + latest replies (tail)
+  const headLimit = Math.min(formattedEntries.length, 18);
+  for (let i = 1; i < headLimit; i++) {
+    tryAdd(i);
+  }
+  const tailStart = Math.max(headLimit, formattedEntries.length - 16);
+  for (let i = formattedEntries.length - 1; i >= tailStart; i--) {
+    tryAdd(i);
+  }
+
+  // 4. Evenly sample middle floors with remaining character budget
+  const middleIndices: number[] = [];
+  for (let i = headLimit; i < tailStart; i++) {
+    if (!selectedIndices.has(i)) middleIndices.push(i);
+  }
+  if (middleIndices.length > 0 && usedChars < maxTotalChars) {
+    const remainingBudget = maxTotalChars - usedChars;
+    const avgLen =
+      middleIndices.reduce((s, idx) => s + formattedEntries[idx].entry.length + 1, 0) /
+      middleIndices.length;
+    const targetCount = Math.max(1, Math.floor(remainingBudget / Math.max(40, avgLen)));
+    const stride = Math.max(1, Math.floor(middleIndices.length / targetCount));
+    for (let pos = 0; pos < middleIndices.length; pos += stride) {
+      if (!tryAdd(middleIndices[pos])) break;
+    }
+  }
+
+  const orderedEntries = Array.from(selectedIndices)
+    .sort((a, b) => a - b)
+    .map((idx) => formattedEntries[idx].entry);
+
   return {
-    contextText: lines.join('\n'),
-    includedCount,
+    contextText: [...headerLines, ...orderedEntries].join('\n'),
+    includedCount: orderedEntries.length,
   };
 }
 
@@ -681,18 +833,19 @@ export function parseThreadSummaryJson(rawText: string): AiThreadSummaryData {
     const parsed = JSON.parse(jsonCandidate) as Record<string, unknown>;
     const conclusion =
       typeof parsed.conclusion === 'string' && parsed.conclusion.trim()
-        ? parsed.conclusion.trim()
+        ? stripHtmlTags(parsed.conclusion)
         : '';
 
     const rawBullets = Array.isArray(parsed.bullets) ? parsed.bullets : [];
     const bullets: AiSummaryBullet[] = rawBullets
       .map((item) => {
         if (typeof item === 'string' && item.trim()) {
-          return { text: item.trim(), floors: extractFloorNumbersFromText(item) };
+          const clean = stripHtmlTags(item);
+          return clean ? { text: clean, floors: extractFloorNumbersFromText(clean) } : null;
         }
         if (item && typeof item === 'object') {
           const obj = item as Record<string, unknown>;
-          const text = String(obj.text || obj.point || '').trim();
+          const text = stripHtmlTags(String(obj.text || obj.point || ''));
           if (!text) return null;
           const floors = Array.isArray(obj.floors)
             ? obj.floors
@@ -711,13 +864,13 @@ export function parseThreadSummaryJson(rawText: string): AiThreadSummaryData {
       .map((item) => {
         if (!item || typeof item !== 'object') return null;
         const obj = item as Record<string, unknown>;
-        const label = String(obj.label || obj.side || '').trim();
+        const label = stripHtmlTags(String(obj.label || obj.side || ''));
         if (!label) return null;
         const pctNum = Number(obj.percent);
         const percent = Number.isFinite(pctNum)
           ? Math.max(0, Math.min(100, Math.round(pctNum)))
           : 0;
-        const detail = String(obj.detail || '').trim();
+        const detail = stripHtmlTags(String(obj.detail || ''));
         return { label, percent, detail };
       })
       .filter((x): x is AiSummaryStance => x !== null)
@@ -728,13 +881,26 @@ export function parseThreadSummaryJson(rawText: string): AiThreadSummaryData {
       .map((item) => {
         if (!item || typeof item !== 'object') return null;
         const obj = item as Record<string, unknown>;
-        const term = String(obj.term || obj.word || '').trim();
-        const explain = String(obj.explain || obj.meaning || '').trim();
+        const term = stripHtmlTags(String(obj.term || obj.word || ''));
+        const explain = stripHtmlTags(String(obj.explain || obj.meaning || ''));
         if (!term || !explain) return null;
         return { term, explain };
       })
       .filter((x): x is AiSummaryJargon => x !== null)
       .slice(0, 6);
+
+    const rawSuggested = Array.isArray(parsed.suggestedQuestions)
+      ? parsed.suggestedQuestions
+      : Array.isArray(parsed.followUpQuestions)
+        ? parsed.followUpQuestions
+        : [];
+    const suggestedQuestions = Array.from(
+      new Set(
+        rawSuggested
+          .map((q) => (typeof q === 'string' ? stripHtmlTags(q) : ''))
+          .filter((q) => q.length >= 4 && q.length <= 32)
+      )
+    ).slice(0, 4);
 
     if (conclusion || bullets.length > 0) {
       return {
@@ -742,6 +908,7 @@ export function parseThreadSummaryJson(rawText: string): AiThreadSummaryData {
         bullets,
         stances,
         jargons,
+        suggestedQuestions,
       };
     }
   } catch {
@@ -750,17 +917,18 @@ export function parseThreadSummaryJson(rawText: string): AiThreadSummaryData {
 
   const plainLines = stripped
     .split(/\r?\n/)
-    .map((l) => l.replace(/^[-*•\d.)\s]+/, '').trim())
+    .map((l) => stripHtmlTags(l.replace(/^[-*•\d.)\s]+/, '')))
     .filter(Boolean);
 
   return {
-    conclusion: plainLines[0] || stripped.slice(0, 180) || '已完成本帖内容归纳。',
+    conclusion: plainLines[0] || stripHtmlTags(stripped).slice(0, 180) || '已完成本帖内容归纳。',
     bullets: plainLines.slice(1, 5).map((line) => ({
       text: line,
       floors: extractFloorNumbersFromText(line),
     })),
     stances: [],
     jargons: [],
+    suggestedQuestions: [],
   };
 }
 
@@ -786,11 +954,12 @@ export async function summarizeThreadWithAi(opts: {
     `你是${opts.communityName}论坛的高效省流助手。请严格只输出一段合法 JSON（不要 Markdown 代码块，不要多余前后缀），字段结构如下：`,
     '{',
     '  "conclusion": "一句话说清帖子核心问题和楼内主流结论（40~80字）",',
-    '  "bullets": [{"text": "干货/关键事实或避坑要点（精炼）", "floors": [1, 14]}],',
+    '  "bullets": [{"text": "干货/关键事实或要点（精炼）", "floors": [1, 14]}],',
     '  "stances": [{"label": "主要观点或阵营简称", "percent": 60, "detail": "一句话说明该观点理由"}],',
-    '  "jargons": [{"term": "帖中出现的黑话/缩写/专有名词", "explain": "大白话解释"}]',
+    '  "jargons": [{"term": "帖中出现的黑话/缩写/专有名词", "explain": "大白话解释"}],',
+    '  "suggestedQuestions": ["紧扣本帖内容、读者最想接着追问的短问题1（≤16字）", "短问题2（≤16字）", "短问题3（≤16字）"]',
     '}',
-    '要求：bullets 给 3~4 条；stances 给 2~3 条且 percent 总和为 100（无明显争议也可按讨论重心分配）；jargons 若帖中无黑话或术语可返回空数组 []；floors 填阿拉伯楼层号。',
+    '要求：bullets 给 3~4 条；stances 给 2~3 条且 percent 总和为 100（无明显争议也可按讨论重心分配）；jargons 若帖中无黑话或术语可返回空数组 []；suggestedQuestions 必须贴合本帖实际话题（不要套用无关模板）；floors 填阿拉伯楼层号。',
   ].join('\n');
 
   const res = await callAiChat({
@@ -803,7 +972,7 @@ export async function summarizeThreadWithAi(opts: {
         images: opts.images && opts.images.length > 0 ? opts.images : undefined,
       },
     ],
-    maxTokens: 1600,
+    maxTokens: 1800,
     fetchImpl: opts.fetchImpl,
   });
 
@@ -831,24 +1000,29 @@ export async function askThreadWithAi(opts: {
   focusFloorNote?: string;
   fetchImpl?: typeof fetch;
 }): Promise<AiChatResponse> {
+  const priorityAuthors = findMentionedAuthorsInQuestion(opts.question, opts.floors);
+  const priorityFloors = extractMentionedFloorsFromQuestion(opts.question);
   const { contextText } = buildThreadContextText({
     communityName: opts.communityName,
     boardName: opts.boardName,
     title: opts.title,
     floors: opts.floors,
     maxFloors: opts.maxFloors,
+    priorityAuthors,
+    priorityFloors,
   });
 
   const systemPrompt = [
     `你是${opts.communityName}贴内阅读助手，负责结合当前帖子楼层（和附带配图）准确、简洁地回答用户提问。`,
     '回答要求：',
-    '1. 优先依据帖内事实回答，引用具体楼层时标注如 14楼 或 #14；',
-    '2. 若帖内没提到，如实说明后再结合常识补充；',
-    '3. 用中文清晰分段回答，避免啰嗦和套话。',
+    '1. 优先依据帖内事实回答，引用具体楼层时统一标注为 #数字 格式（如 #6、#14、#23），方便客户端生成可跳转楼层标签；',
+    '2. 若用户询问某位 ID 在本帖的发言或观点，请把该用户在本帖出现的所有楼层按顺序逐层列出，每一层都务必标出对应 #楼号；',
+    '3. 若帖内没提到或当前未抓取到对应楼层，如实说明后再结合常识补充；',
+    '4. 用中文清晰分段回答，避免啰嗦和套话。',
     '',
     '以下是当前帖子上下文：',
     contextText,
-    opts.focusFloorNote ? `\n【用户特别关注的楼层】\n${opts.focusFloorNote}` : '',
+    opts.focusFloorNote ? `\n【用户特别关注的楼层】\n${stripHtmlTags(opts.focusFloorNote)}` : '',
   ].join('\n');
 
   const trimmedHistory = opts.history.slice(-8);
@@ -865,7 +1039,7 @@ export async function askThreadWithAi(opts: {
     ...opts.endpoint,
     systemPrompt,
     messages,
-    maxTokens: 1500,
+    maxTokens: 1600,
     fetchImpl: opts.fetchImpl,
   });
 }
@@ -889,10 +1063,8 @@ export async function polishReplyWithAi(opts: {
     concise: '大幅精简冗余废话，保留核心意思，直白好读，字数压缩到更短。',
     polite: '语气诚恳友善、礼貌自然，适合求助帖或和平交流，不显得生硬奉承。',
     veteran:
-      opts.community === 'nga'
-        ? '改成 NGA 坛友常见的自然口语风格（轻松、接地气、像老坛友聊天，不要尬用过时梗）。'
-        : '改成百度贴吧老哥常见的轻松自然口语风格（接地气、简练有网感，不要攻击性脏话）。',
-    structured: '把问题或观点整理成清晰的 1/2/3 条理结构，方便楼主和吧友一眼看懂回复。',
+      '改成尖锐接地气的「阴阳怪气」坛友口语反讽风格：1) 先用大白话直接点破对方的小心思、双标或逻辑漏洞，再紧跟一句反问或对比回旋镖拆台；2) 全程真人短平快口语，控制在 1~2 句话内，不长篇大论；3) 严禁 AI 腔和书面客套（绝对不用破折号“——”，不用“不得不说/真有远见/确实/替您规划/格局打开/某种程度上”等书面词）；4) 严禁脏话粗口、人身诅咒及地域/群体歧视攻击，只针对言论逻辑犀利回怼。',
+    structured: '把观点、论据或问题整理成清晰的 1/2/3 条理结构，重点突出、逻辑清楚，方便楼主和吧友一眼看懂。',
   };
 
   const systemPrompt = [

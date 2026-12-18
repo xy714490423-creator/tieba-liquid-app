@@ -19,8 +19,8 @@ import { useAiConfig } from '@/services/aiStorage';
 const POLISH_ITEMS: Array<{ key: AiPolishStyle; label: string }> = [
   { key: 'concise', label: '更精简' },
   { key: 'polite', label: '更礼貌' },
-  { key: 'veteran', label: '贴吧老哥风' },
-  { key: 'structured', label: '条理提问' },
+  { key: 'veteran', label: '阴阳怪气' },
+  { key: 'structured', label: '条理清晰' },
 ];
 
 export function AiPolishBar({
@@ -142,6 +142,7 @@ export function AiPolishBar({
         horizontal
         showsHorizontalScrollIndicator={false}
         keyboardShouldPersistTaps="always"
+        style={styles.chipScroll}
         contentContainerStyle={styles.chipRow}
       >
         {POLISH_ITEMS.map((item) => {
@@ -207,6 +208,7 @@ const styles = StyleSheet.create({
   title: { fontSize: 12, fontWeight: '800' },
   modelMini: { fontSize: 11, flex: 1 },
   restoreText: { fontSize: 11.5, fontWeight: '700' },
+  chipScroll: { flexGrow: 0, flexShrink: 0 },
   chipRow: { gap: 6 },
   chip: {
     flexDirection: 'row',

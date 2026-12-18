@@ -354,11 +354,16 @@ export default function ThreadDetailScreen() {
   const { config: aiConfig, runtime: aiRuntime } = useAiConfig();
   const [aiSummaryVisible, setAiSummaryVisible] = useState(false);
   const [aiSummaryLoading, setAiSummaryLoading] = useState(false);
+  const [aiSummaryStatus, setAiSummaryStatus] = useState<string | null>(null);
   const [aiSummaryError, setAiSummaryError] = useState<string | null>(null);
   const [aiSummaryData, setAiSummaryData] = useState<AiThreadSummaryData | null>(null);
   const [aiSummaryFloorCount, setAiSummaryFloorCount] = useState(0);
+  const [aiCollectedFloors, setAiCollectedFloors] = useState<AiThreadFloorInput[] | null>(null);
   const [aiChatVisible, setAiChatVisible] = useState(false);
   const [aiChatFocusFloor, setAiChatFocusFloor] = useState<AiChatFocusFloor | null>(null);
+  const aiFetchAbortRef = useRef<{ aborted: boolean }>({ aborted: false });
+  const floorToPageMapRef = useRef<Map<number, number>>(new Map());
+  const pendingJumpFloorRef = useRef<number | null>(null);
 
   // In-place tree-nested sub-floor expansion state + long sub-post text toggle
   const [inlineSubMap, setInlineSubMap] = useState<Record<string, InlineSubFloorState>>({});
@@ -409,26 +414,35 @@ export default function ThreadDetailScreen() {
     async (
       targetPage: number,
       isRefresh = false,
-      scrollToBottom = false
+      scrollToBottom = false,
+      sortOverride?: 'asc' | 'desc' | 'hot'
     ): Promise<TiebaThreadDetail | null> => {
       if (!tid) return null;
       if (!isRefresh) setLoading(true);
       setErrorMsg(null);
+      const effectiveSort = sortOverride ?? sortMode;
       try {
         const res = await tiebaApi.fetchThreadDetail({
           tid,
           page: targetPage,
           lzOnly,
-          sortMode,
+          sortMode: effectiveSort,
           session,
         });
         setDetail(res);
         setPage(res.currentPage);
+        if (effectiveSort === 'asc') {
+          for (const fl of res.posts) {
+            if (fl.floor > 0) {
+              floorToPageMapRef.current.set(fl.floor, res.currentPage);
+            }
+          }
+        }
         setInlineSubMap({});
         setExpandedLongSubMap({});
         // If this thread does not support official hot sort (Baidu fell back to 正序 on page 1),
         // sync the sort bar cleanly to 正序 so page 2+ never requests r=2 and returns empty.
-        if (sortMode === 'hot' && res.supportsHotSort === false) {
+        if (effectiveSort === 'hot' && res.supportsHotSort === false) {
           skipNextSortReloadRef.current = true;
           setSortMode('asc');
         }
@@ -441,7 +455,29 @@ export default function ThreadDetailScreen() {
           lastReadPage: res.currentPage,
           visitedAt: Date.now(),
         }).catch(() => undefined);
-        if (scrollToBottom) {
+
+        const pendingFloor = pendingJumpFloorRef.current;
+        if (pendingFloor !== null) {
+          pendingJumpFloorRef.current = null;
+          pendingScrollToBottomUntilRef.current = 0;
+          const visibleAfterLoad =
+            blockedAuthors.length > 0
+              ? res.posts.filter((p) => !blockedAuthors.includes(p.authorName))
+              : res.posts;
+          const jumpIdx = visibleAfterLoad.findIndex((p) => p.floor === pendingFloor);
+          if (jumpIdx >= 0) {
+            setTimeout(() => {
+              listRef.current?.scrollToIndex({ index: jumpIdx, animated: true, viewPosition: 0.12 });
+            }, 280);
+            showToast(
+              pendingFloor <= 1
+                ? '已定位到主楼'
+                : `已跳转到第 ${res.currentPage} 页 #${pendingFloor}`
+            );
+          } else {
+            showToast(`#${pendingFloor} 可能已被删除或折叠`);
+          }
+        } else if (scrollToBottom) {
           pendingScrollToBottomUntilRef.current = Date.now() + 950;
           setHudShown(true);
           requestAnimationFrame(() => {
@@ -475,7 +511,7 @@ export default function ThreadDetailScreen() {
         if (!isRefresh) setLoading(false);
       }
     },
-    [tid, lzOnly, sortMode, session, recordHistory, params.title, params.kw]
+    [tid, lzOnly, sortMode, session, recordHistory, params.title, params.kw, blockedAuthors]
   );
 
   const didInitRef = useRef(false);
@@ -1159,82 +1195,214 @@ export default function ThreadDetailScreen() {
     });
   };
 
+  useEffect(() => {
+    aiFetchAbortRef.current.aborted = true;
+    setAiCollectedFloors(null);
+    setAiSummaryData(null);
+    setAiSummaryVisible(false);
+    setAiSummaryError(null);
+    setAiSummaryStatus(null);
+    setAiSummaryLoading(false);
+    floorToPageMapRef.current.clear();
+    pendingJumpFloorRef.current = null;
+  }, [tid]);
+
+  useEffect(() => {
+    setAiCollectedFloors(null);
+  }, [lzOnly, aiConfig.floorLimit]);
+
+  const mapTiebaPostsToAiFloors = useCallback(
+    (posts: TiebaPostFloor[], pageNum: number): AiThreadFloorInput[] => {
+      const filtered =
+        blockedAuthorSet.size > 0
+          ? posts.filter((p) => !blockedAuthorSet.has(p.authorName))
+          : posts;
+      return filtered.map((fl) => {
+        const textParts: string[] = [];
+        const imageUrls: string[] = [];
+        for (const seg of fl.content) {
+          if (seg.type === 'image') {
+            const u = seg.originUrl || seg.imageUrl;
+            if (u) imageUrls.push(u);
+          } else if (seg.type === 'emoji') {
+            textParts.push(`[${seg.emojiLabel || '表情'}]`);
+          } else if (seg.text) {
+            textParts.push(seg.text);
+          }
+        }
+        const subSnippet = (fl.subPosts || [])
+          .filter((sp) => !blockedAuthorSet.has(sp.authorName))
+          .slice(0, 3)
+          .map((sp) => `[楼中楼 ${sp.authorName}: ${getSubPostPlainText(sp).slice(0, 90)}]`)
+          .join(' ');
+        const mainPlain = textParts.join('').trim();
+        return {
+          floor: fl.floor,
+          floorLabel: fl.floor === 1 ? '1楼(主楼)' : fl.floor > 1 ? `${fl.floor}楼` : '热评',
+          author: fl.authorName,
+          isOp: fl.isLz,
+          text: subSnippet ? `${mainPlain} ${subSnippet}` : mainPlain,
+          imageUrls: Array.from(new Set(imageUrls)),
+          page: pageNum,
+        };
+      });
+    },
+    [blockedAuthorSet]
+  );
+
   const aiFloorsInput = useMemo<AiThreadFloorInput[]>(() => {
     if (!visiblePosts.length) return [];
-    return visiblePosts.map((fl) => {
-      const textParts: string[] = [];
-      const imageUrls: string[] = [];
-      for (const seg of fl.content) {
-        if (seg.type === 'image') {
-          const u = seg.originUrl || seg.imageUrl;
-          if (u) imageUrls.push(u);
-        } else if (seg.type === 'emoji') {
-          textParts.push(`[${seg.emojiLabel || '表情'}]`);
-        } else if (seg.text) {
-          textParts.push(seg.text);
+    return mapTiebaPostsToAiFloors(visiblePosts, detail?.currentPage || page);
+  }, [detail?.currentPage, mapTiebaPostsToAiFloors, page, visiblePosts]);
+
+  const aiFloorsForChat = useMemo<AiThreadFloorInput[]>(() => {
+    if (aiCollectedFloors && aiCollectedFloors.length > 0) return aiCollectedFloors;
+    return aiFloorsInput;
+  }, [aiCollectedFloors, aiFloorsInput]);
+
+  const handleCancelAiSummary = useCallback(() => {
+    aiFetchAbortRef.current.aborted = true;
+    setAiSummaryLoading(false);
+    setAiSummaryStatus(null);
+    showToast('已取消 AI 读取');
+  }, [showToast]);
+
+  const runAiSummary = useCallback(
+    async (forceRefresh = false) => {
+      if (!detail || aiSummaryLoading) return;
+      if (!aiRuntime.isConfigured) {
+        setAiSummaryVisible(true);
+        setAiSummaryError('尚未配置 AI 密钥或模型，点下方按钮前往「AI 助手设置」填入即可使用。');
+        return;
+      }
+
+      const abortToken = { aborted: false };
+      aiFetchAbortRef.current.aborted = true;
+      aiFetchAbortRef.current = abortToken;
+
+      setAiSummaryVisible(true);
+      setAiSummaryLoading(true);
+      setAiSummaryError(null);
+      setAiSummaryStatus('正在准备读取帖子楼层…');
+
+      try {
+        const effectiveCap = aiConfig.floorLimit === 0 ? 500 : Math.min(500, Math.max(20, aiConfig.floorLimit));
+        const threadTotalPages = Math.max(1, detail.totalPage || 1);
+        const maxPagesToScan = Math.min(threadTotalPages, Math.ceil(effectiveCap / 30), 18);
+
+        let collectedFloors: AiThreadFloorInput[];
+
+        if (!forceRefresh && aiCollectedFloors && aiCollectedFloors.length > 0) {
+          collectedFloors = aiCollectedFloors;
+        } else if (maxPagesToScan <= 1 && sortMode === 'asc' && detail.currentPage === 1) {
+          collectedFloors = aiFloorsInput;
+        } else {
+          const byFloor = new Map<number, AiThreadFloorInput>();
+          let networkFetches = 0;
+
+          for (let p = 1; p <= maxPagesToScan; p++) {
+            if (abortToken.aborted) return;
+            setAiSummaryStatus(
+              `正在读取第 ${p}/${maxPagesToScan} 页（已收集 ${byFloor.size} 层）…`
+            );
+
+            let pageFloors: AiThreadFloorInput[] = [];
+            if (sortMode === 'asc' && p === detail.currentPage) {
+              pageFloors = mapTiebaPostsToAiFloors(detail.posts, p);
+            } else {
+              if (networkFetches > 0) {
+                await new Promise((resolve) => setTimeout(resolve, 200));
+                if (abortToken.aborted) return;
+              }
+              networkFetches += 1;
+              try {
+                const pageRes = await tiebaApi.fetchThreadDetail({
+                  tid,
+                  page: p,
+                  lzOnly,
+                  sortMode: 'asc',
+                  session,
+                });
+                if (abortToken.aborted) return;
+                pageFloors = mapTiebaPostsToAiFloors(pageRes.posts, p);
+              } catch {
+                if (byFloor.size > 0) break;
+                throw new Error(`读取第 ${p} 页楼层失败，请稍后重试`);
+              }
+            }
+
+            for (const fl of pageFloors) {
+              if (fl.floor > 0) {
+                floorToPageMapRef.current.set(fl.floor, p);
+                if (!byFloor.has(fl.floor)) {
+                  byFloor.set(fl.floor, fl);
+                }
+              }
+            }
+            if (byFloor.size >= effectiveCap) break;
+          }
+
+          collectedFloors = Array.from(byFloor.values())
+            .sort((a, b) => a.floor - b.floor)
+            .slice(0, effectiveCap);
+        }
+
+        if (abortToken.aborted) return;
+        if (collectedFloors.length === 0) {
+          collectedFloors = aiFloorsInput;
+        }
+        setAiCollectedFloors(collectedFloors);
+        setAiSummaryStatus(`已收集 ${collectedFloors.length} 层，AI 正在提炼省流总结…`);
+
+        let images = undefined;
+        if (aiConfig.autoVision && aiRuntime.supportsVision && collectedFloors[0]?.imageUrls?.length) {
+          images = await fetchImagesAsBase64(collectedFloors[0].imageUrls, {
+            referer: 'https://tieba.baidu.com/',
+            maxImages: 2,
+          });
+        }
+        if (abortToken.aborted) return;
+
+        const { data, includedCount } = await summarizeThreadWithAi({
+          endpoint: aiRuntime,
+          communityName: '百度贴吧',
+          boardName: resolvedBarName ? `${resolvedBarName}吧` : undefined,
+          title: detail.title || params.title || `帖子 #${tid}`,
+          floors: collectedFloors,
+          maxFloors: aiConfig.floorLimit,
+          images,
+        });
+        if (abortToken.aborted) return;
+        setAiSummaryData(data);
+        setAiSummaryFloorCount(includedCount);
+      } catch (err) {
+        if (!abortToken.aborted) {
+          setAiSummaryError(err instanceof Error ? err.message : '生成省流总结失败，请重试');
+        }
+      } finally {
+        if (!abortToken.aborted) {
+          setAiSummaryLoading(false);
+          setAiSummaryStatus(null);
         }
       }
-      const subSnippet = (fl.subPosts || [])
-        .slice(0, 3)
-        .map((sp) => `[楼中楼 ${sp.authorName}: ${getSubPostPlainText(sp).slice(0, 90)}]`)
-        .join(' ');
-      const mainPlain = textParts.join('').trim();
-      return {
-        floor: fl.floor,
-        floorLabel: fl.floor === 1 ? '1楼(主楼)' : fl.floor > 1 ? `${fl.floor}楼` : '热评',
-        author: fl.authorName,
-        isOp: fl.isLz,
-        text: subSnippet ? `${mainPlain} ${subSnippet}` : mainPlain,
-        imageUrls: Array.from(new Set(imageUrls)),
-      };
-    });
-  }, [visiblePosts]);
-
-  const runAiSummary = useCallback(async () => {
-    if (!detail || aiSummaryLoading) return;
-    if (!aiRuntime.isConfigured) {
-      setAiSummaryVisible(true);
-      setAiSummaryError('尚未配置 AI 密钥或模型，点下方按钮前往「AI 助手设置」填入即可使用。');
-      return;
-    }
-    setAiSummaryVisible(true);
-    setAiSummaryLoading(true);
-    setAiSummaryError(null);
-    try {
-      let images = undefined;
-      if (aiConfig.autoVision && aiRuntime.supportsVision && aiFloorsInput[0]?.imageUrls?.length) {
-        images = await fetchImagesAsBase64(aiFloorsInput[0].imageUrls, {
-          referer: 'https://tieba.baidu.com/',
-          maxImages: 2,
-        });
-      }
-      const { data, includedCount } = await summarizeThreadWithAi({
-        endpoint: aiRuntime,
-        communityName: '百度贴吧',
-        boardName: resolvedBarName ? `${resolvedBarName}吧` : undefined,
-        title: detail.title || params.title || `帖子 #${tid}`,
-        floors: aiFloorsInput,
-        maxFloors: aiConfig.floorLimit,
-        images,
-      });
-      setAiSummaryData(data);
-      setAiSummaryFloorCount(includedCount);
-    } catch (err) {
-      setAiSummaryError(err instanceof Error ? err.message : '生成省流总结失败，请重试');
-    } finally {
-      setAiSummaryLoading(false);
-    }
-  }, [
-    aiConfig.autoVision,
-    aiConfig.floorLimit,
-    aiFloorsInput,
-    aiRuntime,
-    aiSummaryLoading,
-    detail,
-    params.title,
-    resolvedBarName,
-    tid,
-  ]);
+    },
+    [
+      aiCollectedFloors,
+      aiConfig.autoVision,
+      aiConfig.floorLimit,
+      aiFloorsInput,
+      aiRuntime,
+      aiSummaryLoading,
+      detail,
+      lzOnly,
+      mapTiebaPostsToAiFloors,
+      params.title,
+      resolvedBarName,
+      session,
+      sortMode,
+      tid,
+    ]
+  );
 
   const handleToggleAiSummary = useCallback(() => {
     if (aiSummaryVisible) {
@@ -1245,7 +1413,7 @@ export default function ThreadDetailScreen() {
       setAiSummaryVisible(true);
       return;
     }
-    runAiSummary();
+    runAiSummary(false);
   }, [aiSummaryData, aiSummaryVisible, runAiSummary]);
 
   const handleCopyAiSummary = useCallback(async () => {
@@ -1267,26 +1435,46 @@ export default function ThreadDetailScreen() {
       if (idx >= 0) {
         try {
           listRef.current?.scrollToIndex({ index: idx, animated: true, viewPosition: 0.12 });
-          showToast(floorNum <= 1 ? '已定位到主楼' : `已定位到 ${floorNum}楼`);
+          showToast(floorNum <= 1 ? '已定位到主楼' : `已定位到 #${floorNum}`);
         } catch {
           showToast(`${floorNum}楼 在当前页`);
         }
-      } else {
-        showToast(`${floorNum}楼 不在当前页，可通过页码跳转查看`);
+        return;
       }
+
+      const totalPg = Math.max(1, detail?.totalPage || 1);
+      const mappedPage = floorToPageMapRef.current.get(floorNum);
+      const estimatedPage = Math.max(
+        1,
+        Math.min(totalPg, Math.floor(Math.max(0, floorNum - 1) / 30) + 1)
+      );
+      const targetPage = mappedPage ?? estimatedPage;
+
+      if (targetPage === page && sortMode === 'asc') {
+        showToast(`#${floorNum} 可能已被删除或折叠`);
+        return;
+      }
+
+      pendingJumpFloorRef.current = floorNum;
+      if (sortMode !== 'asc') {
+        skipNextSortReloadRef.current = true;
+        setSortMode('asc');
+      }
+      showToast(`正在跳转到第 ${targetPage} 页 #${floorNum}…`);
+      loadPage(targetPage, false, false, 'asc');
     },
-    [showToast, visiblePosts]
+    [detail?.totalPage, loadPage, page, showToast, sortMode, visiblePosts]
   );
 
-  const handleAskFloorFromAction = useCallback((t: FloorActionTarget) => {
-    setAiChatFocusFloor({
-      floorLabel: t.floor && t.floor > 1 ? `${t.floor}楼` : '主楼',
-      author: t.authorName,
-      text: t.text,
-      imageUrls: t.imageUrl ? [t.imageUrl] : undefined,
-    });
-    setAiChatVisible(true);
-  }, []);
+  const handleCopyAuthorId = useCallback(
+    async (authorName: string) => {
+      const clean = (authorName || '').trim();
+      if (!clean) return;
+      await copyTextNative(clean);
+      showToast(`已复制 ID：${clean}`);
+    },
+    [showToast]
+  );
 
   return (
     <View style={styles.container}>
@@ -1418,6 +1606,13 @@ export default function ThreadDetailScreen() {
                 pendingScrollToBottomUntilRef.current = 0;
               }}
               onScroll={handleListScroll}
+              onScrollToIndexFailed={(info) => {
+                const offset = Math.max(0, info.averageItemLength * info.index);
+                listRef.current?.scrollToOffset({ offset, animated: true });
+                setTimeout(() => {
+                  listRef.current?.scrollToIndex({ index: info.index, animated: true, viewPosition: 0.12 });
+                }, 180);
+              }}
               ListFooterComponent={
                 detail ? (
                   <View style={styles.listFooterCue}>
@@ -1594,12 +1789,14 @@ export default function ThreadDetailScreen() {
                       <AiThreadSummaryCard
                         visible={aiSummaryVisible}
                         loading={aiSummaryLoading}
+                        loadingStatus={aiSummaryStatus}
                         error={aiSummaryError}
                         data={aiSummaryData}
                         includedCount={aiSummaryFloorCount}
                         modelLabel={aiRuntime.shortLabel}
                         onClose={() => setAiSummaryVisible(false)}
-                        onRegenerate={runAiSummary}
+                        onCancelLoading={handleCancelAiSummary}
+                        onRegenerate={() => runAiSummary(true)}
                         onCopy={handleCopyAiSummary}
                         onOpenChat={() => {
                           setAiChatFocusFloor(null);
@@ -1620,103 +1817,69 @@ export default function ThreadDetailScreen() {
                     { backgroundColor: palette.card, borderColor: palette.glassBorder },
                   ]}
                 >
-                  <Pressable
-                    onPress={() => openUserProfile(item.authorId, item.authorName, item.authorAvatar)}
-                    onLongPress={() => openFloorActionSheet(item)}
-                    style={({ pressed }) => [styles.floorHeader, { opacity: pressed ? 0.78 : 1 }]}
-                  >
-                    {item.authorAvatar ? (
-                      <ExpoImage source={{ uri: item.authorAvatar }} style={styles.avatar} contentFit="cover" />
-                    ) : (
-                      <View style={[styles.avatarFallback, { backgroundColor: palette.surfaceAlt }]}>
-                        <Text style={{ color: palette.textSecondary, fontWeight: '700' }}>
-                          {item.authorName.slice(0, 1)}
-                        </Text>
-                      </View>
-                    )}
+                  <View style={styles.floorHeader}>
+                    <Pressable
+                      onPress={() => openUserProfile(item.authorId, item.authorName, item.authorAvatar)}
+                      onLongPress={() => handleCopyAuthorId(item.authorName)}
+                      style={({ pressed }) => [
+                        { flexDirection: 'row', alignItems: 'center', gap: 10, flex: 1, opacity: pressed ? 0.78 : 1 },
+                      ]}
+                    >
+                      {item.authorAvatar ? (
+                        <ExpoImage source={{ uri: item.authorAvatar }} style={styles.avatar} contentFit="cover" />
+                      ) : (
+                        <View style={[styles.avatarFallback, { backgroundColor: palette.surfaceAlt }]}>
+                          <Text style={{ color: palette.textSecondary, fontWeight: '700' }}>
+                            {item.authorName.slice(0, 1)}
+                          </Text>
+                        </View>
+                      )}
 
-                    <View style={{ flex: 1, gap: 2 }}>
-                      <View style={styles.authorLine}>
-                        <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.authorName, { color: palette.text }]} numberOfLines={1}>
-                          {item.authorName}
+                      <View style={{ flex: 1, gap: 2 }}>
+                        <View style={styles.authorLine}>
+                          <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.authorName, { color: palette.text }]} numberOfLines={1}>
+                            {item.authorName}
+                          </Text>
+                          {item.isLz ? (
+                            <View style={[styles.lzBadge, { backgroundColor: palette.accent }]}>
+                              <Text style={styles.lzBadgeText}>楼主</Text>
+                            </View>
+                          ) : null}
+                          {item.authorLevel ? (
+                            <View style={[styles.lvBadge, { backgroundColor: palette.cyanSoft }]}>
+                              <Text style={{ fontSize: 10, fontWeight: '700', color: palette.cyan }}>
+                                Lv.{item.authorLevel}
+                              </Text>
+                            </View>
+                          ) : null}
+                        </View>
+                        <Text style={{ fontSize: 11, color: palette.textMuted }}>
+                          {formatTiebaTime(item.time)}
+                          {item.agreeNum > 0 ? ` · 👍 ${item.agreeNum}` : ''}
                         </Text>
-                        {item.isLz ? (
-                          <View style={[styles.lzBadge, { backgroundColor: palette.accent }]}>
-                            <Text style={styles.lzBadgeText}>楼主</Text>
-                          </View>
-                        ) : null}
-                        {item.authorLevel ? (
-                          <View style={[styles.lvBadge, { backgroundColor: palette.cyanSoft }]}>
-                            <Text style={{ fontSize: 10, fontWeight: '700', color: palette.cyan }}>
-                              Lv.{item.authorLevel}
-                            </Text>
-                          </View>
-                        ) : null}
                       </View>
-                      <Text style={{ fontSize: 11, color: palette.textMuted }}>
-                        {formatTiebaTime(item.time)}
-                        {item.agreeNum > 0 ? ` · 👍 ${item.agreeNum}` : ''}
+                    </Pressable>
+
+                    <View
+                      style={[
+                        styles.floorPill,
+                        {
+                          backgroundColor:
+                            item.floor === 0 ? palette.accentSoft : palette.surfaceAlt,
+                        },
+                      ]}
+                    >
+                      <Text
+                        style={{
+                          fontSize: 11,
+                          fontWeight: '700',
+                          color: item.floor === 0 ? palette.accent : palette.textSecondary,
+                        }}
+                      >
+                        {item.floor === 1 ? '主楼' : item.floor > 1 ? `${item.floor}楼` : '热评'}
                       </Text>
                     </View>
-
-                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                      {aiConfig.enabled ? (
-                        <Pressable
-                          onPress={() => {
-                            const plain = item.content
-                              .map((s) => (s.type === 'emoji' ? `[${s.emojiLabel || '表情'}]` : s.type === 'image' ? '' : s.text || ''))
-                              .join('')
-                              .trim();
-                            const imgs = item.content
-                              .filter((s) => s.type === 'image')
-                              .map((s) => s.originUrl || s.imageUrl || '')
-                              .filter(Boolean);
-                            setAiChatFocusFloor({
-                              floorLabel: item.floor === 1 ? '主楼' : item.floor > 1 ? `${item.floor}楼` : '热评',
-                              author: item.authorName,
-                              text: plain,
-                              imageUrls: imgs.length > 0 ? imgs : undefined,
-                            });
-                            setAiChatVisible(true);
-                          }}
-                          hitSlop={6}
-                          style={{
-                            flexDirection: 'row',
-                            alignItems: 'center',
-                            gap: 2,
-                            paddingHorizontal: 7,
-                            paddingVertical: 3,
-                            borderRadius: 999,
-                            backgroundColor: palette.accentSoft,
-                          }}
-                        >
-                          <Ionicons name="sparkles-outline" size={11} color={palette.accent} />
-                          <Text style={{ fontSize: 10.5, fontWeight: '700', color: palette.accent }}>
-                            问AI
-                          </Text>
-                        </Pressable>
-                      ) : null}
-                      <View
-                        style={[
-                          styles.floorPill,
-                          {
-                            backgroundColor:
-                              item.floor === 0 ? palette.accentSoft : palette.surfaceAlt,
-                          },
-                        ]}
-                      >
-                        <Text
-                          style={{
-                            fontSize: 11,
-                            fontWeight: '700',
-                            color: item.floor === 0 ? palette.accent : palette.textSecondary,
-                          }}
-                        >
-                          {item.floor === 1 ? '主楼' : item.floor > 1 ? `${item.floor}楼` : '热评'}
-                        </Text>
-                      </View>
-                    </View>
-                  </Pressable>
+                  </View>
 
                   <View style={styles.floorBody}>
                     <SegmentContent
@@ -2469,6 +2632,10 @@ export default function ThreadDetailScreen() {
                               e.stopPropagation();
                               openUserProfile(sp.authorId, sp.authorName, sp.authorAvatar);
                             }}
+                            onLongPress={(e) => {
+                              e.stopPropagation();
+                              handleCopyAuthorId(sp.authorName);
+                            }}
                             hitSlop={6}
                             style={styles.modalSubAuthorLeft}
                           >
@@ -2593,10 +2760,13 @@ export default function ThreadDetailScreen() {
       {aiConfig.enabled ? (
         <AiThreadChatModal
           visible={aiChatVisible}
+          threadKey={String(tid)}
           threadTitle={detail?.title || params.title || `帖子 #${tid}`}
           boardName={resolvedBarName}
-          floors={aiFloorsInput}
+          floors={aiFloorsForChat}
           focusFloor={aiChatFocusFloor}
+          suggestedQuestions={aiSummaryData?.suggestedQuestions}
+          onJumpFloor={handleJumpFloorFromAi}
           onClose={() => setAiChatVisible(false)}
           onOpenSettings={() => router.push('/ai-settings' as any)}
         />
@@ -2632,7 +2802,6 @@ export default function ThreadDetailScreen() {
       <FloorActionSheetModal
         target={actionTarget}
         onClose={() => setActionTarget(null)}
-        onAskAi={aiConfig.enabled ? handleAskFloorFromAction : undefined}
         onAddSticker={async (imgUrl) => {
           try {
             const res = await addFavoriteSticker(imgUrl);

@@ -3,9 +3,13 @@ import test from 'node:test';
 
 import {
   AI_PROVIDERS,
+  clampAiFloorLimit,
+  DEFAULT_AI_PROFILES,
   getActiveRoute,
   getProviderById,
   makeSlotKey,
+  resolveSlotModelValue,
+  stripLegacyBuiltInProfiles,
 } from '../src/constants/aiProviders';
 import {
   buildAnthropicMessagesUrl,
@@ -14,10 +18,15 @@ import {
   buildOpenAiModelsUrl,
   buildThreadContextText,
   callAiChat,
+  extractAllFloorRefsFromReply,
+  extractMentionedFloorsFromQuestion,
   fetchProviderModels,
+  findMentionedAuthorsInQuestion,
   formatFriendlyAiHttpError,
   normalizeOpenAiBaseUrl,
   parseThreadSummaryJson,
+  polishReplyWithAi,
+  stripHtmlTags,
   testAiConnection,
 } from '../src/services/aiAssistant';
 
@@ -203,4 +212,89 @@ test('buildThreadContextText respects floor cap and friendly HTTP error flags wo
   assert.equal(err429.isRateLimit, true);
   const err401 = formatFriendlyAiHttpError(401, 'invalid key');
   assert.equal(err401.isAuthError, true);
+  const err413 = formatFriendlyAiHttpError(413, 'entity too large');
+  assert.ok(err413.message.includes('413'));
+});
+
+test('config helpers clear demo presets, keep empty model, and support All-floors mode', () => {
+  assert.equal(DEFAULT_AI_PROFILES.length, 0);
+  const cleaned = stripLegacyBuiltInProfiles([
+    { id: 'builtin_google', name: '谷歌官KEY', providerId: 'google_ai_studio', model: 'g', builtIn: true },
+    { id: 'custom_1', name: '我的火山', providerId: 'volcengine', routeId: 'plan', model: 'doubao-seed-2.1' },
+  ]);
+  assert.equal(cleaned.length, 1);
+  assert.equal(cleaned[0].id, 'custom_1');
+
+  assert.equal(resolveSlotModelValue('', 'gemini-4-hydrogen'), '');
+  assert.equal(resolveSlotModelValue(undefined, 'gemini-4-hydrogen'), 'gemini-4-hydrogen');
+
+  assert.equal(clampAiFloorLimit(0), 0);
+  assert.equal(clampAiFloorLimit(50), 50);
+  assert.equal(clampAiFloorLimit(200), 120);
+});
+
+test('stripHtmlTags, floor/author extraction, priority context, and suggestedQuestions work', async () => {
+  assert.equal(
+    stripHtmlTags("噢，是BBC中文，<del class='gray'>什么内容不重要</del>&nbsp;直接划走"),
+    '噢，是BBC中文，什么内容不重要 直接划走'
+  );
+
+  const summary = parseThreadSummaryJson(
+    JSON.stringify({
+      conclusion: '结论<b>清晰</b>',
+      bullets: [{ text: '要点 <del>删掉</del>', floors: [1, 14] }],
+      stances: [{ label: '主流', percent: 100, detail: '一致' }],
+      jargons: [],
+      suggestedQuestions: ['为什么都在反驳？', '14楼在怼什么？'],
+    })
+  );
+  assert.equal(summary.conclusion, '结论清晰');
+  assert.deepEqual(summary.suggestedQuestions, ['为什么都在反驳？', '14楼在怼什么？']);
+
+  assert.deepEqual(extractMentionedFloorsFromQuestion('帮我看看 22楼 和 #45 的配图'), [22, 45]);
+  assert.deepEqual(extractAllFloorRefsFromReply('他在 #6 和 23楼 都有发言，见 #6 补充'), [6, 23]);
+
+  const manyFloors = Array.from({ length: 120 }, (_, i) => ({
+    floor: i + 1,
+    floorLabel: `${i + 1}楼`,
+    author: i === 65 ? '欠债还奶' : `路人${i}`,
+    isOp: i === 0,
+    text: i === 65 ? '关键发言内容在此' : '占位讨论内容'.repeat(25),
+  }));
+  assert.deepEqual(findMentionedAuthorsInQuestion('总结一下 欠债还奶 说了啥', manyFloors), ['欠债还奶']);
+
+  const ctx = buildThreadContextText({
+    communityName: '百度贴吧',
+    title: '高楼测试',
+    floors: manyFloors,
+    maxFloors: 0,
+    maxTotalChars: 4500,
+    priorityAuthors: ['欠债还奶'],
+  });
+  assert.ok(ctx.contextText.includes('66楼 欠债还奶：关键发言内容在此'));
+  assert.ok(ctx.contextText.includes('1楼 路人0[楼主]'));
+  assert.ok(ctx.contextText.includes('120楼 路人119'));
+
+  let capturedSystem = '';
+  await polishReplyWithAi({
+    endpoint: {
+      protocol: 'openai',
+      baseUrl: 'https://api.example.com/v1',
+      apiKey: 'sk-test',
+      model: 'test-model',
+    },
+    community: 'tieba',
+    style: 'veteran',
+    draft: '这不就是双标吗',
+    fetchImpl: (async (_url: string | URL | Request, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body || '{}'));
+      capturedSystem = body.messages?.[0]?.content || '';
+      return new Response(
+        JSON.stringify({ choices: [{ message: { content: '说半天不就想双标嘛' } }] }),
+        { status: 200 }
+      );
+    }) as typeof fetch,
+  });
+  assert.ok(capturedSystem.includes('阴阳怪气'));
+  assert.ok(capturedSystem.includes('严禁 AI 腔'));
 });

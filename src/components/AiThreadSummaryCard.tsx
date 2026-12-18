@@ -12,11 +12,13 @@ type SummaryTab = 'summary' | 'stance' | 'jargon';
 export function AiThreadSummaryCard({
   visible,
   loading,
+  loadingStatus,
   error,
   data,
   includedCount,
   modelLabel,
   onClose,
+  onCancelLoading,
   onRegenerate,
   onCopy,
   onOpenChat,
@@ -25,11 +27,13 @@ export function AiThreadSummaryCard({
 }: {
   visible: boolean;
   loading: boolean;
+  loadingStatus?: string | null;
   error: string | null;
   data: AiThreadSummaryData | null;
   includedCount: number;
   modelLabel: string;
   onClose: () => void;
+  onCancelLoading?: () => void;
   onRegenerate: () => void;
   onCopy: () => void;
   onOpenChat: () => void;
@@ -78,10 +82,23 @@ export function AiThreadSummaryCard({
 
       {loading ? (
         <View style={styles.loadingBox}>
-          <ActivityIndicator size="small" color={palette.accent} />
-          <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.loadingText, { color: palette.textSecondary }]}>
-            正在阅读帖子并归纳核心要点…
-          </Text>
+          <View style={styles.loadingRow}>
+            <ActivityIndicator size="small" color={palette.accent} />
+            <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.loadingText, { color: palette.textSecondary }]}>
+              {loadingStatus || '正在阅读帖子并归纳核心要点…'}
+            </Text>
+          </View>
+          {onCancelLoading ? (
+            <Pressable
+              onPress={onCancelLoading}
+              hitSlop={8}
+              style={[styles.cancelBtn, { backgroundColor: palette.surfaceAlt, borderColor: palette.divider }]}
+            >
+              <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.cancelBtnText, { color: palette.textSecondary }]}>
+                取消
+              </Text>
+            </Pressable>
+          ) : null}
         </View>
       ) : error ? (
         <View style={styles.errorBox}>
@@ -258,7 +275,7 @@ export function AiThreadSummaryCard({
             </View>
           )}
 
-          <View style={[styles.footerRow, { borderTopColor: palette.divider }]}>
+          <View style={[styles.footerBox, { borderTopColor: palette.divider }]}>
             <Text
               {...ANDROID_SAFE_TEXT_PROPS}
               numberOfLines={1}
@@ -341,14 +358,30 @@ const styles = StyleSheet.create({
     fontWeight: '600',
   },
   loadingBox: {
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 10,
+    paddingVertical: 16,
+  },
+  loadingRow: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
     gap: 8,
-    paddingVertical: 18,
   },
   loadingText: {
     fontSize: 13,
+    textAlign: 'center',
+  },
+  cancelBtn: {
+    paddingHorizontal: 14,
+    paddingVertical: 5,
+    borderRadius: 999,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  cancelBtnText: {
+    fontSize: 12,
+    fontWeight: '700',
   },
   errorBox: {
     gap: 10,
@@ -478,30 +511,27 @@ const styles = StyleSheet.create({
     textAlign: 'center',
     paddingVertical: 10,
   },
-  footerRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
+  footerBox: {
     gap: 8,
-    paddingTop: 9,
+    paddingTop: 10,
     borderTopWidth: StyleSheet.hairlineWidth,
   },
   modelTag: {
-    flex: 1,
-    fontSize: 11,
+    fontSize: 11.5,
   },
   footerActions: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 6,
+    justifyContent: 'flex-end',
+    gap: 8,
   },
   smallActionBtn: {
-    paddingHorizontal: 8,
-    paddingVertical: 4,
-    borderRadius: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 9,
   },
   smallActionText: {
-    fontSize: 11.5,
+    fontSize: 12,
     fontWeight: '700',
   },
 });
