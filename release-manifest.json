@@ -1,11 +1,11 @@
 {
-  "version": "1.1.2",
-  "versionCode": 13,
-  "tag": "v1.1.2",
-  "apkName": "tieba-liquid-app-v1.1.2.apk",
-  "apkSize": 42670001,
-  "sha256": "0A14A0A406FFFA933B928C3A9133ACE6920CEB49ACCBA33B8D5AB83D0395085F",
-  "githubUrl": "https://github.com/xy714490423-creator/tieba-liquid-app/releases/download/v1.1.2/tieba-liquid-app-v1.1.2.apk",
-  "publishedAt": "2026-12-18T09:42:27.189Z",
-  "notes": "• 帖子与头像大图预览全新升级手势缩放：支持双指捏合无级放大（1x～5x 指哪缩放到哪）、双击任意位置快速定点放大/还原、放大后单指自由拖拽平移查看长图小字细节，顶部同步新增「还原」快捷胶囊\n• 贴吧分享链接与官方唤醒协议三重接管：注册接管百度贴吧官方唤醒协议（com.baidu.tieba://、tieba:// 等）与贴吧分享域名（tieba.baidu.com/p/*、c.tieba.baidu.com、mr.baidu.com 短链自动解包），浏览器或 QQ 内点击分享帖/点「打开贴吧 APP」可直接跳进本应用对应帖子，不再跳转官方下载页\n• 接入安卓系统「分享 / 更多打开方式」面板与剪贴板口令智能识别：在微信内可通过系统更多打开方式直达本应用，或复制分享链接切回 APP 点击顶部毛玻璃提示条一键秒开帖子"
+  "version": "1.2.0",
+  "versionCode": 15,
+  "tag": "v1.2.0",
+  "apkName": "tieba-liquid-app-v1.2.0.apk",
+  "apkSize": 42805145,
+  "sha256": "74FA8E33531B86D42B777DE6224D239819B2F530D6427073AC5D55D80D9AB0AE",
+  "githubUrl": "https://github.com/xy714490423-creator/tieba-liquid-app/releases/download/v1.2.0/tieba-liquid-app-v1.2.0.apk",
+  "publishedAt": "2026-12-19T05:11:57.538Z",
+  "notes": "• 全新内置通用「AI 助手」（酒馆式多厂商接口）：原生支持 Google AI Studio、火山引擎（火山方舟区分订阅 plan/v3、Coding Plan 与按量 v3 防误扣费）、DeepSeek、OpenAI、Claude、智谱 GLM、阿里云百炼、Kimi、MiniMax、硅基流动、OpenRouter、Groq、本地 Ollama 及自定义 OpenAI 兼容端口，密钥按通道独立记忆、本地直连不经第三方中转，支持一键拉取/手填模型与自定义预设管理\n• 新增帖内「✨ AI 省流」毛玻璃卡片与多页自动抓楼（20～120楼及「全部」≤500层）：一键生成简体中文核心结论、观点分布比例条、黑话科普与顺手追问推荐，支持实时抓取进度、随时取消与跨页自动跳楼定位\n• 全新「AI 追问」半屏抽屉与高楼吃瓜追踪：采用极简竖向引导列表，长按楼层昵称可一键复制用户 ID（单击仍进主页），粘贴 ID 即可按楼层逐条汇总 TA 在本帖的全部发言并标出可点 #楼号；自动按优先级识图（最多 12 张帖内配图）并支持相册多选上传最多 10 张图，跳楼后底部自动浮出「↩ 返回 AI 追问 / 总结」快捷胶囊\n• 快速回帖弹层与完整发帖页新增「🪄 AI 一键润色」：支持更精简、更礼貌、阴阳怪气、条理清晰四种风格并可随时无损还原原文"
 }
