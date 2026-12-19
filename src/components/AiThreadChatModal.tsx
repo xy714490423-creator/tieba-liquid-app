@@ -22,13 +22,13 @@ import { useApp } from '@/context/AppContext';
 import {
   askThreadWithAi,
   extractAllFloorRefsFromReply,
-  extractMentionedFloorsFromQuestion,
+  selectThreadImageCandidates,
   stripHtmlTags,
   type AiChatMessage,
   type AiImageInput,
   type AiThreadFloorInput,
 } from '@/services/aiAssistant';
-import { fetchImagesAsBase64, useAiConfig } from '@/services/aiStorage';
+import { fetchLabeledImagesAsBase64, useAiConfig } from '@/services/aiStorage';
 import { copyTextNative } from '../../modules/tieba-cookie-bridge';
 
 export interface AiChatFocusFloor {
@@ -48,6 +48,7 @@ interface PickedLocalImage {
 
 interface DisplayChatMessage extends AiChatMessage {
   attachedPhotoCount?: number;
+  autoVisionNote?: string;
 }
 
 const MAX_PICKED_IMAGES = 10;
@@ -96,6 +97,7 @@ export function AiThreadChatModal({
   const [input, setInput] = useState('');
   const [pickedImages, setPickedImages] = useState<PickedLocalImage[]>([]);
   const [sending, setSending] = useState(false);
+  const [sendingStatus, setSendingStatus] = useState('正在思考中…');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [copiedIdx, setCopiedIdx] = useState<number | null>(null);
 
@@ -191,32 +193,58 @@ export function AiThreadChatModal({
     }, 120);
   };
 
+  const renderFloorInlineText = (chunk: string, keyPrefix: string, bold: boolean) => {
+    const parts = chunk.split(/((?:#\d{1,5}\b)|(?:第?\s*\d{1,5}\s*楼))/g);
+    return parts.map((part, i) => {
+      if (!part) return null;
+      const m = part.match(/^#(\d{1,5})$|^第?\s*(\d{1,5})\s*楼$/);
+      if (m && onJumpFloor) {
+        const num = Number(m[1] || m[2]);
+        if (Number.isFinite(num)) {
+          return (
+            <Text
+              key={`${keyPrefix}_fl_${i}`}
+              onPress={() => handleJumpFloor(num)}
+              style={{ color: palette.accent, fontWeight: '800', textDecorationLine: 'underline' }}
+            >
+              {part}
+            </Text>
+          );
+        }
+      }
+      return (
+        <Text
+          key={`${keyPrefix}_tx_${i}`}
+          style={bold ? { fontWeight: '800', color: palette.text } : undefined}
+        >
+          {part}
+        </Text>
+      );
+    });
+  };
+
   const renderAssistantText = (content: string) => {
-    const parts = content.split(/((?:#\d{1,5}\b)|(?:第?\s*\d{1,5}\s*楼))/g);
+    const boldSegments = content.split(/(\*\*[^*\n]+?\*\*)/g);
     return (
       <Text
         {...ANDROID_SAFE_TEXT_PROPS}
         selectable
         style={[styles.bubbleText, { color: palette.text }]}
       >
-        {parts.map((part, i) => {
-          if (!part) return null;
-          const m = part.match(/^#(\d{1,5})$|^第?\s*(\d{1,5})\s*楼$/);
-          if (m && onJumpFloor) {
-            const num = Number(m[1] || m[2]);
-            if (Number.isFinite(num)) {
-              return (
-                <Text
-                  key={`seg_${i}`}
-                  onPress={() => handleJumpFloor(num)}
-                  style={{ color: palette.accent, fontWeight: '800', textDecorationLine: 'underline' }}
-                >
-                  {part}
-                </Text>
-              );
-            }
+        {boldSegments.map((seg, idx) => {
+          if (!seg) return null;
+          if (seg.startsWith('**') && seg.endsWith('**') && seg.length > 4) {
+            return (
+              <React.Fragment key={`b_${idx}`}>
+                {renderFloorInlineText(seg.slice(2, -2), `b_${idx}`, true)}
+              </React.Fragment>
+            );
           }
-          return <React.Fragment key={`seg_${i}`}>{part}</React.Fragment>;
+          return (
+            <React.Fragment key={`p_${idx}`}>
+              {renderFloorInlineText(seg, `p_${idx}`, false)}
+            </React.Fragment>
+          );
         })}
       </Text>
     );
@@ -248,51 +276,74 @@ export function AiThreadChatModal({
       role: m.role,
       content: m.content,
     }));
-    const nextWithUser: DisplayChatMessage[] = [
-      ...messages,
-      {
-        role: 'user',
-        content: q,
-        attachedPhotoCount: pickedSnapshot.length > 0 ? pickedSnapshot.length : undefined,
-      },
-    ];
-    setMessages(nextWithUser);
+    const baseUserMsg: DisplayChatMessage = {
+      role: 'user',
+      content: q,
+      attachedPhotoCount: pickedSnapshot.length > 0 ? pickedSnapshot.length : undefined,
+    };
+    let currentMsgs: DisplayChatMessage[] = [...messages, baseUserMsg];
+    setMessages(currentMsgs);
     setSending(true);
+    setSendingStatus('正在准备上下文…');
     setTimeout(() => scrollRef.current?.scrollToEnd({ animated: true }), 80);
 
     try {
       let images: AiImageInput[] | undefined;
+      let imageManifestNote: string | undefined;
 
       if (pickedSnapshot.length > 0) {
         images = pickedSnapshot.map((p) => ({
           mimeType: p.mimeType,
           base64: p.base64,
         }));
+        imageManifestNote = `【本次随消息附带了用户手动上传的 ${images.length} 张图片，请结合图片内容回答】`;
       } else if (config.autoVision && runtime.supportsVision) {
-        const candidateImages: string[] = [];
-        const mentionedFloors = extractMentionedFloorsFromQuestion(q);
-        if (mentionedFloors.length > 0) {
-          for (const targetFloor of mentionedFloors) {
-            const matched = floors.find((f) => f.floor === targetFloor);
-            if (matched?.imageUrls?.length) {
-              candidateImages.push(...matched.imageUrls);
+        const { selected, omittedFloors } = selectThreadImageCandidates({
+          floors,
+          question: q,
+          focusFloor,
+          maxImages: 12,
+        });
+        if (selected.length > 0) {
+          setSendingStatus(`正在自动拉取 ${selected.length} 张帖内配图…`);
+          const fetched = await fetchLabeledImagesAsBase64(
+            selected.map((c) => ({
+              url: c.url,
+              label: `${c.floorLabel} (${c.author})`,
+            })),
+            {
+              referer: 'https://tieba.baidu.com/',
+              maxImages: 12,
+              maxBytesPerImage: 4_500_000,
+              maxTotalBytes: 12_000_000,
+              timeoutMs: 10000,
             }
+          );
+          if (fetched.images.length > 0) {
+            images = fetched.images;
+            const manifestLines = fetched.labels.map((lbl, i) => `图${i + 1}：${lbl}`);
+            imageManifestNote = `【本次随消息附带的帖内配图对应楼层（共 ${fetched.images.length} 张）】\n${manifestLines.join('\n')}`;
+            const omittedText =
+              omittedFloors.length > 0
+                ? `（另有 ${omittedFloors.slice(0, 4).map((f) => `#${f}`).join('、')} 等带图，点名楼号可看）`
+                : '';
+            const autoNote = `已自动附带 ${fetched.images.length} 张帖内配图${omittedText}`;
+            currentMsgs = [
+              ...messages,
+              { ...baseUserMsg, autoVisionNote: autoNote },
+            ];
+            setMessages(currentMsgs);
+          } else if (fetched.failedCount > 0) {
+            currentMsgs = [
+              ...messages,
+              { ...baseUserMsg, autoVisionNote: '帖内配图拉取失败或超限，本次仅按文字回答' },
+            ];
+            setMessages(currentMsgs);
           }
-        }
-        if (candidateImages.length === 0 && focusFloor?.imageUrls?.length) {
-          candidateImages.push(...focusFloor.imageUrls);
-        }
-        if (candidateImages.length === 0 && floors[0]?.imageUrls?.length) {
-          candidateImages.push(...floors[0].imageUrls);
-        }
-        if (candidateImages.length > 0) {
-          images = await fetchImagesAsBase64(candidateImages, {
-            referer: 'https://tieba.baidu.com/',
-            maxImages: 2,
-          });
         }
       }
 
+      setSendingStatus('正在思考中…');
       const focusNote = focusFloor
         ? `${focusFloor.floorLabel} ${focusFloor.author}：${stripHtmlTags(focusFloor.text).slice(0, 600)}`
         : undefined;
@@ -307,9 +358,10 @@ export function AiThreadChatModal({
         history: historySnapshot,
         question: q,
         images,
+        imageManifestNote,
         focusFloorNote: focusNote,
       });
-      setMessages([...nextWithUser, { role: 'assistant', content: res.text }]);
+      setMessages([...currentMsgs, { role: 'assistant', content: res.text }]);
       setTimeout(() => scrollRef.current?.scrollToEnd({ animated: true }), 100);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : '请求失败，请检查 AI 设置或网络');
@@ -486,7 +538,14 @@ export function AiThreadChatModal({
                             <View style={styles.userPhotoTag}>
                               <Ionicons name="images-outline" size={12} color={palette.accentText} />
                               <Text style={[styles.userPhotoTagText, { color: palette.accentText }]}>
-                                已附带 {msg.attachedPhotoCount} 张图片
+                                已附带 {msg.attachedPhotoCount} 张相册图片
+                              </Text>
+                            </View>
+                          ) : msg.autoVisionNote ? (
+                            <View style={styles.userPhotoTag}>
+                              <Ionicons name="eye-outline" size={12} color={palette.accentText} />
+                              <Text style={[styles.userPhotoTagText, { color: palette.accentText }]}>
+                                {msg.autoVisionNote}
                               </Text>
                             </View>
                           ) : null}
@@ -548,7 +607,7 @@ export function AiThreadChatModal({
                   ]}
                 >
                   <ActivityIndicator size="small" color={palette.accent} />
-                  <Text style={[styles.thinkingText, { color: palette.textMuted }]}>正在思考中…</Text>
+                  <Text style={[styles.thinkingText, { color: palette.textMuted }]}>{sendingStatus}</Text>
                 </View>
               </View>
             ) : null}

@@ -9,7 +9,7 @@
     "userInterfaceStyle": "automatic",
     "android": {
       "package": "cn.tieba.liquidglass",
-      "versionCode": 14,
+      "versionCode": 15,
       "adaptiveIcon": {
         "backgroundColor": "#C8EBFE",
         "foregroundImage": "./assets/images/android-icon-foreground.png",

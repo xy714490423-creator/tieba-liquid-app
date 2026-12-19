@@ -319,36 +319,169 @@ function uint8ArrayToBase64(bytes: Uint8Array): string {
   return out;
 }
 
-export async function fetchImagesAsBase64(
-  urls: string[],
-  opts?: { referer?: string; maxImages?: number; maxBytesPerImage?: number }
-): Promise<AiImageInput[]> {
-  const limit = opts?.maxImages ?? 2;
-  const maxBytes = opts?.maxBytesPerImage ?? 2_200_000;
-  const uniqueUrls = Array.from(
-    new Set(urls.map((u) => u.trim()).filter((u) => /^https?:\/\//i.test(u)))
-  ).slice(0, limit);
+function detectImageMimeFromBytes(bytes: Uint8Array, url: string, headerMime: string): string | null {
+  if (bytes.length < 4) return null;
+  // Magic byte verification prevents HTML error pages from being sent as fake images
+  if (bytes[0] === 0xff && bytes[1] === 0xd8) return 'image/jpeg';
+  if (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) return 'image/png';
+  if (bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46) return 'image/gif';
+  if (
+    bytes.length >= 12 &&
+    bytes[0] === 0x52 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x46 &&
+    bytes[8] === 0x57 &&
+    bytes[9] === 0x45 &&
+    bytes[10] === 0x42 &&
+    bytes[11] === 0x50
+  ) {
+    return 'image/webp';
+  }
+  if (headerMime.startsWith('image/')) return headerMime;
+  if (!headerMime || headerMime === 'application/octet-stream') {
+    const clean = url.split('?')[0].toLowerCase();
+    if (clean.endsWith('.png')) return 'image/png';
+    if (clean.endsWith('.webp')) return 'image/webp';
+    if (clean.endsWith('.gif')) return 'image/gif';
+    if (clean.endsWith('.jpg') || clean.endsWith('.jpeg')) return 'image/jpeg';
+  }
+  return null;
+}
 
-  const results: AiImageInput[] = [];
-  for (const url of uniqueUrls) {
+function isCommunityRefererHost(url: string, referer?: string): boolean {
+  if (!referer) return false;
+  const m = url.match(/^https?:\/\/([^/]+)/i);
+  if (!m) return false;
+  const host = m[1].toLowerCase();
+  if (referer.includes('baidu.com')) {
+    return host.endsWith('.baidu.com') || host.endsWith('.bdimg.com') || host.endsWith('.bcebos.com');
+  }
+  if (referer.includes('nga.cn')) {
+    return host === 'img.nga.cn' || host.endsWith('.nga.cn') || host.endsWith('.ngabbs.com') || host.endsWith('.178.com');
+  }
+  return false;
+}
+
+async function fetchSingleImageAsBase64(
+  rawUrl: string,
+  opts: { referer?: string; maxBytes: number; timeoutMs: number }
+): Promise<{ input: AiImageInput; byteLength: number } | null> {
+  const url = rawUrl.trim();
+  if (!/^https?:\/\//i.test(url)) return null;
+
+  const isOwnedHost = isCommunityRefererHost(url, opts.referer);
+  const attempts: Array<{ uri: string; referer?: string }> = [];
+  if (isOwnedHost && opts.referer) {
+    attempts.push({ uri: url, referer: opts.referer });
+    attempts.push({ uri: url });
+  } else {
+    // External hosts (Weibo/Bilibili/etc.): try WITHOUT Referer first to avoid hotlink 403
+    attempts.push({ uri: url });
+    if (opts.referer) attempts.push({ uri: url, referer: opts.referer });
+  }
+
+  for (const attempt of attempts) {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 5000);
+    const timer = setTimeout(() => controller.abort(), opts.timeoutMs);
     try {
       const headers: Record<string, string> = {};
-      if (opts?.referer) headers.Referer = opts.referer;
-      const resp = await fetch(url, { headers, signal: controller.signal });
+      if (attempt.referer) headers.Referer = attempt.referer;
+      const resp = await fetch(attempt.uri, { headers, signal: controller.signal });
       if (!resp.ok) continue;
-      const contentType = (resp.headers.get('content-type') || 'image/jpeg').split(';')[0].trim();
-      if (!contentType.startsWith('image/')) continue;
+      const headerMime = (resp.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
       const buf = await resp.arrayBuffer();
-      if (buf.byteLength === 0 || buf.byteLength > maxBytes) continue;
-      const base64 = uint8ArrayToBase64(new Uint8Array(buf));
-      results.push({ mimeType: contentType, base64 });
+      if (buf.byteLength === 0 || buf.byteLength > opts.maxBytes) continue;
+      const bytes = new Uint8Array(buf);
+      const mimeType = detectImageMimeFromBytes(bytes, attempt.uri, headerMime);
+      if (!mimeType) continue;
+      return {
+        input: { mimeType, base64: uint8ArrayToBase64(bytes) },
+        byteLength: buf.byteLength,
+      };
     } catch {
-      // Skip unreachable or oversized images gracefully
+      // Try next candidate
     } finally {
       clearTimeout(timer);
     }
   }
-  return results;
+  return null;
+}
+
+export async function fetchLabeledImagesAsBase64(
+  items: Array<{ url: string; label: string }>,
+  opts?: {
+    referer?: string;
+    maxImages?: number;
+    maxBytesPerImage?: number;
+    maxTotalBytes?: number;
+    timeoutMs?: number;
+  }
+): Promise<{ images: AiImageInput[]; labels: string[]; failedCount: number }> {
+  const limit = opts?.maxImages ?? 12;
+  const maxBytes = opts?.maxBytesPerImage ?? 4_500_000;
+  const maxTotalBytes = opts?.maxTotalBytes ?? 12_000_000;
+  const timeoutMs = opts?.timeoutMs ?? 10000;
+
+  const deduped: Array<{ url: string; label: string }> = [];
+  const seen = new Set<string>();
+  for (const item of items) {
+    const u = item.url.trim();
+    if (!/^https?:\/\//i.test(u) || seen.has(u)) continue;
+    seen.add(u);
+    deduped.push({ url: u, label: item.label });
+    if (deduped.length >= limit) break;
+  }
+
+  const fetched = new Array<{ input: AiImageInput; byteLength: number; label: string } | null>(
+    deduped.length
+  ).fill(null);
+
+  const concurrency = 4;
+  let cursor = 0;
+  const workers = Array.from({ length: Math.min(concurrency, deduped.length) }, async () => {
+    while (cursor < deduped.length) {
+      const idx = cursor++;
+      const res = await fetchSingleImageAsBase64(deduped[idx].url, {
+        referer: opts?.referer,
+        maxBytes,
+        timeoutMs,
+      });
+      if (res) {
+        fetched[idx] = { ...res, label: deduped[idx].label };
+      }
+    }
+  });
+  await Promise.all(workers);
+
+  const images: AiImageInput[] = [];
+  const labels: string[] = [];
+  let totalBytes = 0;
+  let failedCount = 0;
+
+  for (const entry of fetched) {
+    if (!entry) {
+      failedCount += 1;
+      continue;
+    }
+    if (totalBytes + entry.byteLength > maxTotalBytes && images.length > 0) {
+      continue;
+    }
+    totalBytes += entry.byteLength;
+    images.push(entry.input);
+    labels.push(entry.label);
+  }
+
+  return { images, labels, failedCount };
+}
+
+export async function fetchImagesAsBase64(
+  urls: string[],
+  opts?: { referer?: string; maxImages?: number; maxBytesPerImage?: number }
+): Promise<AiImageInput[]> {
+  const res = await fetchLabeledImagesAsBase64(
+    urls.map((url, idx) => ({ url, label: `图${idx + 1}` })),
+    opts
+  );
+  return res.images;
 }

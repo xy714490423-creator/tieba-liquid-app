@@ -26,7 +26,9 @@ import {
   normalizeOpenAiBaseUrl,
   parseThreadSummaryJson,
   polishReplyWithAi,
+  selectThreadImageCandidates,
   stripHtmlTags,
+  summarizeThreadWithAi,
   testAiConnection,
 } from '../src/services/aiAssistant';
 
@@ -297,4 +299,68 @@ test('stripHtmlTags, floor/author extraction, priority context, and suggestedQue
   });
   assert.ok(capturedSystem.includes('阴阳怪气'));
   assert.ok(capturedSystem.includes('严禁 AI 腔'));
+});
+
+test('parseThreadSummaryJson repairs truncated reasoning JSON and never leaks raw JSON', () => {
+  const truncated =
+    '{"conclusion":"碧蓝航线新图标引发争议","bullets":[{"text":"主楼确认图源","floors":[0]},{"text":"质疑手指画崩","floors":[41,54]}],"stances":[{"label":"鉴AI派","percent":50,"detail":"手指\n怪怪的"}],"jargons":[{"term":"黄鸡","explain":"开发商"},';
+  const parsed = parseThreadSummaryJson(truncated);
+  assert.equal(parsed.conclusion, '碧蓝航线新图标引发争议');
+  assert.equal(parsed.bullets.length, 2);
+  assert.deepEqual(parsed.bullets[1].floors, [41, 54]);
+  assert.equal(parsed.stances[0].label, '鉴AI派');
+  assert.equal(parsed.jargons[0].term, '黄鸡');
+  assert.ok(!parsed.conclusion.startsWith('{'));
+});
+
+test('selectThreadImageCandidates prioritizes mentioned floors and authors up to 12 and prompts lock Chinese', async () => {
+  const floors = [
+    { floor: 1, floorLabel: '1楼', author: '楼主', isOp: true, text: '主楼', imageUrls: ['https://a.com/op.jpg'] },
+    { floor: 187, floorLabel: '187楼', author: 'TIEMPO123', text: '', imageUrls: ['https://a.com/t1.jpg'] },
+    { floor: 193, floorLabel: '193楼', author: 'TIEMPO123', text: '配图', imageUrls: ['https://a.com/t2.jpg', 'https://a.com/t3.jpg'] },
+    ...Array.from({ length: 12 }, (_, idx) => ({
+      floor: 200 + idx,
+      floorLabel: `${200 + idx}楼`,
+      author: `路人${idx}`,
+      text: '路人图',
+      imageUrls: [`https://a.com/other${idx}.jpg`],
+    })),
+  ];
+  const res = selectThreadImageCandidates({
+    floors,
+    question: 'TIEMPO123 这个人在帖里都说了啥？',
+    maxImages: 12,
+  });
+  assert.equal(res.selected.length, 12);
+  assert.equal(res.selected[0].url, 'https://a.com/t1.jpg');
+  assert.equal(res.selected[1].url, 'https://a.com/t2.jpg');
+  assert.equal(res.selected[2].url, 'https://a.com/t3.jpg');
+  assert.equal(res.selected[3].url, 'https://a.com/op.jpg');
+  assert.ok(res.omittedFloors.length > 0);
+  assert.equal(res.totalThreadImages, 16);
+
+  let capturedBody: Record<string, unknown> = {};
+  await summarizeThreadWithAi({
+    endpoint: {
+      protocol: 'openai',
+      baseUrl: 'https://api.example.com/v1',
+      apiKey: 'sk-test',
+      model: 'glm-5.3-flash',
+    },
+    communityName: '百度贴吧',
+    title: 'App Store icon test',
+    floors: floors.slice(0, 2),
+    fetchImpl: (async (_u: string | URL | Request, init?: RequestInit) => {
+      capturedBody = JSON.parse(String(init?.body || '{}'));
+      return new Response(
+        JSON.stringify({
+          choices: [{ message: { content: '{"conclusion":"中文结论","bullets":[],"stances":[],"jargons":[]}' } }],
+        }),
+        { status: 200 }
+      );
+    }) as typeof fetch,
+  });
+  assert.equal(capturedBody.max_tokens, 4096);
+  const sysMsg = String((capturedBody.messages as Array<{ content: string }>)?.[0]?.content || '');
+  assert.ok(sysMsg.includes('严格使用简体中文'));
 });
