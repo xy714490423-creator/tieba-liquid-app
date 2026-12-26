@@ -398,3 +398,25 @@ export function buildTiebaReportUrl(params: {
   if (params.fid) q.set('fid', params.fid);
   return `https://tieba.baidu.com/mo/q/complaint?${q.toString()}`;
 }
+
+export function resolveBarFilterVisibility(params: {
+  currentVisible: boolean;
+  y: number;
+  dy: number;
+  contentHeight: number;
+  layoutHeight: number;
+}): boolean {
+  if (params.contentHeight <= params.layoutHeight + 28) {
+    return true;
+  }
+  if (params.y <= 24) {
+    return true;
+  }
+  if (params.dy >= 14 && params.y > 40) {
+    return false;
+  }
+  if (params.dy <= -10) {
+    return true;
+  }
+  return params.currentVisible;
+}

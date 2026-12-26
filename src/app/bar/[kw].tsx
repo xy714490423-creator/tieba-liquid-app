@@ -23,7 +23,11 @@ import { ANDROID_SAFE_TEXT_PROPS } from '@/constants/textSafety';
 import { getCardShadow } from '@/constants/tiebaTheme';
 import { useApp } from '@/context/AppContext';
 import { tiebaApi } from '@/services/tiebaApi';
-import { formatCount, matchesBlockedKeyword } from '@/services/tiebaHelpers';
+import {
+  formatCount,
+  matchesBlockedKeyword,
+  resolveBarFilterVisibility,
+} from '@/services/tiebaHelpers';
 import type {
   TiebaBarHotDays,
   TiebaBarHotWindowMatch,
@@ -84,12 +88,20 @@ export default function BarDetailScreen() {
   const [signing, setSigning] = useState(false);
   const [signedHere, setSignedHere] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [filterBarVisible, setFilterBarVisible] = useState(true);
+  const [filterBarHeight, setFilterBarHeight] = useState(82);
 
   const reqEpochRef = useRef(0);
   const hotAllThreadsRef = useRef<TiebaThreadItem[]>([]);
   const loadingMoreRef = useRef(false);
   const barListRef = useRef<React.ComponentRef<typeof GHFlatList<TiebaThreadItem>>>(null);
   const listAnim = useRef(new Animated.Value(1)).current;
+  const filterBarVisibleRef = useRef(true);
+  const filterBarAnim = useRef(new Animated.Value(1)).current;
+  const lastScrollYRef = useRef(0);
+  const scrollAnchorYRef = useRef(0);
+  const scrollDirRef = useRef<0 | 1 | -1>(0);
+  const scrollingToTopUntilRef = useRef(0);
 
   useEffect(() => {
     return () => {
@@ -101,6 +113,89 @@ export default function BarDetailScreen() {
     listAnim.setValue(0);
     Animated.timing(listAnim, { toValue: 1, duration: 200, useNativeDriver: true }).start();
   }, [listAnim]);
+
+  const setFilterBarShown = useCallback(
+    (visible: boolean) => {
+      if (filterBarVisibleRef.current === visible) return;
+      filterBarVisibleRef.current = visible;
+      setFilterBarVisible(visible);
+      Animated.timing(filterBarAnim, {
+        toValue: visible ? 1 : 0,
+        duration: 180,
+        useNativeDriver: true,
+      }).start();
+    },
+    [filterBarAnim]
+  );
+
+  const resetFilterBar = useCallback(
+    (scrollingToTop = false) => {
+      scrollingToTopUntilRef.current =
+        scrollingToTop && lastScrollYRef.current > 24 ? Date.now() + 500 : 0;
+      lastScrollYRef.current = 0;
+      scrollAnchorYRef.current = 0;
+      scrollDirRef.current = 0;
+      setFilterBarShown(true);
+    },
+    [setFilterBarShown]
+  );
+
+  useEffect(() => {
+    resetFilterBar(false);
+  }, [kw, resetFilterBar]);
+
+  const handleListScroll = useCallback(
+    (e: {
+      nativeEvent: {
+        contentOffset: { y: number };
+        layoutMeasurement: { height: number };
+        contentSize: { height: number };
+      };
+    }) => {
+      if (activeWord) return;
+      const y = Math.max(0, e.nativeEvent.contentOffset.y);
+      const prevY = lastScrollYRef.current;
+      const stepDy = y - prevY;
+      lastScrollYRef.current = y;
+
+      if (scrollingToTopUntilRef.current > 0) {
+        if (y <= 24 || Date.now() >= scrollingToTopUntilRef.current) {
+          scrollingToTopUntilRef.current = 0;
+          scrollAnchorYRef.current = y;
+          scrollDirRef.current = 0;
+        } else {
+          scrollAnchorYRef.current = y;
+          return;
+        }
+      }
+
+      if (stepDy > 0) {
+        if (scrollDirRef.current !== 1) {
+          scrollDirRef.current = 1;
+          scrollAnchorYRef.current = prevY;
+        }
+      } else if (stepDy < 0) {
+        if (scrollDirRef.current !== -1) {
+          scrollDirRef.current = -1;
+          scrollAnchorYRef.current = prevY;
+        }
+      }
+
+      const dy = stepDy === 0 ? 0 : y - scrollAnchorYRef.current;
+      const nextVisible = resolveBarFilterVisibility({
+        currentVisible: filterBarVisibleRef.current,
+        y,
+        dy,
+        contentHeight: e.nativeEvent.contentSize.height,
+        layoutHeight: e.nativeEvent.layoutMeasurement.height,
+      });
+      if (nextVisible !== filterBarVisibleRef.current) {
+        scrollAnchorYRef.current = y;
+        setFilterBarShown(nextVisible);
+      }
+    },
+    [activeWord, setFilterBarShown]
+  );
 
   const loadThreads = useCallback(
     async (targetPage: number, append: boolean, wordOverride?: string, isRefresh = false) => {
@@ -246,6 +341,7 @@ export default function BarDetailScreen() {
 
   const handleSortTabPress = useCallback(
     async (targetTab: SortTab) => {
+      resetFilterBar(true);
       barListRef.current?.scrollToOffset({ offset: 0, animated: true });
       if (sortTab === targetTab) {
         if (refreshing) return;
@@ -261,11 +357,12 @@ export default function BarDetailScreen() {
       animateChange();
       setSortTab(targetTab);
     },
-    [animateChange, loadThreads, refreshing, sortTab]
+    [animateChange, loadThreads, refreshing, resetFilterBar, sortTab]
   );
 
   const handleHotDaysPress = useCallback(
     async (targetDays: TiebaBarHotDays) => {
+      resetFilterBar(true);
       barListRef.current?.scrollToOffset({ offset: 0, animated: true });
       if (hotDays === targetDays) {
         if (refreshing) return;
@@ -281,7 +378,7 @@ export default function BarDetailScreen() {
       animateChange();
       setHotDays(targetDays);
     },
-    [animateChange, hotDays, loadThreads, refreshing]
+    [animateChange, hotDays, loadThreads, refreshing, resetFilterBar]
   );
 
   const handleSignBar = async () => {
@@ -364,6 +461,8 @@ export default function BarDetailScreen() {
         ? '近期活跃'
         : '本吧热门';
 
+  const topInset = activeWord ? 0 : filterBarHeight;
+
   return (
     <View style={styles.container}>
       <GlacierBackdrop />
@@ -423,8 +522,16 @@ export default function BarDetailScreen() {
         }}
       />
 
-      {/* Frosted Bar Header + Search + Sort Bar */}
-      <View style={[styles.topPanel, { backgroundColor: palette.surface, borderBottomColor: palette.divider }]}>
+      {/* Pinned Frosted Bar Header + Search */}
+      <View
+        style={[
+          styles.topPanel,
+          {
+            backgroundColor: palette.surface,
+            borderBottomColor: !activeWord && filterBarVisible ? 'transparent' : palette.divider,
+          },
+        ]}
+      >
         {barInfo ? (
           <View style={styles.barMetaRow}>
             {barInfo.avatar ? (
@@ -453,6 +560,7 @@ export default function BarDetailScreen() {
             onChangeText={setSearchText}
             onSubmitEditing={() => {
               const nextWord = searchText.trim();
+              resetFilterBar(true);
               barListRef.current?.scrollToOffset({ offset: 0, animated: true });
               if (nextWord !== activeWord) {
                 setLoading(true);
@@ -472,6 +580,7 @@ export default function BarDetailScreen() {
               onPress={() => {
                 setSearchText('');
                 if (activeWord) {
+                  resetFilterBar(true);
                   barListRef.current?.scrollToOffset({ offset: 0, animated: true });
                   setLoading(true);
                   setActiveWord('');
@@ -484,187 +593,231 @@ export default function BarDetailScreen() {
             </Pressable>
           ) : null}
         </View>
+      </View>
 
+      <View style={styles.body}>
         {!activeWord ? (
-          <View style={styles.filterRow}>
-            {SORT_TABS.map((opt) => {
-              const active = sortTab === opt.key;
-              return (
-                <Pressable
-                  key={opt.key}
-                  onPress={() => handleSortTabPress(opt.key)}
-                  style={[
-                    styles.filterChip,
-                    {
-                      backgroundColor: active
-                        ? opt.key === 'good'
-                          ? palette.badgeGood
-                          : palette.accent
-                        : palette.surfaceAlt,
-                    },
-                  ]}
-                >
-                  {opt.icon ? (
-                    <Ionicons
-                      name={opt.icon}
-                      size={12.5}
-                      color={active ? '#FFFFFF' : palette.badgeTop}
-                    />
-                  ) : null}
-                  <Text
-                    {...ANDROID_SAFE_TEXT_PROPS}
-                    numberOfLines={1}
-                    style={[
-                      styles.filterText,
-                      { color: active ? '#FFFFFF' : palette.textSecondary },
-                    ]}
-                  >
-                    {opt.label}
-                  </Text>
-                </Pressable>
-              );
-            })}
-          </View>
-        ) : null}
-
-        {!activeWord && sortTab === 'hot' ? (
-          <View style={styles.hotSubBar}>
-            <View style={styles.hotDaysRow}>
-              {HOT_DAYS_OPTIONS.map((item) => {
-                const active = hotDays === item.days;
+          <Animated.View
+            pointerEvents={filterBarVisible ? 'auto' : 'none'}
+            onLayout={(e) => {
+              const h = Math.round(e.nativeEvent.layout.height);
+              if (h > 20 && Math.abs(h - filterBarHeight) > 1) {
+                setFilterBarHeight(h);
+              }
+            }}
+            style={[
+              styles.collapsibleFilterBar,
+              {
+                backgroundColor: palette.surface,
+                borderBottomColor: palette.divider,
+                opacity: filterBarAnim,
+                transform: [
+                  {
+                    translateY: filterBarAnim.interpolate({
+                      inputRange: [0, 1],
+                      outputRange: [-(filterBarHeight + 8), 0],
+                    }),
+                  },
+                ],
+              },
+            ]}
+          >
+            <View style={styles.filterRow}>
+              {SORT_TABS.map((opt) => {
+                const active = sortTab === opt.key;
                 return (
                   <Pressable
-                    key={item.days}
-                    onPress={() => handleHotDaysPress(item.days)}
+                    key={opt.key}
+                    onPress={() => handleSortTabPress(opt.key)}
                     style={[
-                      styles.hotDayPill,
+                      styles.filterChip,
                       {
-                        backgroundColor: active ? palette.accentSoft : palette.glassBg,
-                        borderColor: active ? palette.accent : palette.glassBorder,
+                        backgroundColor: active
+                          ? opt.key === 'good'
+                            ? palette.badgeGood
+                            : palette.accent
+                          : palette.surfaceAlt,
                       },
                     ]}
                   >
+                    {opt.icon ? (
+                      <Ionicons
+                        name={opt.icon}
+                        size={12.5}
+                        color={active ? '#FFFFFF' : palette.badgeTop}
+                      />
+                    ) : null}
                     <Text
                       {...ANDROID_SAFE_TEXT_PROPS}
                       numberOfLines={1}
                       style={[
-                        styles.hotDayText,
-                        {
-                          color: active ? palette.accent : palette.textSecondary,
-                          fontWeight: active ? '700' : '600',
-                        },
+                        styles.filterText,
+                        { color: active ? '#FFFFFF' : palette.textSecondary },
                       ]}
                     >
-                      {item.label}
+                      {opt.label}
                     </Text>
                   </Pressable>
                 );
               })}
             </View>
 
-            <View style={styles.hotCountWrap}>
-              {loading ? (
-                <ActivityIndicator size="small" color={palette.accent} />
-              ) : !errorMsg ? (
-                <Text
-                  {...ANDROID_SAFE_TEXT_PROPS}
-                  numberOfLines={1}
-                  style={[styles.hotCountText, { color: palette.textMuted }]}
-                >
-                  {`${hotWindowLabel} · ${filteredHotAllCount} 帖`}
-                </Text>
-              ) : null}
-            </View>
-          </View>
-        ) : null}
-      </View>
+            {sortTab === 'hot' ? (
+              <View style={styles.hotSubBar}>
+                <View style={styles.hotDaysRow}>
+                  {HOT_DAYS_OPTIONS.map((item) => {
+                    const active = hotDays === item.days;
+                    return (
+                      <Pressable
+                        key={item.days}
+                        onPress={() => handleHotDaysPress(item.days)}
+                        style={[
+                          styles.hotDayPill,
+                          {
+                            backgroundColor: active ? palette.accentSoft : palette.glassBg,
+                            borderColor: active ? palette.accent : palette.glassBorder,
+                          },
+                        ]}
+                      >
+                        <Text
+                          {...ANDROID_SAFE_TEXT_PROPS}
+                          numberOfLines={1}
+                          style={[
+                            styles.hotDayText,
+                            {
+                              color: active ? palette.accent : palette.textSecondary,
+                              fontWeight: active ? '700' : '600',
+                            },
+                          ]}
+                        >
+                          {item.label}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+                </View>
 
-      <Animated.View style={[styles.body, { opacity: listAnim }]}>
-        {loading && threads.length === 0 ? (
-          <View style={styles.center}>
-            <View style={[styles.emptyCard, { backgroundColor: palette.card, borderColor: palette.glassBorder }]}>
-              <ActivityIndicator size="large" color={palette.accent} />
-              <Text style={{ color: palette.textSecondary, fontSize: 13.5 }}>正在加载纯图文帖子…</Text>
-            </View>
-          </View>
-        ) : (
-          <GHFlatList
-            ref={barListRef}
-            data={visibleThreads}
-            keyExtractor={(item, idx) => `${item.tid}_${idx}`}
-            contentContainerStyle={visibleThreads.length === 0 ? styles.emptyList : styles.listContent}
-            overScrollMode="always"
-            refreshControl={
-              <GHRefreshControl
-                refreshing={refreshing}
-                onRefresh={async () => {
-                  setRefreshing(true);
-                  await loadThreads(1, false, undefined, true);
-                  setRefreshing(false);
-                }}
-                colors={[palette.accent]}
-                progressBackgroundColor={palette.surface}
-                tintColor={palette.accent}
-              />
-            }
-            renderItem={({ item }) => (
-              <TiebaThreadCard
-                item={item}
-                showBarBadge={false}
-                onPress={() =>
-                  router.push({
-                    pathname: '/thread/[tid]',
-                    params: { tid: item.tid, title: item.title, kw: barInfo?.name || kw },
-                  })
-                }
-              />
-            )}
-            onEndReachedThreshold={0.4}
-            onEndReached={() => {
-              if (effectiveHasMore && !loadingMore && !loading) {
-                loadThreads(page + 1, true);
-              }
-            }}
-            ListEmptyComponent={
-              <View style={styles.center}>
-                <View style={[styles.emptyCard, { backgroundColor: palette.card, borderColor: palette.glassBorder }]}>
-                  <Ionicons name="newspaper-outline" size={34} color={palette.accent} />
-                  <Text {...ANDROID_SAFE_TEXT_PROPS} style={{ color: palette.text, fontSize: 14, textAlign: 'center' }}>
-                    {errorMsg || '当前条件下暂无可显示的帖子'}
-                  </Text>
-                  <Pressable
-                    onPress={() => loadThreads(1, false)}
-                    style={[styles.retryBtn, { borderColor: palette.accent }]}
-                  >
-                    <Text style={{ color: palette.accent, fontWeight: '700' }}>重新加载</Text>
-                  </Pressable>
+                <View style={styles.hotCountWrap}>
+                  {loading ? (
+                    <ActivityIndicator size="small" color={palette.accent} />
+                  ) : !errorMsg ? (
+                    <Text
+                      {...ANDROID_SAFE_TEXT_PROPS}
+                      numberOfLines={1}
+                      style={[styles.hotCountText, { color: palette.textMuted }]}
+                    >
+                      {`${hotWindowLabel} · ${filteredHotAllCount} 帖`}
+                    </Text>
+                  ) : null}
                 </View>
               </View>
-            }
-            ListFooterComponent={
-              loadingMore ? (
-                <View style={styles.footerLoader}>
-                  <ActivityIndicator size="small" color={palette.accent} />
-                  <Text style={{ color: palette.textSecondary, fontSize: 12.5 }}>加载下一页…</Text>
+            ) : null}
+          </Animated.View>
+        ) : null}
+
+        <Animated.View style={[styles.listWrap, { opacity: listAnim }]}>
+          {loading && threads.length === 0 ? (
+            <View style={[styles.center, { paddingTop: topInset + 28 }]}>
+              <View style={[styles.emptyCard, { backgroundColor: palette.card, borderColor: palette.glassBorder }]}>
+                <ActivityIndicator size="large" color={palette.accent} />
+                <Text style={{ color: palette.textSecondary, fontSize: 13.5 }}>正在加载纯图文帖子…</Text>
+              </View>
+            </View>
+          ) : (
+            <GHFlatList
+              ref={barListRef}
+              data={visibleThreads}
+              keyExtractor={(item, idx) => `${item.tid}_${idx}`}
+              contentContainerStyle={[
+                visibleThreads.length === 0 ? styles.emptyList : styles.listContent,
+                { paddingTop: topInset + 6 },
+              ]}
+              onScroll={handleListScroll}
+              onScrollBeginDrag={() => {
+                scrollingToTopUntilRef.current = 0;
+              }}
+              scrollEventThrottle={16}
+              overScrollMode="always"
+              refreshControl={
+                <GHRefreshControl
+                  refreshing={refreshing}
+                  progressViewOffset={topInset}
+                  onRefresh={async () => {
+                    resetFilterBar(false);
+                    setRefreshing(true);
+                    try {
+                      await loadThreads(1, false, undefined, true);
+                    } finally {
+                      setRefreshing(false);
+                    }
+                  }}
+                  colors={[palette.accent]}
+                  progressBackgroundColor={palette.surface}
+                  tintColor={palette.accent}
+                />
+              }
+              renderItem={({ item }) => (
+                <TiebaThreadCard
+                  item={item}
+                  showBarBadge={false}
+                  onPress={() =>
+                    router.push({
+                      pathname: '/thread/[tid]',
+                      params: { tid: item.tid, title: item.title, kw: barInfo?.name || kw },
+                    })
+                  }
+                />
+              )}
+              onEndReachedThreshold={0.4}
+              onEndReached={() => {
+                if (effectiveHasMore && !loadingMore && !loading) {
+                  loadThreads(page + 1, true);
+                }
+              }}
+              ListEmptyComponent={
+                <View style={styles.center}>
+                  <View style={[styles.emptyCard, { backgroundColor: palette.card, borderColor: palette.glassBorder }]}>
+                    <Ionicons name="newspaper-outline" size={34} color={palette.accent} />
+                    <Text {...ANDROID_SAFE_TEXT_PROPS} style={{ color: palette.text, fontSize: 14, textAlign: 'center' }}>
+                      {errorMsg || '当前条件下暂无可显示的帖子'}
+                    </Text>
+                    <Pressable
+                      onPress={() => {
+                        resetFilterBar(false);
+                        loadThreads(1, false);
+                      }}
+                      style={[styles.retryBtn, { borderColor: palette.accent }]}
+                    >
+                      <Text style={{ color: palette.accent, fontWeight: '700' }}>重新加载</Text>
+                    </Pressable>
+                  </View>
                 </View>
-              ) : effectiveHasMore && visibleThreads.length > 0 ? (
-                <Pressable
-                  onPress={() => loadThreads(page + 1, true)}
-                  style={[
-                    styles.loadMoreBtn,
-                    getCardShadow(palette, 'sm'),
-                    { backgroundColor: palette.card, borderColor: palette.glassBorder },
-                  ]}
-                >
-                  <Text {...ANDROID_SAFE_TEXT_PROPS} style={{ color: palette.accent, fontSize: 13.5, fontWeight: '700' }}>
-                    点击加载第 {page + 1} 页
-                  </Text>
-                </Pressable>
-              ) : undefined
-            }
-          />
-        )}
-      </Animated.View>
+              }
+              ListFooterComponent={
+                loadingMore ? (
+                  <View style={styles.footerLoader}>
+                    <ActivityIndicator size="small" color={palette.accent} />
+                    <Text style={{ color: palette.textSecondary, fontSize: 12.5 }}>加载下一页…</Text>
+                  </View>
+                ) : effectiveHasMore && visibleThreads.length > 0 ? (
+                  <Pressable
+                    onPress={() => loadThreads(page + 1, true)}
+                    style={[
+                      styles.loadMoreBtn,
+                      getCardShadow(palette, 'sm'),
+                      { backgroundColor: palette.card, borderColor: palette.glassBorder },
+                    ]}
+                  >
+                    <Text {...ANDROID_SAFE_TEXT_PROPS} style={{ color: palette.accent, fontSize: 13.5, fontWeight: '700' }}>
+                      点击加载第 {page + 1} 页
+                    </Text>
+                  </Pressable>
+                ) : undefined
+              }
+            />
+          )}
+        </Animated.View>
+      </View>
     </View>
   );
 }
@@ -678,9 +831,10 @@ const styles = StyleSheet.create({
     borderWidth: 1,
   },
   topPanel: {
+    zIndex: 20,
     paddingHorizontal: 12,
     paddingTop: 8,
-    paddingBottom: 10,
+    paddingBottom: 8,
     borderBottomWidth: StyleSheet.hairlineWidth,
     gap: 8,
   },
@@ -776,9 +930,28 @@ const styles = StyleSheet.create({
     fontSize: 11.5,
     paddingHorizontal: 1,
   },
-  body: { flex: 1 },
+  body: {
+    flex: 1,
+    position: 'relative',
+    overflow: 'hidden',
+  },
+  collapsibleFilterBar: {
+    position: 'absolute',
+    top: 0,
+    left: 0,
+    right: 0,
+    zIndex: 10,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    paddingHorizontal: 12,
+    paddingTop: 2,
+    paddingBottom: 10,
+    gap: 8,
+  },
+  listWrap: {
+    flex: 1,
+  },
   listContent: {
-    paddingVertical: 6,
+    paddingTop: 6,
     paddingBottom: 32,
   },
   emptyList: {

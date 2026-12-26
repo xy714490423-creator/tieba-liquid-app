@@ -40,6 +40,7 @@ import {
   matchesBlockedKeyword,
   parseBaiduCookie,
   parseTiebaInternalLink,
+  resolveBarFilterVisibility,
   resolveCyclicSwipeIndex,
   resolvePortraitUrl,
   resolveSwipePageTarget,
@@ -1110,4 +1111,129 @@ test('v1.2.1 rankBarHotThreads degrades gracefully to active and all windows for
     ultraQuietRes.threads.map((t) => t.tid),
     ['ancient-high', 'ancient-low']
   );
+});
+
+test('v1.2.2 resolveBarFilterVisibility handles short lists, top zone, scroll hide/show thresholds, and hysteresis deadzone', () => {
+  // 1. Short list (contentHeight <= layoutHeight + 28) stays visible even on downward scroll
+  assert.equal(
+    resolveBarFilterVisibility({
+      currentVisible: false,
+      y: 120,
+      dy: 40,
+      contentHeight: 720,
+      layoutHeight: 800,
+    }),
+    true
+  );
+  assert.equal(
+    resolveBarFilterVisibility({
+      currentVisible: false,
+      y: 120,
+      dy: 40,
+      contentHeight: 828,
+      layoutHeight: 800,
+    }),
+    true
+  );
+
+  // 2. Near top (y <= 24) stays visible even on downward scroll
+  assert.equal(
+    resolveBarFilterVisibility({
+      currentVisible: false,
+      y: 0,
+      dy: 30,
+      contentHeight: 2400,
+      layoutHeight: 800,
+    }),
+    true
+  );
+  assert.equal(
+    resolveBarFilterVisibility({
+      currentVisible: false,
+      y: 24,
+      dy: 30,
+      contentHeight: 2400,
+      layoutHeight: 800,
+    }),
+    true
+  );
+
+  // 3. Scrolling down past threshold (dy >= 14 && y > 40) collapses filter bar
+  assert.equal(
+    resolveBarFilterVisibility({
+      currentVisible: true,
+      y: 41,
+      dy: 14,
+      contentHeight: 2400,
+      layoutHeight: 800,
+    }),
+    false
+  );
+  assert.equal(
+    resolveBarFilterVisibility({
+      currentVisible: true,
+      y: 260,
+      dy: 32,
+      contentHeight: 829,
+      layoutHeight: 800,
+    }),
+    false
+  );
+  // Does not collapse before y > 40
+  assert.equal(
+    resolveBarFilterVisibility({
+      currentVisible: true,
+      y: 40,
+      dy: 20,
+      contentHeight: 2400,
+      layoutHeight: 800,
+    }),
+    true
+  );
+
+  // 4. Scrolling up past threshold (dy <= -10) reveals filter bar
+  assert.equal(
+    resolveBarFilterVisibility({
+      currentVisible: false,
+      y: 300,
+      dy: -10,
+      contentHeight: 2400,
+      layoutHeight: 800,
+    }),
+    true
+  );
+  assert.equal(
+    resolveBarFilterVisibility({
+      currentVisible: false,
+      y: 300,
+      dy: -28,
+      contentHeight: 2400,
+      layoutHeight: 800,
+    }),
+    true
+  );
+
+  // 5. Micro-jitter (-9 <= dy <= 13) preserves currentVisible state (hysteresis deadzone)
+  for (const dy of [-9, -1, 0, 5, 13]) {
+    assert.equal(
+      resolveBarFilterVisibility({
+        currentVisible: true,
+        y: 300,
+        dy,
+        contentHeight: 2400,
+        layoutHeight: 800,
+      }),
+      true
+    );
+    assert.equal(
+      resolveBarFilterVisibility({
+        currentVisible: false,
+        y: 300,
+        dy,
+        contentHeight: 2400,
+        layoutHeight: 800,
+      }),
+      false
+    );
+  }
 });
