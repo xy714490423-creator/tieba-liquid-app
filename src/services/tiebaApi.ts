@@ -1,5 +1,8 @@
 import { GUEST_FEED_BARS } from '../constants/defaultBars';
 import type {
+  TiebaBarHotDays,
+  TiebaBarHotResult,
+  TiebaBarHotWindowMatch,
   TiebaBarInfo,
   TiebaContentSegment,
   TiebaHotTopic,
@@ -15,6 +18,8 @@ import type {
   TiebaUserPostItem,
   TiebaUserProfile,
 } from '../types/tieba';
+
+export type { TiebaBarHotDays, TiebaBarHotResult, TiebaBarHotWindowMatch };
 import { signTiebaParams } from './md5';
 import { getBjtDayKey, resolvePortraitUrl, upgradeHttps } from './tiebaHelpers';
 
@@ -299,6 +304,187 @@ export function parseFrsPagePayload(payload: Record<string, unknown>, fallbackKw
     (rawList.length >= 12 && Number(pageObj.current_page || 1) < Number(pageObj.total_page || 999));
 
   return { bar, threads, hasMore };
+}
+
+export function hasOfficialBarHotTab(payload: Record<string, unknown>): boolean {
+  const tabs = asArr<Record<string, unknown>>(asObj(payload?.nav_tab_info).tab);
+  return tabs.some(
+    (t) =>
+      Number(t?.tab_type) === 13 ||
+      String(t?.tab_name || '').trim() === '热门'
+  );
+}
+
+export function computeBarThreadHotScore(item: TiebaThreadItem, inOfficialHot = false): number {
+  return (Number(item.replyNum) || 0) * 2.2 + (Number(item.agreeNum) || 0) * 1.0 + (inOfficialHot ? 10 : 0);
+}
+
+export function rankBarHotThreads(params: {
+  pools: Array<{ threads: TiebaThreadItem[]; isOfficialHot?: boolean }>;
+  days: TiebaBarHotDays;
+  nowSec?: number;
+}): { threads: TiebaThreadItem[]; windowMatch: TiebaBarHotWindowMatch } {
+  const mergedMap = new Map<string, TiebaThreadItem>();
+  const officialHotSet = new Set<string>();
+  const pinnedTids = new Set<string>();
+
+  for (const pool of params.pools) {
+    if (!pool || !Array.isArray(pool.threads)) continue;
+    for (const item of pool.threads) {
+      if (!item) continue;
+      const tid = String(item.tid || '').trim();
+      if (!tid || tid === '0') continue;
+
+      if (item.isTop === true) {
+        pinnedTids.add(tid);
+        mergedMap.delete(tid);
+        officialHotSet.delete(tid);
+        continue;
+      }
+      if (pinnedTids.has(tid)) continue;
+
+      if (pool.isOfficialHot) {
+        officialHotSet.add(tid);
+      }
+
+      const existing = mergedMap.get(tid);
+      if (!existing) {
+        const previewImages = Array.isArray(item.previewImages) ? [...item.previewImages] : [];
+        mergedMap.set(tid, {
+          ...item,
+          tid,
+          replyNum: Number(item.replyNum) || 0,
+          agreeNum: Number(item.agreeNum) || 0,
+          createTime: Number(item.createTime) || 0,
+          lastTime: Number(item.lastTime) || 0,
+          previewImages,
+          totalImageCount: Math.max(Number(item.totalImageCount) || 0, previewImages.length),
+        });
+      } else {
+        const nextPreview =
+          (item.previewImages?.length || 0) > (existing.previewImages?.length || 0)
+            ? [...item.previewImages]
+            : existing.previewImages;
+        const createTime =
+          existing.createTime > 0
+            ? existing.createTime
+            : (Number(item.createTime) || 0) > 0
+              ? Number(item.createTime)
+              : 0;
+        mergedMap.set(tid, {
+          ...existing,
+          fid: existing.fid || item.fid,
+          forumName: existing.forumName || item.forumName,
+          forumAvatar: existing.forumAvatar || item.forumAvatar,
+          title: existing.title || item.title,
+          abstractText: existing.abstractText || item.abstractText,
+          authorId: existing.authorId && existing.authorId !== '0' ? existing.authorId : item.authorId,
+          authorName: existing.authorName || item.authorName,
+          authorAvatar: existing.authorAvatar || item.authorAvatar,
+          authorLevel: existing.authorLevel ?? item.authorLevel,
+          replyNum: Math.max(existing.replyNum || 0, Number(item.replyNum) || 0),
+          agreeNum: Math.max(existing.agreeNum || 0, Number(item.agreeNum) || 0),
+          createTime,
+          lastTime: Math.max(existing.lastTime || 0, Number(item.lastTime) || 0),
+          isGood: existing.isGood || item.isGood ? true : (existing.isGood ?? item.isGood),
+          previewImages: nextPreview,
+          totalImageCount: Math.max(
+            existing.totalImageCount || 0,
+            Number(item.totalImageCount) || 0,
+            nextPreview.length
+          ),
+        });
+      }
+    }
+  }
+
+  const candidates = Array.from(mergedMap.values());
+  const wallNow = params.nowSec ?? Math.floor(Date.now() / 1000);
+  const maxAllowedTs = wallNow + 86400;
+  let maxValidTs = 0;
+  for (const c of candidates) {
+    if (c.createTime > 0 && c.createTime <= maxAllowedTs && c.createTime > maxValidTs) {
+      maxValidTs = c.createTime;
+    }
+    if (c.lastTime > 0 && c.lastTime <= maxAllowedTs && c.lastTime > maxValidTs) {
+      maxValidTs = c.lastTime;
+    }
+  }
+  const refNow = Math.max(wallNow, maxValidTs || 0);
+  const cutoff = refNow - params.days * 86400;
+
+  const sortByHot = (list: TiebaThreadItem[]): TiebaThreadItem[] =>
+    [...list].sort((a, b) => {
+      const scoreDiff =
+        computeBarThreadHotScore(b, officialHotSet.has(b.tid)) -
+        computeBarThreadHotScore(a, officialHotSet.has(a.tid));
+      if (Math.abs(scoreDiff) > 1e-9) return scoreDiff;
+      if (b.replyNum !== a.replyNum) return b.replyNum - a.replyNum;
+      if (b.agreeNum !== a.agreeNum) return b.agreeNum - a.agreeNum;
+      return (b.lastTime || b.createTime || 0) - (a.lastTime || a.createTime || 0);
+    });
+
+  const createdInWindow = candidates.filter((t) => t.createTime > 0 && t.createTime >= cutoff);
+  const createdWithEngagement = createdInWindow.filter((t) => t.replyNum > 0 || t.agreeNum > 0);
+  const primary = createdWithEngagement.length > 0 ? createdWithEngagement : createdInWindow;
+
+  if (primary.length > 0) {
+    return { threads: sortByHot(primary), windowMatch: 'created' };
+  }
+
+  const activeInWindow = candidates.filter((t) => {
+    const activeTs = Math.max(t.lastTime || 0, t.createTime || 0);
+    return activeTs > 0 && activeTs >= cutoff;
+  });
+  const activeWithEngagement = activeInWindow.filter((t) => t.replyNum > 0 || t.agreeNum > 0);
+  const activePick = activeWithEngagement.length > 0 ? activeWithEngagement : activeInWindow;
+
+  if (activePick.length > 0) {
+    return { threads: sortByHot(activePick), windowMatch: 'active' };
+  }
+
+  const anyEngaged = candidates.filter((t) => t.replyNum > 0 || t.agreeNum > 0);
+  return {
+    threads: sortByHot(anyEngaged.length > 0 ? anyEngaged : candidates),
+    windowMatch: 'all',
+  };
+}
+
+const BAR_HOT_POOL_CACHE_TTL_MS = 90_000;
+const BAR_HOT_POOL_CACHE_MAX_ENTRIES = 15;
+
+const barHotPoolCache = new Map<
+  string,
+  {
+    expiresAt: number;
+    bar: TiebaBarInfo;
+    officialHotSupported: boolean;
+    pools: Array<{ threads: TiebaThreadItem[]; isOfficialHot?: boolean }>;
+  }
+>();
+
+function mergeBarMetadata(bars: TiebaBarInfo[], fallbackKw: string): TiebaBarInfo {
+  const merged: TiebaBarInfo = {
+    id: '',
+    name: fallbackKw,
+  };
+  for (const b of bars) {
+    if (!b) continue;
+    if (!merged.id && b.id) merged.id = b.id;
+    if (b.name && (merged.name === fallbackKw || !merged.name)) {
+      merged.name = b.name;
+    }
+    if (!merged.avatar && b.avatar) merged.avatar = b.avatar;
+    if (!merged.slogan && b.slogan) merged.slogan = b.slogan;
+    if (b.memberNum && b.memberNum > (merged.memberNum || 0)) merged.memberNum = b.memberNum;
+    if (b.postNum && b.postNum > (merged.postNum || 0)) merged.postNum = b.postNum;
+    if (b.levelId && b.levelId > (merged.levelId || 0)) merged.levelId = b.levelId;
+    if (!merged.levelName && b.levelName) merged.levelName = b.levelName;
+    if (b.curScore && b.curScore > (merged.curScore || 0)) merged.curScore = b.curScore;
+    if (b.isLiked !== undefined) merged.isLiked = Boolean(merged.isLiked || b.isLiked);
+    if (b.isSigned !== undefined) merged.isSigned = Boolean(merged.isSigned || b.isSigned);
+  }
+  return merged;
 }
 
 export function parsePersonalizedFeedPayload(payload: Record<string, unknown>): TiebaThreadItem[] {
@@ -996,7 +1182,7 @@ export const tiebaApi = {
   async fetchBarThreads(params: {
     kw: string;
     page?: number;
-    sortType?: 0 | 1; // 0=最新回复, 1=最新发布 (sort_type=5 is Baidu cross-bar recommendation feed!)
+    sortType?: 0 | 1 | 3; // 0=最新回复, 1=最新发布, 3=热门 (sort_type=5 is Baidu cross-bar recommendation feed!)
     goodOnly?: boolean;
     session?: TiebaSession | null;
   }) {
@@ -1012,6 +1198,139 @@ export const tiebaApi = {
       params.session
     );
     return parseFrsPagePayload(payload, params.kw);
+  },
+
+  async fetchBarHotThreads(params: {
+    kw: string;
+    days?: TiebaBarHotDays;
+    session?: TiebaSession | null;
+    forceRefresh?: boolean;
+  }): Promise<TiebaBarHotResult> {
+    const cleanKw = (params.kw || '').trim();
+    const days: TiebaBarHotDays = params.days ?? 1;
+    const cacheKey = `${cleanKw.toLowerCase()}::${params.session?.uid || 'guest'}`;
+    const nowMs = Date.now();
+
+    if (!params.forceRefresh) {
+      const cached = barHotPoolCache.get(cacheKey);
+      if (cached && cached.expiresAt > nowMs) {
+        const { threads, windowMatch } = rankBarHotThreads({
+          pools: cached.pools,
+          days,
+        });
+        return {
+          bar: cached.bar,
+          threads,
+          windowMatch,
+          officialHotSupported: cached.officialHotSupported,
+        };
+      }
+      if (cached) {
+        barHotPoolCache.delete(cacheKey);
+      }
+    }
+
+    const fetchSpecs: Array<{ sort_type: 0 | 1 | 3; pn: number; rn: number }> = [
+      { sort_type: 3, pn: 1, rn: 50 },
+      { sort_type: 3, pn: 2, rn: 60 },
+      { sort_type: 0, pn: 1, rn: 50 },
+      { sort_type: 0, pn: 2, rn: 60 },
+      { sort_type: 0, pn: 3, rn: 60 },
+      { sort_type: 1, pn: 1, rn: 50 },
+      { sort_type: 1, pn: 2, rn: 60 },
+    ];
+
+    const settled = await Promise.allSettled(
+      fetchSpecs.map((spec) =>
+        postTiebaClient(
+          '/c/f/frs/page',
+          {
+            kw: cleanKw,
+            pn: spec.pn,
+            rn: spec.rn,
+            sort_type: spec.sort_type,
+            is_good: 0,
+          },
+          params.session
+        )
+      )
+    );
+
+    const fulfilled: Array<{
+      spec: { sort_type: 0 | 1 | 3; pn: number; rn: number };
+      payload: Record<string, unknown>;
+    }> = [];
+    let firstRejection: unknown;
+    let hasRejection = false;
+
+    for (let i = 0; i < settled.length; i++) {
+      const res = settled[i];
+      if (res.status === 'fulfilled') {
+        fulfilled.push({ spec: fetchSpecs[i], payload: res.value });
+      } else if (!hasRejection) {
+        hasRejection = true;
+        firstRejection = res.reason;
+      }
+    }
+
+    if (fulfilled.length === 0) {
+      if (hasRejection) {
+        throw firstRejection;
+      }
+      throw new TiebaApiError('加载吧内热帖失败');
+    }
+
+    const officialHotSupported = fulfilled.some(({ payload }) =>
+      hasOfficialBarHotTab(payload)
+    );
+
+    const parsedBars: TiebaBarInfo[] = [];
+    const pools: Array<{ threads: TiebaThreadItem[]; isOfficialHot?: boolean }> = [];
+
+    for (const { spec, payload } of fulfilled) {
+      const parsed = parseFrsPagePayload(payload, cleanKw);
+      parsedBars.push(parsed.bar);
+      pools.push({
+        threads: parsed.threads,
+        isOfficialHot: spec.sort_type === 3 ? officialHotSupported : false,
+      });
+    }
+
+    const bar = mergeBarMetadata(parsedBars, cleanKw);
+
+    // Prune expired entries & cap cache size at BAR_HOT_POOL_CACHE_MAX_ENTRIES (15)
+    barHotPoolCache.delete(cacheKey);
+    for (const [k, entry] of barHotPoolCache.entries()) {
+      if (entry.expiresAt <= Date.now()) {
+        barHotPoolCache.delete(k);
+      }
+    }
+    while (barHotPoolCache.size >= BAR_HOT_POOL_CACHE_MAX_ENTRIES) {
+      const oldestKey = barHotPoolCache.keys().next().value;
+      if (oldestKey !== undefined) {
+        barHotPoolCache.delete(oldestKey);
+      } else {
+        break;
+      }
+    }
+    barHotPoolCache.set(cacheKey, {
+      expiresAt: Date.now() + BAR_HOT_POOL_CACHE_TTL_MS,
+      bar,
+      officialHotSupported,
+      pools,
+    });
+
+    const { threads, windowMatch } = rankBarHotThreads({
+      pools,
+      days,
+    });
+
+    return {
+      bar,
+      threads,
+      windowMatch,
+      officialHotSupported,
+    };
   },
 
   async searchThreads(params: {

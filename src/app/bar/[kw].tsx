@@ -24,19 +24,56 @@ import { getCardShadow } from '@/constants/tiebaTheme';
 import { useApp } from '@/context/AppContext';
 import { tiebaApi } from '@/services/tiebaApi';
 import { formatCount, matchesBlockedKeyword } from '@/services/tiebaHelpers';
-import type { TiebaBarInfo, TiebaThreadItem } from '@/types/tieba';
+import type {
+  TiebaBarHotDays,
+  TiebaBarHotWindowMatch,
+  TiebaBarInfo,
+  TiebaThreadItem,
+} from '@/types/tieba';
 
-type SortTab = 'reply' | 'new' | 'good';
+type SortTab = 'hot' | 'reply' | 'new' | 'good';
+
+const HOT_PAGE_SIZE = 25;
+
+const SORT_TABS: ReadonlyArray<{
+  key: SortTab;
+  label: string;
+  icon?: 'flame';
+}> = [
+  { key: 'hot', label: '热帖', icon: 'flame' },
+  { key: 'reply', label: '最新回复' },
+  { key: 'new', label: '最新发布' },
+  { key: 'good', label: '只看精品' },
+];
+
+const HOT_DAYS_OPTIONS: ReadonlyArray<{
+  days: TiebaBarHotDays;
+  label: string;
+}> = [
+  { days: 1, label: '24小时' },
+  { days: 3, label: '近3日' },
+  { days: 7, label: '近7日' },
+];
 
 export default function BarDetailScreen() {
   const params = useLocalSearchParams<{ kw: string; search?: string }>();
   const router = useRouter();
-  const { palette, session, recordVisitedBar, blockedKeywords } = useApp();
+  const {
+    palette,
+    session,
+    recordVisitedBar,
+    blockedKeywords,
+    blockedAuthors,
+    dislikedTids,
+  } = useApp();
 
   const kw = (params.kw || '').trim();
   const [barInfo, setBarInfo] = useState<TiebaBarInfo | null>(null);
   const [threads, setThreads] = useState<TiebaThreadItem[]>([]);
-  const [sortTab, setSortTab] = useState<SortTab>('reply');
+  const [sortTab, setSortTab] = useState<SortTab>('hot');
+  const [hotDays, setHotDays] = useState<TiebaBarHotDays>(1);
+  const [hotWindowMatch, setHotWindowMatch] = useState<TiebaBarHotWindowMatch>('created');
+  const [hotAllThreads, setHotAllThreads] = useState<TiebaThreadItem[]>([]);
   const [searchText, setSearchText] = useState(params.search || '');
   const [activeWord, setActiveWord] = useState(params.search || '');
   const [page, setPage] = useState(1);
@@ -48,9 +85,17 @@ export default function BarDetailScreen() {
   const [signedHere, setSignedHere] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
+  const reqEpochRef = useRef(0);
+  const hotAllThreadsRef = useRef<TiebaThreadItem[]>([]);
   const loadingMoreRef = useRef(false);
   const barListRef = useRef<React.ComponentRef<typeof GHFlatList<TiebaThreadItem>>>(null);
   const listAnim = useRef(new Animated.Value(1)).current;
+
+  useEffect(() => {
+    return () => {
+      reqEpochRef.current += 1;
+    };
+  }, []);
 
   const animateChange = useCallback(() => {
     listAnim.setValue(0);
@@ -60,24 +105,41 @@ export default function BarDetailScreen() {
   const loadThreads = useCallback(
     async (targetPage: number, append: boolean, wordOverride?: string, isRefresh = false) => {
       if (!kw) return;
+      const trimmedWord = (wordOverride !== undefined ? wordOverride : activeWord).trim();
+
+      // Local synchronous pagination for Hot tab (zero extra network calls)
+      if (!trimmedWord && sortTab === 'hot' && append) {
+        const allHot = hotAllThreadsRef.current;
+        const sliceEnd = targetPage * HOT_PAGE_SIZE;
+        setThreads(allHot.slice(0, sliceEnd));
+        setPage(targetPage);
+        setHasMore(sliceEnd < allHot.length);
+        return;
+      }
+
       if (append && loadingMoreRef.current) return;
-      const word = wordOverride !== undefined ? wordOverride : activeWord;
-      if (!append && !isRefresh) setLoading(true);
-      else if (append) {
+
+      const epoch = ++reqEpochRef.current;
+      if (!append) {
+        loadingMoreRef.current = false;
+        setLoadingMore(false);
+        if (!isRefresh) setLoading(true);
+      } else {
         loadingMoreRef.current = true;
         setLoadingMore(true);
       }
       setErrorMsg(null);
 
       try {
-        if (word.trim()) {
+        if (trimmedWord) {
           const res = await tiebaApi.searchThreads({
             kw,
-            word: word.trim(),
+            word: trimmedWord,
             page: targetPage,
             sort: 'relevance',
             session,
           });
+          if (epoch !== reqEpochRef.current) return;
           setPage(targetPage);
           setHasMore(res.hasMore);
           setThreads((prev) => {
@@ -85,6 +147,39 @@ export default function BarDetailScreen() {
             const seen = new Set(prev.map((x) => x.tid));
             return [...prev, ...res.threads.filter((x) => !seen.has(x.tid))];
           });
+        } else if (sortTab === 'hot') {
+          const res = await tiebaApi.fetchBarHotThreads({
+            kw,
+            days: hotDays,
+            session,
+            forceRefresh: isRefresh,
+          });
+          if (epoch !== reqEpochRef.current) return;
+          setBarInfo((prev) => {
+            const sameBar =
+              prev &&
+              (!prev.name ||
+                !res.bar.name ||
+                prev.name.toLowerCase() === res.bar.name.toLowerCase());
+            const fallback = sameBar ? prev : null;
+            return {
+              ...res.bar,
+              id: res.bar.id || fallback?.id || '',
+              avatar: res.bar.avatar || fallback?.avatar,
+              slogan: res.bar.slogan || fallback?.slogan,
+              postNum: res.bar.postNum || fallback?.postNum,
+              memberNum: res.bar.memberNum || fallback?.memberNum,
+              levelId: res.bar.levelId || fallback?.levelId,
+            };
+          });
+          if (res.bar.isSigned) setSignedHere(true);
+          recordVisitedBar(res.bar).catch(() => undefined);
+          setHotWindowMatch(res.windowMatch);
+          hotAllThreadsRef.current = res.threads;
+          setHotAllThreads(res.threads);
+          setThreads(res.threads.slice(0, HOT_PAGE_SIZE));
+          setPage(1);
+          setHasMore(res.threads.length > HOT_PAGE_SIZE);
         } else {
           const res = await tiebaApi.fetchBarThreads({
             kw,
@@ -93,11 +188,24 @@ export default function BarDetailScreen() {
             goodOnly: sortTab === 'good',
             session,
           });
-          setBarInfo((prev) => ({
-            ...res.bar,
-            postNum: res.bar.postNum || prev?.postNum,
-            memberNum: res.bar.memberNum || prev?.memberNum,
-          }));
+          if (epoch !== reqEpochRef.current) return;
+          setBarInfo((prev) => {
+            const sameBar =
+              prev &&
+              (!prev.name ||
+                !res.bar.name ||
+                prev.name.toLowerCase() === res.bar.name.toLowerCase());
+            const fallback = sameBar ? prev : null;
+            return {
+              ...res.bar,
+              id: res.bar.id || fallback?.id || '',
+              avatar: res.bar.avatar || fallback?.avatar,
+              slogan: res.bar.slogan || fallback?.slogan,
+              postNum: res.bar.postNum || fallback?.postNum,
+              memberNum: res.bar.memberNum || fallback?.memberNum,
+              levelId: res.bar.levelId || fallback?.levelId,
+            };
+          });
           if (res.bar.isSigned) setSignedHere(true);
           if (targetPage === 1 && !append) {
             recordVisitedBar(res.bar).catch(() => undefined);
@@ -111,14 +219,25 @@ export default function BarDetailScreen() {
           });
         }
       } catch (err) {
+        if (epoch !== reqEpochRef.current) return;
         setErrorMsg(err instanceof Error ? err.message : '加载贴吧失败');
+        if (!append && !isRefresh) {
+          setThreads([]);
+          setHasMore(false);
+          if (!trimmedWord && sortTab === 'hot') {
+            hotAllThreadsRef.current = [];
+            setHotAllThreads([]);
+          }
+        }
       } finally {
-        setLoading(false);
-        loadingMoreRef.current = false;
-        setLoadingMore(false);
+        if (epoch === reqEpochRef.current) {
+          setLoading(false);
+          loadingMoreRef.current = false;
+          setLoadingMore(false);
+        }
       }
     },
-    [kw, activeWord, sortTab, session, recordVisitedBar]
+    [kw, activeWord, sortTab, hotDays, session, recordVisitedBar]
   );
 
   useEffect(() => {
@@ -138,10 +257,31 @@ export default function BarDetailScreen() {
         }
         return;
       }
+      setLoading(true);
       animateChange();
       setSortTab(targetTab);
     },
     [animateChange, loadThreads, refreshing, sortTab]
+  );
+
+  const handleHotDaysPress = useCallback(
+    async (targetDays: TiebaBarHotDays) => {
+      barListRef.current?.scrollToOffset({ offset: 0, animated: true });
+      if (hotDays === targetDays) {
+        if (refreshing) return;
+        setRefreshing(true);
+        try {
+          await loadThreads(1, false, undefined, true);
+        } finally {
+          setRefreshing(false);
+        }
+        return;
+      }
+      setLoading(true);
+      animateChange();
+      setHotDays(targetDays);
+    },
+    [animateChange, hotDays, loadThreads, refreshing]
   );
 
   const handleSignBar = async () => {
@@ -188,15 +328,41 @@ export default function BarDetailScreen() {
     });
   };
 
+  const isThreadVisible = useCallback(
+    (t: TiebaThreadItem) =>
+      !dislikedTids.includes(t.tid) &&
+      !(t.authorName && blockedAuthors.includes(t.authorName)) &&
+      !matchesBlockedKeyword(t.title, blockedKeywords) &&
+      !matchesBlockedKeyword(t.abstractText || '', blockedKeywords),
+    [dislikedTids, blockedAuthors, blockedKeywords]
+  );
+
+  const isHotBrowse = !activeWord && sortTab === 'hot';
+
+  const filteredHotAll = useMemo(
+    () => hotAllThreads.filter(isThreadVisible),
+    [hotAllThreads, isThreadVisible]
+  );
+
   const visibleThreads = useMemo(
     () =>
-      threads.filter(
-        (t) =>
-          !matchesBlockedKeyword(t.title, blockedKeywords) &&
-          !matchesBlockedKeyword(t.abstractText || '', blockedKeywords)
-      ),
-    [threads, blockedKeywords]
+      isHotBrowse
+        ? filteredHotAll.slice(0, page * HOT_PAGE_SIZE)
+        : threads.filter(isThreadVisible),
+    [isHotBrowse, filteredHotAll, page, threads, isThreadVisible]
   );
+
+  const filteredHotAllCount = filteredHotAll.length;
+  const effectiveHasMore = isHotBrowse
+    ? page * HOT_PAGE_SIZE < filteredHotAll.length
+    : hasMore;
+
+  const hotWindowLabel =
+    hotWindowMatch === 'created'
+      ? '本吧热帖'
+      : hotWindowMatch === 'active'
+        ? '近期活跃'
+        : '本吧热门';
 
   return (
     <View style={styles.container}>
@@ -286,8 +452,15 @@ export default function BarDetailScreen() {
             value={searchText}
             onChangeText={setSearchText}
             onSubmitEditing={() => {
-              setActiveWord(searchText.trim());
-              animateChange();
+              const nextWord = searchText.trim();
+              barListRef.current?.scrollToOffset({ offset: 0, animated: true });
+              if (nextWord !== activeWord) {
+                setLoading(true);
+                setActiveWord(nextWord);
+                animateChange();
+              } else {
+                loadThreads(1, false, nextWord, false);
+              }
             }}
             placeholder={`在 ${barInfo?.name || kw}吧 内搜帖…`}
             placeholderTextColor={palette.textMuted}
@@ -298,7 +471,12 @@ export default function BarDetailScreen() {
             <Pressable
               onPress={() => {
                 setSearchText('');
-                setActiveWord('');
+                if (activeWord) {
+                  barListRef.current?.scrollToOffset({ offset: 0, animated: true });
+                  setLoading(true);
+                  setActiveWord('');
+                  animateChange();
+                }
               }}
               hitSlop={8}
             >
@@ -309,13 +487,7 @@ export default function BarDetailScreen() {
 
         {!activeWord ? (
           <View style={styles.filterRow}>
-            {(
-              [
-                { key: 'reply', label: '最新回复' },
-                { key: 'new', label: '最新发布' },
-                { key: 'good', label: '只看精品' },
-              ] as const
-            ).map((opt) => {
+            {SORT_TABS.map((opt) => {
               const active = sortTab === opt.key;
               return (
                 <Pressable
@@ -332,8 +504,16 @@ export default function BarDetailScreen() {
                     },
                   ]}
                 >
+                  {opt.icon ? (
+                    <Ionicons
+                      name={opt.icon}
+                      size={12.5}
+                      color={active ? '#FFFFFF' : palette.badgeTop}
+                    />
+                  ) : null}
                   <Text
                     {...ANDROID_SAFE_TEXT_PROPS}
+                    numberOfLines={1}
                     style={[
                       styles.filterText,
                       { color: active ? '#FFFFFF' : palette.textSecondary },
@@ -344,6 +524,57 @@ export default function BarDetailScreen() {
                 </Pressable>
               );
             })}
+          </View>
+        ) : null}
+
+        {!activeWord && sortTab === 'hot' ? (
+          <View style={styles.hotSubBar}>
+            <View style={styles.hotDaysRow}>
+              {HOT_DAYS_OPTIONS.map((item) => {
+                const active = hotDays === item.days;
+                return (
+                  <Pressable
+                    key={item.days}
+                    onPress={() => handleHotDaysPress(item.days)}
+                    style={[
+                      styles.hotDayPill,
+                      {
+                        backgroundColor: active ? palette.accentSoft : palette.glassBg,
+                        borderColor: active ? palette.accent : palette.glassBorder,
+                      },
+                    ]}
+                  >
+                    <Text
+                      {...ANDROID_SAFE_TEXT_PROPS}
+                      numberOfLines={1}
+                      style={[
+                        styles.hotDayText,
+                        {
+                          color: active ? palette.accent : palette.textSecondary,
+                          fontWeight: active ? '700' : '600',
+                        },
+                      ]}
+                    >
+                      {item.label}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+
+            <View style={styles.hotCountWrap}>
+              {loading ? (
+                <ActivityIndicator size="small" color={palette.accent} />
+              ) : !errorMsg ? (
+                <Text
+                  {...ANDROID_SAFE_TEXT_PROPS}
+                  numberOfLines={1}
+                  style={[styles.hotCountText, { color: palette.textMuted }]}
+                >
+                  {`${hotWindowLabel} · ${filteredHotAllCount} 帖`}
+                </Text>
+              ) : null}
+            </View>
           </View>
         ) : null}
       </View>
@@ -390,7 +621,7 @@ export default function BarDetailScreen() {
             )}
             onEndReachedThreshold={0.4}
             onEndReached={() => {
-              if (hasMore && !loadingMore && !loading) {
+              if (effectiveHasMore && !loadingMore && !loading) {
                 loadThreads(page + 1, true);
               }
             }}
@@ -416,7 +647,7 @@ export default function BarDetailScreen() {
                   <ActivityIndicator size="small" color={palette.accent} />
                   <Text style={{ color: palette.textSecondary, fontSize: 12.5 }}>加载下一页…</Text>
                 </View>
-              ) : hasMore && visibleThreads.length > 0 ? (
+              ) : effectiveHasMore && visibleThreads.length > 0 ? (
                 <Pressable
                   onPress={() => loadThreads(page + 1, true)}
                   style={[
@@ -493,16 +724,56 @@ const styles = StyleSheet.create({
   },
   filterRow: {
     flexDirection: 'row',
-    gap: 8,
+    alignItems: 'center',
+    gap: 7,
   },
   filterChip: {
-    paddingHorizontal: 13,
-    paddingVertical: 6,
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 3.5,
+    paddingHorizontal: 6,
+    paddingVertical: 6.5,
     borderRadius: 14,
   },
   filterText: {
     fontSize: 12,
     fontWeight: '700',
+    paddingHorizontal: 1,
+  },
+  hotSubBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+    minHeight: 26,
+  },
+  hotDaysRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  hotDayPill: {
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    borderRadius: 11,
+    borderWidth: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  hotDayText: {
+    fontSize: 11.5,
+    paddingHorizontal: 1,
+  },
+  hotCountWrap: {
+    flexShrink: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'flex-end',
+  },
+  hotCountText: {
+    fontSize: 11.5,
     paddingHorizontal: 1,
   },
   body: { flex: 1 },

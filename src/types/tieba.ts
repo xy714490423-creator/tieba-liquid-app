@@ -44,6 +44,17 @@ export interface TiebaThreadItem {
   totalImageCount: number;
 }
 
+export type TiebaBarHotDays = 1 | 3 | 7;
+
+export type TiebaBarHotWindowMatch = 'created' | 'active' | 'all';
+
+export interface TiebaBarHotResult {
+  bar: TiebaBarInfo;
+  threads: TiebaThreadItem[];
+  windowMatch: TiebaBarHotWindowMatch;
+  officialHotSupported: boolean;
+}
+
 export interface TiebaContentSegment {
   type: 'text' | 'link' | 'emoji' | 'image' | 'at' | 'video_filtered';
   text?: string;

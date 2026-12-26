@@ -7,6 +7,8 @@ import { buildTiebaPalette, clampCardOpacity, getCardShadow } from '../src/const
 import { md5Hex, signTiebaParams } from '../src/services/md5';
 import { createTiebaStorage, type KeyValueStorage } from '../src/services/storageCore';
 import {
+  computeBarThreadHotScore,
+  hasOfficialBarHotTab,
   isPureTextImageThread,
   parseClientSearchPostPayload,
   parseCloudBookmarksPayload,
@@ -21,7 +23,9 @@ import {
   parseSubFloorPayload,
   parseUserPostListPayload,
   parseUserProfilePayload,
+  rankBarHotThreads,
 } from '../src/services/tiebaApi';
+import type { TiebaThreadItem } from '../src/types/tieba';
 import {
   appendTiebaPicturesToContent,
   buildTiebaReportUrl,
@@ -816,5 +820,294 @@ test('parseTiebaInternalLink intercepts official com.baidu.tieba schemes, web sh
   assert.equal(
     extractTiebaShortRedirectUrl('https://tieba.baidu.com/p/9112233445'),
     null
+  );
+});
+
+test('v1.2.1 hasOfficialBarHotTab detects official tab_type=13 hot tab vs small bars without hot tab', () => {
+  assert.equal(
+    hasOfficialBarHotTab({
+      nav_tab_info: {
+        tab: [
+          { tab_type: 14, tab_name: '全部' },
+          { tab_type: 13, tab_name: '热门' },
+          { tab_type: 4, tab_name: '精品' },
+        ],
+      },
+    }),
+    true
+  );
+
+  assert.equal(
+    hasOfficialBarHotTab({
+      nav_tab_info: {
+        tab: [{ tab_type: 13, tab_name: '热门' }],
+      },
+    }),
+    true
+  );
+
+  assert.equal(
+    hasOfficialBarHotTab({
+      nav_tab_info: {
+        tab: [
+          { tab_type: 14, tab_name: '全部' },
+          { tab_type: 4, tab_name: '精品' },
+        ],
+      },
+    }),
+    false
+  );
+
+  assert.equal(hasOfficialBarHotTab({ nav_tab_info: { tab: [] } }), false);
+  assert.equal(hasOfficialBarHotTab({}), false);
+});
+
+test('v1.2.1 rankBarHotThreads filters 1d/3d/7d windows, drops pinned notices, deduplicates & merges pools, and applies official hot bonus', () => {
+  const NOW = 1_800_000_000;
+  const HOUR = 3600;
+  const DAY = 86_400;
+
+  const makeThread = ({ tid, ...rest }: Partial<TiebaThreadItem> & { tid: string }): TiebaThreadItem => ({
+    tid,
+    forumName: 'steam',
+    title: `测试热帖 ${tid}`,
+    authorId: '1001',
+    authorName: '测试吧友',
+    replyNum: 10,
+    agreeNum: 5,
+    createTime: NOW - 2 * HOUR,
+    lastTime: NOW - 1 * HOUR,
+    previewImages: [],
+    totalImageCount: 0,
+    ...rest,
+  });
+
+  // 1. Strict createTime window filtering (1d vs 3d vs 7d), pinned exclusion, and hot-score descending order
+  const pinnedNotice = makeThread({
+    tid: 'top-notice',
+    isTop: true,
+    createTime: NOW - 1 * HOUR,
+    lastTime: NOW - 60,
+    replyNum: 9999,
+    agreeNum: 9999,
+  });
+  const hot6h = makeThread({
+    tid: 'hot-6h',
+    createTime: NOW - 6 * HOUR,
+    lastTime: NOW - 3 * HOUR,
+    replyNum: 420,
+    agreeNum: 680,
+  });
+  const cold1h = makeThread({
+    tid: 'cold-1h',
+    createTime: NOW - 1 * HOUR,
+    lastTime: NOW - 30 * 60,
+    replyNum: 1,
+    agreeNum: 0,
+  });
+  const mid2d = makeThread({
+    tid: 'mid-2d',
+    createTime: NOW - 2 * DAY,
+    lastTime: NOW - 2 * HOUR,
+    replyNum: 95,
+    agreeNum: 140,
+  });
+  const week5d = makeThread({
+    tid: 'week-5d',
+    createTime: NOW - 5 * DAY,
+    lastTime: NOW - 4 * HOUR,
+    replyNum: 40,
+    agreeNum: 55,
+  });
+  const expired10d = makeThread({
+    tid: 'expired-10d',
+    createTime: NOW - 10 * DAY,
+    lastTime: NOW - 1 * HOUR,
+    replyNum: 800,
+    agreeNum: 1200,
+  });
+
+  const mixedPool = [{ threads: [pinnedNotice, cold1h, hot6h, mid2d, week5d, expired10d] }];
+
+  const day1Res = rankBarHotThreads({ pools: mixedPool, days: 1, nowSec: NOW });
+  assert.equal(day1Res.windowMatch, 'created');
+  assert.deepEqual(
+    day1Res.threads.map((t) => t.tid),
+    ['hot-6h', 'cold-1h']
+  );
+
+  const day3Res = rankBarHotThreads({ pools: mixedPool, days: 3, nowSec: NOW });
+  assert.equal(day3Res.windowMatch, 'created');
+  assert.deepEqual(
+    day3Res.threads.map((t) => t.tid),
+    ['hot-6h', 'mid-2d', 'cold-1h']
+  );
+
+  const day7Res = rankBarHotThreads({ pools: mixedPool, days: 7, nowSec: NOW });
+  assert.equal(day7Res.windowMatch, 'created');
+  assert.deepEqual(
+    day7Res.threads.map((t) => t.tid),
+    ['hot-6h', 'mid-2d', 'week-5d', 'cold-1h']
+  );
+
+  // 2. Deduplication across pools with max metric/previewImages merge + official hot bonus ranking
+  const sharedTimestamp = { createTime: NOW - 4 * HOUR, lastTime: NOW - 2 * HOUR };
+  const normalPeer = makeThread({
+    tid: 'normal-peer',
+    ...sharedTimestamp,
+    replyNum: 60,
+    agreeNum: 80,
+    previewImages: ['https://tiebapic.baidu.com/peer1.jpg'],
+    totalImageCount: 1,
+  });
+  const dupFromRecentScan = makeThread({
+    tid: 'dup-official',
+    ...sharedTimestamp,
+    replyNum: 60,
+    agreeNum: 25,
+    previewImages: ['https://tiebapic.baidu.com/a.jpg', 'https://tiebapic.baidu.com/b.jpg'],
+    totalImageCount: 2,
+  });
+  const dupFromOfficialHot = makeThread({
+    tid: 'dup-official',
+    ...sharedTimestamp,
+    replyNum: 35,
+    agreeNum: 80,
+    previewImages: ['https://tiebapic.baidu.com/a.jpg'],
+    totalImageCount: 1,
+  });
+
+  assert.ok(
+    computeBarThreadHotScore(normalPeer, true) > computeBarThreadHotScore(normalPeer, false)
+  );
+
+  const mergedRes = rankBarHotThreads({
+    pools: [
+      { threads: [normalPeer, dupFromRecentScan], isOfficialHot: false },
+      { threads: [dupFromOfficialHot], isOfficialHot: true },
+    ],
+    days: 1,
+    nowSec: NOW,
+  });
+
+  assert.equal(mergedRes.windowMatch, 'created');
+  assert.deepEqual(
+    mergedRes.threads.map((t) => t.tid),
+    ['dup-official', 'normal-peer']
+  );
+  const mergedOfficial = mergedRes.threads[0];
+  assert.equal(mergedOfficial.replyNum, 60);
+  assert.equal(mergedOfficial.agreeNum, 80);
+  assert.deepEqual(mergedOfficial.previewImages, [
+    'https://tiebapic.baidu.com/a.jpg',
+    'https://tiebapic.baidu.com/b.jpg',
+  ]);
+});
+
+test('v1.2.1 rankBarHotThreads degrades gracefully to active and all windows for quiet small bars', () => {
+  const NOW = 1_800_000_000;
+  const HOUR = 3600;
+  const DAY = 86_400;
+
+  const makeThread = ({ tid, ...rest }: Partial<TiebaThreadItem> & { tid: string }): TiebaThreadItem => ({
+    tid,
+    forumName: '冷门小吧',
+    title: `小吧帖子 ${tid}`,
+    authorId: '2002',
+    authorName: '常驻吧友',
+    replyNum: 5,
+    agreeNum: 2,
+    createTime: NOW - 10 * DAY,
+    lastTime: NOW - 10 * DAY,
+    previewImages: [],
+    totalImageCount: 0,
+    ...rest,
+  });
+
+  // Quiet-bar fallback: 0 threads created in last 24h, but older threads have recent replies (lastTime >= cutoff)
+  const quietRes = rankBarHotThreads({
+    pools: [
+      {
+        threads: [
+          makeThread({
+            tid: 'quiet-pinned',
+            isTop: true,
+            createTime: NOW - 5 * DAY,
+            lastTime: NOW - 1 * HOUR,
+            replyNum: 999,
+            agreeNum: 999,
+          }),
+          makeThread({
+            tid: 'active-low',
+            createTime: NOW - 6 * DAY,
+            lastTime: NOW - 6 * HOUR,
+            replyNum: 12,
+            agreeNum: 8,
+          }),
+          makeThread({
+            tid: 'active-high',
+            createTime: NOW - 5 * DAY,
+            lastTime: NOW - 2 * HOUR,
+            replyNum: 140,
+            agreeNum: 210,
+          }),
+          makeThread({
+            tid: 'stale-old',
+            createTime: NOW - 20 * DAY,
+            lastTime: NOW - 15 * DAY,
+            replyNum: 600,
+            agreeNum: 900,
+          }),
+        ],
+      },
+    ],
+    days: 1,
+    nowSec: NOW,
+  });
+
+  assert.equal(quietRes.windowMatch, 'active');
+  assert.deepEqual(
+    quietRes.threads.map((t) => t.tid),
+    ['active-high', 'active-low']
+  );
+
+  // Ultra-quiet-bar fallback: all non-top threads have both createTime and lastTime older than the window
+  const ultraQuietRes = rankBarHotThreads({
+    pools: [
+      {
+        threads: [
+          makeThread({
+            tid: 'ancient-pinned',
+            isTop: true,
+            createTime: NOW - 60 * DAY,
+            lastTime: NOW - 30 * DAY,
+            replyNum: 500,
+            agreeNum: 500,
+          }),
+          makeThread({
+            tid: 'ancient-low',
+            createTime: NOW - 40 * DAY,
+            lastTime: NOW - 30 * DAY,
+            replyNum: 4,
+            agreeNum: 1,
+          }),
+          makeThread({
+            tid: 'ancient-high',
+            createTime: NOW - 40 * DAY,
+            lastTime: NOW - 30 * DAY,
+            replyNum: 180,
+            agreeNum: 260,
+          }),
+        ],
+      },
+    ],
+    days: 7,
+    nowSec: NOW,
+  });
+
+  assert.equal(ultraQuietRes.windowMatch, 'all');
+  assert.deepEqual(
+    ultraQuietRes.threads.map((t) => t.tid),
+    ['ancient-high', 'ancient-low']
   );
 });
