@@ -1,11 +1,11 @@
 {
-  "version": "1.2.0",
-  "versionCode": 15,
-  "tag": "v1.2.0",
-  "apkName": "tieba-liquid-app-v1.2.0.apk",
-  "apkSize": 42805145,
-  "sha256": "74FA8E33531B86D42B777DE6224D239819B2F530D6427073AC5D55D80D9AB0AE",
-  "githubUrl": "https://github.com/xy714490423-creator/tieba-liquid-app/releases/download/v1.2.0/tieba-liquid-app-v1.2.0.apk",
-  "publishedAt": "2026-12-19T05:11:57.538Z",
-  "notes": "• 全新内置通用「AI 助手」（酒馆式多厂商接口）：原生支持 Google AI Studio、火山引擎（火山方舟区分订阅 plan/v3、Coding Plan 与按量 v3 防误扣费）、DeepSeek、OpenAI、Claude、智谱 GLM、阿里云百炼、Kimi、MiniMax、硅基流动、OpenRouter、Groq、本地 Ollama 及自定义 OpenAI 兼容端口，密钥按通道独立记忆、本地直连不经第三方中转，支持一键拉取/手填模型与自定义预设管理\n• 新增帖内「✨ AI 省流」毛玻璃卡片与多页自动抓楼（20～120楼及「全部」≤500层）：一键生成简体中文核心结论、观点分布比例条、黑话科普与顺手追问推荐，支持实时抓取进度、随时取消与跨页自动跳楼定位\n• 全新「AI 追问」半屏抽屉与高楼吃瓜追踪：采用极简竖向引导列表，长按楼层昵称可一键复制用户 ID（单击仍进主页），粘贴 ID 即可按楼层逐条汇总 TA 在本帖的全部发言并标出可点 #楼号；自动按优先级识图（最多 12 张帖内配图）并支持相册多选上传最多 10 张图，跳楼后底部自动浮出「↩ 返回 AI 追问 / 总结」快捷胶囊\n• 快速回帖弹层与完整发帖页新增「🪄 AI 一键润色」：支持更精简、更礼貌、阴阳怪气、条理清晰四种风格并可随时无损还原原文"
+  "version": "1.2.1",
+  "versionCode": 16,
+  "tag": "v1.2.1",
+  "apkName": "tieba-liquid-app-v1.2.1.apk",
+  "apkSize": 42817565,
+  "sha256": "551AB0CBCE02524B47ECB02AD6BD90AB18F58CB80821B8173BC72AD05EED0EAF",
+  "githubUrl": "https://github.com/xy714490423-creator/tieba-liquid-app/releases/download/v1.2.1/tieba-liquid-app-v1.2.1.apk",
+  "publishedAt": "2026-12-26T14:17:57.742Z",
+  "notes": "• 吧内页顶部新增独立「🔥 热帖」首标签，进吧默认直达本吧高赞热帖；原有「最新回复 / 最新发布 / 只看精品」整体向右顺移为紧凑四胶囊布局\n• 新增「24小时 / 近3日 / 近7日」三档热度范围快捷切换，切换档位零等待秒响应，再次点击当前标签或时间胶囊可一键回顶并强制刷新\n• 双保险纯净热帖引擎：融合官方本吧热门与多页近期活跃采样，自动剔除置顶公告、跨吧推荐广告、直播与短视频；针对发帖较少的冷门小吧自动无感降级展示近期活跃热帖"
 }
