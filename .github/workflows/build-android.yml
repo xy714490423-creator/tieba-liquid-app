@@ -211,13 +211,29 @@ jobs:
           MANIFEST_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          node scripts/update-release-manifest.js
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add release-manifest.json
-          if ! git diff --cached --quiet; then
-            git commit -m "chore: update release-manifest.json for ${MANIFEST_TAG} [skip ci]"
+
+          MAX_ATTEMPTS=3
+          attempt=1
+          while [ "$attempt" -le "$MAX_ATTEMPTS" ]; do
             git fetch origin main
-            git rebase origin/main
-            git push origin HEAD:main
-          fi
+            git reset --hard origin/main
+            node scripts/update-release-manifest.js
+            git add release-manifest.json
+            if git diff --cached --quiet; then
+              echo "release-manifest.json is already up to date."
+              exit 0
+            fi
+            git commit -m "chore: update release-manifest.json for ${MANIFEST_TAG} [skip ci]"
+            if git push origin HEAD:main; then
+              echo "Successfully pushed release-manifest.json to main on attempt ${attempt}."
+              exit 0
+            fi
+            echo "Push attempt ${attempt}/${MAX_ATTEMPTS} failed, retrying..."
+            attempt=$((attempt + 1))
+            sleep 2
+          done
+
+          echo "Error: Failed to push release-manifest.json to main after ${MAX_ATTEMPTS} attempts."
+          exit 1
