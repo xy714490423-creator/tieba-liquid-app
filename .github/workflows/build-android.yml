@@ -116,8 +116,12 @@ jobs:
           CERT_OUTPUT=$("$APKSIGNER_BIN" verify --print-certs "$APK_NAME")
           echo "$CERT_OUTPUT"
 
-          if ! printf '%s\n' "$CERT_OUTPUT" | grep -q 'Signer #1 certificate SHA-256 digest'; then
-            echo "Error: apksigner output missing Signer #1 certificate SHA-256 digest! Refusing to publish."
+          if ! printf '%s\n' "$CERT_OUTPUT" | grep -Eq 'certificate SHA-256 digest:[[:space:]]*[0-9a-fA-F]{64}'; then
+            echo "Error: apksigner output missing certificate SHA-256 digest! Refusing to publish."
+            exit 1
+          fi
+          if ! printf '%s\n' "$CERT_OUTPUT" | grep -Eq 'certificate DN:'; then
+            echo "Error: apksigner output missing certificate DN! Refusing to publish."
             exit 1
           fi
           if printf '%s\n' "$CERT_OUTPUT" | grep -qi 'Android Debug'; then
