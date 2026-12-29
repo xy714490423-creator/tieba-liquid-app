@@ -2,23 +2,21 @@
   "expo": {
     "name": "百度贴吧纯净版",
     "slug": "tieba-liquid-app",
-    "version": "1.2.2",
+    "version": "1.3.0",
     "orientation": "portrait",
     "icon": "./assets/images/icon.png",
     "scheme": "tiebaliquidapp",
     "userInterfaceStyle": "automatic",
     "android": {
       "package": "cn.tieba.liquidglass",
-      "versionCode": 17,
+      "versionCode": 18,
+      "allowBackup": false,
       "adaptiveIcon": {
         "backgroundColor": "#C8EBFE",
         "foregroundImage": "./assets/images/android-icon-foreground.png",
         "backgroundImage": "./assets/images/android-icon-background.png"
       },
       "predictiveBackGestureEnabled": false,
-      "permissions": [
-        "android.permission.RECORD_AUDIO"
-      ],
       "intentFilters": [
         {
           "action": "VIEW",
@@ -35,12 +33,9 @@
           "autoVerify": false,
           "data": [
             { "scheme": "https", "host": "tieba.baidu.com", "pathPrefix": "/p/" },
-            { "scheme": "http", "host": "tieba.baidu.com", "pathPrefix": "/p/" },
             { "scheme": "https", "host": "tieba.baidu.com", "pathPrefix": "/f" },
-            { "scheme": "http", "host": "tieba.baidu.com", "pathPrefix": "/f" },
             { "scheme": "https", "host": "tieba.baidu.com", "pathPrefix": "/mo/" },
             { "scheme": "https", "host": "c.tieba.baidu.com" },
-            { "scheme": "http", "host": "c.tieba.baidu.com" },
             { "scheme": "https", "host": "tiebac.baidu.com" },
             { "scheme": "https", "host": "wapp.baidu.com" },
             { "scheme": "https", "host": "jump2.bdimg.com", "pathPrefix": "/p/" },
@@ -66,7 +61,9 @@
       [
         "expo-image-picker",
         {
-          "photosPermission": "允许访问相册以选择发帖图片、收藏表情包和自定义壁纸"
+          "photosPermission": "允许访问相册以选择发帖图片、收藏表情包和自定义壁纸",
+          "cameraPermission": false,
+          "microphonePermission": false
         }
       ],
       [
@@ -91,7 +88,7 @@
       },
       "eas": {
         "projectId": "87543188-12ca-4611-90de-d3ca29754933"
-        }
+      }
     }
   }
 }

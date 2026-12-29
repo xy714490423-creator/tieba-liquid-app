@@ -16,6 +16,7 @@ import {
   FlatList as GHFlatList,
   RefreshControl as GHRefreshControl,
 } from 'react-native-gesture-handler';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { GlacierBackdrop } from '@/components/GlacierBackdrop';
 import { TiebaThreadCard } from '@/components/TiebaThreadCard';
@@ -62,6 +63,7 @@ const HOT_DAYS_OPTIONS: ReadonlyArray<{
 export default function BarDetailScreen() {
   const params = useLocalSearchParams<{ kw: string; search?: string }>();
   const router = useRouter();
+  const insets = useSafeAreaInsets();
   const {
     palette,
     session,
@@ -71,15 +73,21 @@ export default function BarDetailScreen() {
     dislikedTids,
   } = useApp();
 
-  const kw = (params.kw || '').trim();
+  const rawKw = Array.isArray(params.kw) ? params.kw[0] : params.kw;
+  const kw = (rawKw || '').trim();
+  const rawParamSearch = Array.isArray(params.search) ? params.search[0] : params.search;
+  const paramSearch = (rawParamSearch || '').trim();
+  const sessionKey = session ? `${session.uid || ''}:${session.bduss}` : '';
+  const scopeKey = `${kw}::${sessionKey}`;
+
   const [barInfo, setBarInfo] = useState<TiebaBarInfo | null>(null);
   const [threads, setThreads] = useState<TiebaThreadItem[]>([]);
   const [sortTab, setSortTab] = useState<SortTab>('hot');
   const [hotDays, setHotDays] = useState<TiebaBarHotDays>(1);
   const [hotWindowMatch, setHotWindowMatch] = useState<TiebaBarHotWindowMatch>('created');
   const [hotAllThreads, setHotAllThreads] = useState<TiebaThreadItem[]>([]);
-  const [searchText, setSearchText] = useState(params.search || '');
-  const [activeWord, setActiveWord] = useState(params.search || '');
+  const [searchText, setSearchText] = useState(paramSearch);
+  const [activeWord, setActiveWord] = useState(paramSearch);
   const [page, setPage] = useState(1);
   const [hasMore, setHasMore] = useState(true);
   const [loading, setLoading] = useState(true);
@@ -91,9 +99,16 @@ export default function BarDetailScreen() {
   const [filterBarVisible, setFilterBarVisible] = useState(true);
   const [filterBarHeight, setFilterBarHeight] = useState(82);
 
+  const mountedRef = useRef(true);
+  const prevScopeKeyRef = useRef(scopeKey);
+  const currentScopeKeyRef = useRef(scopeKey);
+  currentScopeKeyRef.current = scopeKey;
+  const sessionRef = useRef(session);
+  sessionRef.current = session;
   const reqEpochRef = useRef(0);
   const hotAllThreadsRef = useRef<TiebaThreadItem[]>([]);
   const loadingMoreRef = useRef(false);
+  const refreshingRef = useRef(false);
   const barListRef = useRef<React.ComponentRef<typeof GHFlatList<TiebaThreadItem>>>(null);
   const listAnim = useRef(new Animated.Value(1)).current;
   const filterBarVisibleRef = useRef(true);
@@ -104,7 +119,9 @@ export default function BarDetailScreen() {
   const scrollingToTopUntilRef = useRef(0);
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       reqEpochRef.current += 1;
     };
   }, []);
@@ -197,6 +214,18 @@ export default function BarDetailScreen() {
     [activeWord, setFilterBarShown]
   );
 
+  const dedupeThreads = useCallback((list: TiebaThreadItem[]): TiebaThreadItem[] => {
+    const seen = new Set<string>();
+    const out: TiebaThreadItem[] = [];
+    for (const item of list) {
+      if (item.tid && !seen.has(item.tid)) {
+        seen.add(item.tid);
+        out.push(item);
+      }
+    }
+    return out;
+  }, []);
+
   const loadThreads = useCallback(
     async (targetPage: number, append: boolean, wordOverride?: string, isRefresh = false) => {
       if (!kw) return;
@@ -204,6 +233,7 @@ export default function BarDetailScreen() {
 
       // Local synchronous pagination for Hot tab (zero extra network calls)
       if (!trimmedWord && sortTab === 'hot' && append) {
+        if (refreshingRef.current) return;
         const allHot = hotAllThreadsRef.current;
         const sliceEnd = targetPage * HOT_PAGE_SIZE;
         setThreads(allHot.slice(0, sliceEnd));
@@ -212,13 +242,21 @@ export default function BarDetailScreen() {
         return;
       }
 
-      if (append && loadingMoreRef.current) return;
+      if (append && (loadingMoreRef.current || refreshingRef.current)) return;
 
       const epoch = ++reqEpochRef.current;
+      const curSession = sessionRef.current;
       if (!append) {
         loadingMoreRef.current = false;
         setLoadingMore(false);
-        if (!isRefresh) setLoading(true);
+        if (isRefresh) {
+          refreshingRef.current = true;
+          setRefreshing(true);
+        } else {
+          refreshingRef.current = false;
+          setRefreshing(false);
+          setLoading(true);
+        }
       } else {
         loadingMoreRef.current = true;
         setLoadingMore(true);
@@ -232,24 +270,26 @@ export default function BarDetailScreen() {
             word: trimmedWord,
             page: targetPage,
             sort: 'relevance',
-            session,
+            session: curSession,
           });
-          if (epoch !== reqEpochRef.current) return;
+          if (!mountedRef.current || epoch !== reqEpochRef.current) return;
+          const uniqueBatch = dedupeThreads(res.threads);
           setPage(targetPage);
           setHasMore(res.hasMore);
           setThreads((prev) => {
-            if (!append) return res.threads;
+            if (!append) return uniqueBatch;
             const seen = new Set(prev.map((x) => x.tid));
-            return [...prev, ...res.threads.filter((x) => !seen.has(x.tid))];
+            return [...prev, ...uniqueBatch.filter((x) => !seen.has(x.tid))];
           });
         } else if (sortTab === 'hot') {
           const res = await tiebaApi.fetchBarHotThreads({
             kw,
             days: hotDays,
-            session,
+            session: curSession,
             forceRefresh: isRefresh,
           });
-          if (epoch !== reqEpochRef.current) return;
+          if (!mountedRef.current || epoch !== reqEpochRef.current) return;
+          const uniqueHot = dedupeThreads(res.threads);
           setBarInfo((prev) => {
             const sameBar =
               prev &&
@@ -267,23 +307,24 @@ export default function BarDetailScreen() {
               levelId: res.bar.levelId || fallback?.levelId,
             };
           });
-          if (res.bar.isSigned) setSignedHere(true);
+          setSignedHere(Boolean(res.bar.isSigned));
           recordVisitedBar(res.bar).catch(() => undefined);
           setHotWindowMatch(res.windowMatch);
-          hotAllThreadsRef.current = res.threads;
-          setHotAllThreads(res.threads);
-          setThreads(res.threads.slice(0, HOT_PAGE_SIZE));
+          hotAllThreadsRef.current = uniqueHot;
+          setHotAllThreads(uniqueHot);
+          setThreads(uniqueHot.slice(0, HOT_PAGE_SIZE));
           setPage(1);
-          setHasMore(res.threads.length > HOT_PAGE_SIZE);
+          setHasMore(uniqueHot.length > HOT_PAGE_SIZE);
         } else {
           const res = await tiebaApi.fetchBarThreads({
             kw,
             page: targetPage,
             sortType: sortTab === 'new' ? 1 : 0,
             goodOnly: sortTab === 'good',
-            session,
+            session: curSession,
           });
-          if (epoch !== reqEpochRef.current) return;
+          if (!mountedRef.current || epoch !== reqEpochRef.current) return;
+          const uniqueBatch = dedupeThreads(res.threads);
           setBarInfo((prev) => {
             const sameBar =
               prev &&
@@ -301,20 +342,20 @@ export default function BarDetailScreen() {
               levelId: res.bar.levelId || fallback?.levelId,
             };
           });
-          if (res.bar.isSigned) setSignedHere(true);
+          setSignedHere(Boolean(res.bar.isSigned));
           if (targetPage === 1 && !append) {
             recordVisitedBar(res.bar).catch(() => undefined);
           }
           setPage(targetPage);
           setHasMore(res.hasMore);
           setThreads((prev) => {
-            if (!append) return res.threads;
+            if (!append) return uniqueBatch;
             const seen = new Set(prev.map((x) => x.tid));
-            return [...prev, ...res.threads.filter((x) => !seen.has(x.tid))];
+            return [...prev, ...uniqueBatch.filter((x) => !seen.has(x.tid))];
           });
         }
       } catch (err) {
-        if (epoch !== reqEpochRef.current) return;
+        if (!mountedRef.current || epoch !== reqEpochRef.current) return;
         setErrorMsg(err instanceof Error ? err.message : '加载贴吧失败');
         if (!append && !isRefresh) {
           setThreads([]);
@@ -325,39 +366,62 @@ export default function BarDetailScreen() {
           }
         }
       } finally {
-        if (epoch === reqEpochRef.current) {
+        if (mountedRef.current && epoch === reqEpochRef.current) {
           setLoading(false);
+          refreshingRef.current = false;
+          setRefreshing(false);
           loadingMoreRef.current = false;
           setLoadingMore(false);
         }
       }
     },
-    [kw, activeWord, sortTab, hotDays, session, recordVisitedBar]
+    [kw, activeWord, sortTab, hotDays, sessionKey, recordVisitedBar, dedupeThreads]
   );
 
+  // Full reset when kw or logged-in account changes, then single clean load
   useEffect(() => {
+    const scopeChanged = prevScopeKeyRef.current !== scopeKey;
+    if (scopeChanged) {
+      prevScopeKeyRef.current = scopeKey;
+      reqEpochRef.current += 1;
+      loadingMoreRef.current = false;
+      refreshingRef.current = false;
+      hotAllThreadsRef.current = [];
+      setSignedHere(false);
+      setBarInfo(null);
+      setThreads([]);
+      setHotAllThreads([]);
+      setPage(1);
+      setHasMore(true);
+      setErrorMsg(null);
+      setLoading(Boolean(kw));
+      setLoadingMore(false);
+      setRefreshing(false);
+      setSearchText(paramSearch);
+      resetFilterBar(false);
+      if (activeWord !== paramSearch) {
+        setActiveWord(paramSearch);
+        return;
+      }
+    }
     loadThreads(1, false);
-  }, [loadThreads]);
+  }, [scopeKey, kw, paramSearch, activeWord, loadThreads, resetFilterBar]);
 
   const handleSortTabPress = useCallback(
     async (targetTab: SortTab) => {
       resetFilterBar(true);
       barListRef.current?.scrollToOffset({ offset: 0, animated: true });
       if (sortTab === targetTab) {
-        if (refreshing) return;
-        setRefreshing(true);
-        try {
-          await loadThreads(1, false, undefined, true);
-        } finally {
-          setRefreshing(false);
-        }
+        if (refreshingRef.current) return;
+        await loadThreads(1, false, undefined, true);
         return;
       }
+      setPage(1);
       setLoading(true);
       animateChange();
       setSortTab(targetTab);
     },
-    [animateChange, loadThreads, refreshing, resetFilterBar, sortTab]
+    [animateChange, loadThreads, resetFilterBar, sortTab]
   );
 
   const handleHotDaysPress = useCallback(
@@ -365,23 +429,20 @@ export default function BarDetailScreen() {
       resetFilterBar(true);
       barListRef.current?.scrollToOffset({ offset: 0, animated: true });
       if (hotDays === targetDays) {
-        if (refreshing) return;
-        setRefreshing(true);
-        try {
-          await loadThreads(1, false, undefined, true);
-        } finally {
-          setRefreshing(false);
-        }
+        if (refreshingRef.current) return;
+        await loadThreads(1, false, undefined, true);
         return;
       }
+      setPage(1);
       setLoading(true);
       animateChange();
       setHotDays(targetDays);
     },
-    [animateChange, hotDays, loadThreads, refreshing, resetFilterBar]
+    [animateChange, hotDays, loadThreads, resetFilterBar]
   );
 
   const handleSignBar = async () => {
+    if (signing) return;
     if (!session) {
       Alert.alert('请先登录', '登录百度贴吧账号即可一键签到本吧。', [
         { text: '取消', style: 'cancel' },
@@ -389,21 +450,28 @@ export default function BarDetailScreen() {
       ]);
       return;
     }
+    const targetName = barInfo?.name || kw;
+    const signScope = currentScopeKeyRef.current;
     setSigning(true);
-    const res = await tiebaApi.signBar(session, barInfo?.name || kw);
-    setSigning(false);
-    if (res === 'signed') {
-      setSignedHere(true);
-      Alert.alert('签到成功', `已在「${barInfo?.name || kw}吧」完成今日签到！`);
-    } else if (res === 'already') {
-      setSignedHere(true);
-      Alert.alert('今日已签', `今天已经在「${barInfo?.name || kw}吧」签过到啦。`);
-    } else if (res === 'ratelimit') {
-      Alert.alert('频率保护提醒', '贴吧接口提示操作频繁或需要验证，请稍后再试。');
-    } else if (res === 'auth') {
-      Alert.alert('登录状态失效', '请重新登录百度贴吧账号后再签到。');
-    } else {
-      Alert.alert('签到未成功', '可能需要先关注该吧或稍后再试。');
+    try {
+      const res = await tiebaApi.signBar(session, targetName);
+      if (!mountedRef.current) return;
+      const sameScope = currentScopeKeyRef.current === signScope;
+      if (res === 'signed') {
+        if (sameScope) setSignedHere(true);
+        Alert.alert('签到成功', `已在「${targetName}吧」完成今日签到！`);
+      } else if (res === 'already') {
+        if (sameScope) setSignedHere(true);
+        Alert.alert('今日已签', `今天已经在「${targetName}吧」签过到啦。`);
+      } else if (res === 'ratelimit') {
+        Alert.alert('频率保护提醒', '贴吧接口提示操作频繁或需要验证，请稍后再试。');
+      } else if (res === 'auth') {
+        Alert.alert('登录状态失效', '请重新登录百度贴吧账号后再签到。');
+      } else {
+        Alert.alert('签到未成功', '可能需要先关注该吧或稍后再试。');
+      }
+    } finally {
+      if (mountedRef.current) setSigning(false);
     }
   };
 
@@ -425,14 +493,19 @@ export default function BarDetailScreen() {
     });
   };
 
+  const dislikedTidSet = useMemo(() => new Set(dislikedTids), [dislikedTids]);
+  const blockedAuthorSet = useMemo(() => new Set(blockedAuthors), [blockedAuthors]);
+
   const isThreadVisible = useCallback(
     (t: TiebaThreadItem) =>
-      !dislikedTids.includes(t.tid) &&
-      !(t.authorName && blockedAuthors.includes(t.authorName)) &&
+      !dislikedTidSet.has(t.tid) &&
+      !(t.authorName && blockedAuthorSet.has(t.authorName)) &&
       !matchesBlockedKeyword(t.title, blockedKeywords) &&
       !matchesBlockedKeyword(t.abstractText || '', blockedKeywords),
-    [dislikedTids, blockedAuthors, blockedKeywords]
+    [dislikedTidSet, blockedAuthorSet, blockedKeywords]
   );
+
+  const bottomSafePad = Math.max(32, insets.bottom + 24);
 
   const isHotBrowse = !activeWord && sortTab === 'hot';
 
@@ -563,6 +636,12 @@ export default function BarDetailScreen() {
               resetFilterBar(true);
               barListRef.current?.scrollToOffset({ offset: 0, animated: true });
               if (nextWord !== activeWord) {
+                if (!nextWord) {
+                  setThreads([]);
+                  setPage(1);
+                  setHasMore(true);
+                  setErrorMsg(null);
+                }
                 setLoading(true);
                 setActiveWord(nextWord);
                 animateChange();
@@ -582,6 +661,10 @@ export default function BarDetailScreen() {
                 if (activeWord) {
                   resetFilterBar(true);
                   barListRef.current?.scrollToOffset({ offset: 0, animated: true });
+                  setThreads([]);
+                  setPage(1);
+                  setHasMore(true);
+                  setErrorMsg(null);
                   setLoading(true);
                   setActiveWord('');
                   animateChange();
@@ -644,7 +727,7 @@ export default function BarDetailScreen() {
                       <Ionicons
                         name={opt.icon}
                         size={12.5}
-                        color={active ? '#FFFFFF' : palette.badgeTop}
+                        color={active ? palette.accentText : palette.badgeTop}
                       />
                     ) : null}
                     <Text
@@ -652,7 +735,7 @@ export default function BarDetailScreen() {
                       numberOfLines={1}
                       style={[
                         styles.filterText,
-                        { color: active ? '#FFFFFF' : palette.textSecondary },
+                        { color: active ? palette.accentText : palette.textSecondary },
                       ]}
                     >
                       {opt.label}
@@ -716,7 +799,7 @@ export default function BarDetailScreen() {
         ) : null}
 
         <Animated.View style={[styles.listWrap, { opacity: listAnim }]}>
-          {loading && threads.length === 0 ? (
+          {loading && visibleThreads.length === 0 ? (
             <View style={[styles.center, { paddingTop: topInset + 28 }]}>
               <View style={[styles.emptyCard, { backgroundColor: palette.card, borderColor: palette.glassBorder }]}>
                 <ActivityIndicator size="large" color={palette.accent} />
@@ -727,10 +810,10 @@ export default function BarDetailScreen() {
             <GHFlatList
               ref={barListRef}
               data={visibleThreads}
-              keyExtractor={(item, idx) => `${item.tid}_${idx}`}
+              keyExtractor={(item) => item.tid}
               contentContainerStyle={[
                 visibleThreads.length === 0 ? styles.emptyList : styles.listContent,
-                { paddingTop: topInset + 6 },
+                { paddingTop: topInset + 6, paddingBottom: bottomSafePad },
               ]}
               onScroll={handleListScroll}
               onScrollBeginDrag={() => {
@@ -742,14 +825,9 @@ export default function BarDetailScreen() {
                 <GHRefreshControl
                   refreshing={refreshing}
                   progressViewOffset={topInset}
-                  onRefresh={async () => {
+                  onRefresh={() => {
                     resetFilterBar(false);
-                    setRefreshing(true);
-                    try {
-                      await loadThreads(1, false, undefined, true);
-                    } finally {
-                      setRefreshing(false);
-                    }
+                    loadThreads(1, false, undefined, true);
                   }}
                   colors={[palette.accent]}
                   progressBackgroundColor={palette.surface}
@@ -770,7 +848,7 @@ export default function BarDetailScreen() {
               )}
               onEndReachedThreshold={0.4}
               onEndReached={() => {
-                if (effectiveHasMore && !loadingMore && !loading) {
+                if (effectiveHasMore && !loadingMore && !loading && !refreshing) {
                   loadThreads(page + 1, true);
                 }
               }}
@@ -801,11 +879,20 @@ export default function BarDetailScreen() {
                   </View>
                 ) : effectiveHasMore && visibleThreads.length > 0 ? (
                   <Pressable
-                    onPress={() => loadThreads(page + 1, true)}
+                    disabled={loading || loadingMore || refreshing}
+                    onPress={() => {
+                      if (!loading && !loadingMore && !refreshing && effectiveHasMore) {
+                        loadThreads(page + 1, true);
+                      }
+                    }}
                     style={[
                       styles.loadMoreBtn,
                       getCardShadow(palette, 'sm'),
-                      { backgroundColor: palette.card, borderColor: palette.glassBorder },
+                      {
+                        backgroundColor: palette.card,
+                        borderColor: palette.glassBorder,
+                        opacity: loading || loadingMore || refreshing ? 0.6 : 1,
+                      },
                     ]}
                   >
                     <Text {...ANDROID_SAFE_TEXT_PROPS} style={{ color: palette.accent, fontSize: 13.5, fontWeight: '700' }}>
@@ -878,17 +965,20 @@ const styles = StyleSheet.create({
   },
   filterRow: {
     flexDirection: 'row',
+    flexWrap: 'wrap',
     alignItems: 'center',
-    gap: 7,
+    gap: 6,
   },
   filterChip: {
-    flex: 1,
+    flexGrow: 1,
+    flexShrink: 0,
+    minHeight: 30,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
     gap: 3.5,
-    paddingHorizontal: 6,
-    paddingVertical: 6.5,
+    paddingHorizontal: 8,
+    paddingVertical: 6,
     borderRadius: 14,
   },
   filterText: {

@@ -1,7 +1,7 @@
 import { Ionicons } from '@expo/vector-icons';
 import { Image as ExpoImage } from 'expo-image';
 import { Stack, useLocalSearchParams, useRouter } from 'expo-router';
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   FlatList,
@@ -22,6 +22,16 @@ import { tiebaApi } from '@/services/tiebaApi';
 import { formatCount, matchesBlockedKeyword } from '@/services/tiebaHelpers';
 import type { TiebaThreadItem } from '@/types/tieba';
 
+function safeDecode(raw?: string | string[]): string {
+  const val = Array.isArray(raw) ? raw[0] : raw;
+  if (!val) return '';
+  try {
+    return decodeURIComponent(val);
+  } catch {
+    return val;
+  }
+}
+
 export default function HotTopicDetailScreen() {
   const { id, name, desc, discussNum, pic } = useLocalSearchParams<{
     id: string;
@@ -41,11 +51,11 @@ export default function HotTopicDetailScreen() {
     dislikedTids,
   } = useApp();
 
-  const topicId = decodeURIComponent(id || '');
-  const topicName = decodeURIComponent(name || topicId || '贴吧热议');
-  const topicDesc = desc ? decodeURIComponent(desc) : '';
-  const topicPic = pic ? decodeURIComponent(pic) : '';
-  const discussCount = Number(discussNum || 0) || 0;
+  const topicId = useMemo(() => safeDecode(id).trim(), [id]);
+  const topicName = useMemo(() => safeDecode(name).trim() || topicId || '贴吧热议', [name, topicId]);
+  const topicDesc = useMemo(() => safeDecode(desc).trim(), [desc]);
+  const topicPic = useMemo(() => safeDecode(pic).trim(), [pic]);
+  const discussCount = Number(Array.isArray(discussNum) ? discussNum[0] : discussNum || 0) || 0;
 
   const [threads, setThreads] = useState<TiebaThreadItem[]>([]);
   const [sortType, setSortType] = useState<0 | 1>(0);
@@ -55,13 +65,40 @@ export default function HotTopicDetailScreen() {
   const [refreshing, setRefreshing] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
 
+  const mountedRef = useRef(true);
+  const reqIdRef = useRef(0);
+  const loadingMoreRef = useRef(false);
+  const refreshingRef = useRef(false);
+  const sessionRef = useRef(session);
+  sessionRef.current = session;
+  const sessionKey = session ? `${session.uid || ''}:${session.bduss}` : '';
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      reqIdRef.current += 1;
+    };
+  }, []);
+
   const loadTopicThreads = useCallback(
-    async (targetPage = 1, isRefresh = false, sortOverride?: 0 | 1) => {
-      const activeSort = sortOverride !== undefined ? sortOverride : sortType;
+    async (targetPage = 1, isRefresh = false, activeSort: 0 | 1 = 0) => {
+      if (targetPage > 1 && (loadingMoreRef.current || refreshingRef.current)) return;
+
+      const reqId = ++reqIdRef.current;
       if (targetPage === 1) {
-        if (isRefresh) setRefreshing(true);
-        else setLoading(true);
+        loadingMoreRef.current = false;
+        setLoadingMore(false);
+        if (isRefresh) {
+          refreshingRef.current = true;
+          setRefreshing(true);
+        } else {
+          refreshingRef.current = false;
+          setRefreshing(false);
+          setLoading(true);
+        }
       } else {
+        loadingMoreRef.current = true;
         setLoadingMore(true);
       }
 
@@ -71,47 +108,75 @@ export default function HotTopicDetailScreen() {
           topicName,
           page: targetPage,
           sortType: activeSort,
-          session,
+          session: sessionRef.current,
         });
+        if (!mountedRef.current || reqId !== reqIdRef.current) return;
+
         if (targetPage === 1) {
-          setThreads(res.threads);
+          const seen = new Set<string>();
+          const unique = res.threads.filter((x) => {
+            if (!x.tid || seen.has(x.tid)) return false;
+            seen.add(x.tid);
+            return true;
+          });
+          setThreads(unique);
         } else {
           setThreads((prev) => {
             const seen = new Set(prev.map((x) => x.tid));
-            return [...prev, ...res.threads.filter((x) => !seen.has(x.tid))];
+            const appended: TiebaThreadItem[] = [];
+            for (const x of res.threads) {
+              if (x.tid && !seen.has(x.tid)) {
+                seen.add(x.tid);
+                appended.push(x);
+              }
+            }
+            return [...prev, ...appended];
           });
         }
         setPage(targetPage);
         setHasMore(res.hasMore);
       } catch {
-        if (targetPage === 1) setThreads([]);
+        if (!mountedRef.current || reqId !== reqIdRef.current) return;
+        if (targetPage === 1 && !isRefresh) setThreads([]);
         setHasMore(false);
       } finally {
-        setLoading(false);
-        setRefreshing(false);
-        setLoadingMore(false);
+        if (mountedRef.current && reqId === reqIdRef.current) {
+          setLoading(false);
+          refreshingRef.current = false;
+          setRefreshing(false);
+          setLoadingMore(false);
+          loadingMoreRef.current = false;
+        }
       }
     },
-    [topicId, topicName, sortType, session]
+    [topicId, topicName]
   );
 
+  // Single driver effect: eliminates duplicate requests when switching sortType
   useEffect(() => {
-    loadTopicThreads(1);
-  }, [loadTopicThreads]);
+    loadTopicThreads(1, false, sortType);
+  }, [sortType, sessionKey, loadTopicThreads]);
+
+  const dislikedTidSet = useMemo(() => new Set(dislikedTids), [dislikedTids]);
+  const blockedBarSet = useMemo(
+    () => new Set(blockedBars.map((b) => b.trim().toLowerCase()).filter(Boolean)),
+    [blockedBars]
+  );
+  const blockedAuthorSet = useMemo(() => new Set(blockedAuthors), [blockedAuthors]);
 
   const visibleThreads = useMemo(
     () =>
       threads.filter(
         (t) =>
-          !dislikedTids.includes(t.tid) &&
-          !(t.forumName && blockedBars.includes(t.forumName)) &&
-          !(t.authorName && blockedAuthors.includes(t.authorName)) &&
+          !dislikedTidSet.has(t.tid) &&
+          !(t.forumName && blockedBarSet.has(t.forumName.trim().toLowerCase())) &&
+          !(t.authorName && blockedAuthorSet.has(t.authorName)) &&
           !matchesBlockedKeyword(
-            `${t.title} ${t.abstractText || ''} ${t.forumName}`,
+            `${t.title} ${t.abstractText || ''} ${t.forumName || ''}`,
             blockedKeywords
           )
       ),
-    [threads, blockedKeywords, blockedBars, blockedAuthors, dislikedTids]
+    [threads, blockedKeywords, blockedBarSet, blockedAuthorSet, dislikedTidSet]
   );
 
   return (
@@ -122,17 +187,18 @@ export default function HotTopicDetailScreen() {
           title: '贴吧热议专题',
           headerRight: () => (
             <Pressable
-              onPress={() =>
+              onPress={() => {
+                const rawUrl = `https://tieba.baidu.com/hottopic/browse/hottopic?topic_id=${encodeURIComponent(
+                  topicId
+                )}&topic_name=${encodeURIComponent(topicName)}`;
                 router.push({
                   pathname: '/web-view',
                   params: {
-                    url: `https://tieba.baidu.com/hottopic/browse/hottopic?topic_id=${encodeURIComponent(
-                      topicId
-                    )}&topic_name=${encodeURIComponent(topicName)}`,
+                    url: encodeURIComponent(rawUrl),
                     title: topicName,
                   },
-                })
-              }
+                });
+              }}
               style={[styles.webChip, { backgroundColor: palette.accentSoft }]}
             >
               <Ionicons name="globe-outline" size={14} color={palette.accent} />
@@ -143,7 +209,7 @@ export default function HotTopicDetailScreen() {
       />
 
       {loading ? (
-        <View style={styles.center}>
+        <View style={[styles.center, { paddingBottom: Math.max(24, insets.bottom + 18) }]}>
           <ActivityIndicator size="large" color={palette.accent} />
           <Text style={{ color: palette.textSecondary, fontSize: 13, marginTop: 10 }}>
             正在聚合「{topicName}」全吧热议图文帖…
@@ -160,14 +226,14 @@ export default function HotTopicDetailScreen() {
           refreshControl={
             <RefreshControl
               refreshing={refreshing}
-              onRefresh={() => loadTopicThreads(1, true)}
+              onRefresh={() => loadTopicThreads(1, true, sortType)}
               tintColor={palette.accent}
               colors={[palette.accent]}
             />
           }
           onEndReached={() => {
-            if (!loadingMore && hasMore && visibleThreads.length > 0) {
-              loadTopicThreads(page + 1);
+            if (!loadingMore && !loading && !refreshing && hasMore && visibleThreads.length > 0) {
+              loadTopicThreads(page + 1, false, sortType);
             }
           }}
           onEndReachedThreshold={0.35}
@@ -233,7 +299,6 @@ export default function HotTopicDetailScreen() {
                       onPress={() => {
                         if (sortType === opt.value) return;
                         setSortType(opt.value);
-                        loadTopicThreads(1, false, opt.value);
                       }}
                       style={[
                         styles.sortChip,
@@ -283,7 +348,7 @@ export default function HotTopicDetailScreen() {
                 暂未抓取到该话题的图文讨论帖，可点右上角「原专题」在内置网页浏览
               </Text>
               <Pressable
-                onPress={() => loadTopicThreads(1, true)}
+                onPress={() => loadTopicThreads(1, true, sortType)}
                 style={[styles.retryBtn, { borderColor: palette.accent }]}
               >
                 <Text style={{ color: palette.accent, fontWeight: '700', fontSize: 13 }}>

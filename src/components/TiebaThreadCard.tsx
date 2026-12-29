@@ -18,7 +18,7 @@ interface TiebaThreadCardProps {
   onDislikePress?: () => void;
 }
 
-export function TiebaThreadCard({
+function TiebaThreadCardInner({
   item,
   showBarBadge = true,
   onPress,
@@ -252,6 +252,8 @@ export function TiebaThreadCard({
   );
 }
 
+export const TiebaThreadCard = React.memo(TiebaThreadCardInner);
+
 const styles = StyleSheet.create({
   card: {
     marginHorizontal: 12,
@@ -284,16 +286,19 @@ const styles = StyleSheet.create({
     borderRadius: 10,
     borderWidth: StyleSheet.hairlineWidth,
     maxWidth: 170,
+    overflow: 'hidden',
   },
   barMiniIcon: {
     width: 14,
     height: 14,
     borderRadius: 4,
+    flexShrink: 0,
   },
   barPillText: {
     fontSize: 11,
     fontWeight: '700',
     paddingRight: 2,
+    flexShrink: 1,
   },
   badge: {
     paddingHorizontal: 6,

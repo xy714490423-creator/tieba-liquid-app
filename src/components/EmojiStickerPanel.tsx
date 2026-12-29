@@ -1,7 +1,7 @@
 import { Ionicons } from '@expo/vector-icons';
 import { Image as ExpoImage } from 'expo-image';
 import * as ImagePicker from 'expo-image-picker';
-import React from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -35,13 +35,27 @@ export function EmojiStickerPanel({
   height?: number;
 }) {
   const { palette, favoriteStickers, addFavoriteSticker, removeFavoriteSticker } = useApp();
-  const [importing, setImporting] = React.useState(false);
+  const [importing, setImporting] = useState(false);
+  const importingRef = useRef(false);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const handleImportFromGallery = async () => {
+    if (importingRef.current) return;
+    importingRef.current = true;
+    if (mountedRef.current) setImporting(true);
     try {
       const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
       if (!perm.granted) {
-        Alert.alert('需要相册权限', '请授予相册访问权限以导入收藏表情包。');
+        if (mountedRef.current) {
+          Alert.alert('需要相册权限', '请授予相册访问权限以导入收藏表情包。');
+        }
         return;
       }
       const res = await ImagePicker.launchImageLibraryAsync({
@@ -51,27 +65,45 @@ export function EmojiStickerPanel({
         quality: 0.9,
       });
       if (res.canceled || !res.assets?.length) return;
-      setImporting(true);
+
+      const seenUris = new Set<string>();
+      const uniqueAssets = res.assets.filter((asset) => {
+        const uri = asset.uri?.trim();
+        if (!uri || seenUris.has(uri)) return false;
+        seenUris.add(uri);
+        return true;
+      });
+
       let addedCount = 0;
-      for (const asset of res.assets) {
-        if (!asset.uri) continue;
+      let duplicateCount = 0;
+      let failedCount = 0;
+      for (const asset of uniqueAssets) {
         try {
           const r = await addFavoriteSticker(asset.uri, {
             width: asset.width,
             height: asset.height,
           });
-          if (!r.duplicate) addedCount += 1;
+          if (r.duplicate) duplicateCount += 1;
+          else addedCount += 1;
         } catch {
-          // continue importing remaining items
+          failedCount += 1;
         }
       }
-      if (addedCount === 0) {
-        Alert.alert('提示', '所选图片已在收藏表情库中或读取失败。');
+      if (mountedRef.current && addedCount === 0) {
+        Alert.alert(
+          '提示',
+          failedCount > 0 && duplicateCount === 0
+            ? '读取所选图片失败，请重试。'
+            : '所选图片已在收藏表情库中或读取失败。'
+        );
       }
     } catch (err) {
-      Alert.alert('导入失败', err instanceof Error ? err.message : '请重试');
+      if (mountedRef.current) {
+        Alert.alert('导入失败', err instanceof Error ? err.message : '请重试');
+      }
     } finally {
-      setImporting(false);
+      importingRef.current = false;
+      if (mountedRef.current) setImporting(false);
     }
   };
 
@@ -139,6 +171,7 @@ export function EmojiStickerPanel({
               {
                 borderColor: palette.glassBorder,
                 backgroundColor: pressed ? palette.accentSoft : palette.surfaceAlt,
+                opacity: importing ? 0.65 : 1,
               },
             ]}
           >
@@ -305,11 +338,15 @@ const styles = StyleSheet.create({
   stickerGrid: {
     flexDirection: 'row',
     flexWrap: 'wrap',
-    padding: 10,
-    gap: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 10,
+    columnGap: 6,
+    rowGap: 8,
   },
   addStickerTile: {
-    width: '22.8%',
+    flexBasis: '23%',
+    flexGrow: 0,
+    flexShrink: 0,
     aspectRatio: 1,
     borderRadius: 12,
     borderWidth: 1,
@@ -319,7 +356,9 @@ const styles = StyleSheet.create({
     gap: 2,
   },
   stickerTile: {
-    width: '22.8%',
+    flexBasis: '23%',
+    flexGrow: 0,
+    flexShrink: 0,
     aspectRatio: 1,
     borderRadius: 12,
     borderWidth: StyleSheet.hairlineWidth,
@@ -331,7 +370,7 @@ const styles = StyleSheet.create({
   },
   emptyStickerHint: {
     flex: 1,
-    minWidth: '68%',
+    minWidth: '65%',
     justifyContent: 'center',
     paddingHorizontal: 6,
   },

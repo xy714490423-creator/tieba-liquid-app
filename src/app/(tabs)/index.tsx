@@ -49,6 +49,7 @@ export default function RecommendFeedScreen() {
   const recommendListRef = useRef<React.ComponentRef<typeof GHFlatList<TiebaThreadItem>>>(null);
   const hotListRef = useRef<React.ComponentRef<typeof GHFlatList<TiebaHotTopic>>>(null);
   const {
+    isHydrated,
     palette,
     session,
     followedBars,
@@ -64,10 +65,34 @@ export default function RecommendFeedScreen() {
   const [dislikeTarget, setDislikeTarget] = useState<TiebaThreadItem | null>(null);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
 
+  const mountedRef = useRef(true);
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const toastSeqRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (toastTimerRef.current) {
+        clearTimeout(toastTimerRef.current);
+        toastTimerRef.current = null;
+      }
+    };
+  }, []);
+
   const showToast = useCallback((msg: string) => {
+    if (!mountedRef.current) return;
+    if (toastTimerRef.current) {
+      clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = null;
+    }
+    const seq = ++toastSeqRef.current;
     setToastMsg(msg);
-    setTimeout(() => {
-      setToastMsg((cur) => (cur === msg ? null : cur));
+    toastTimerRef.current = setTimeout(() => {
+      toastTimerRef.current = null;
+      if (mountedRef.current && toastSeqRef.current === seq) {
+        setToastMsg(null);
+      }
     }, 2200);
   }, []);
 
@@ -75,10 +100,29 @@ export default function RecommendFeedScreen() {
   const [threads, setThreads] = useState<TiebaThreadItem[]>([]);
   const [hotTopics, setHotTopics] = useState<TiebaHotTopic[]>([]);
   const [page, setPage] = useState(1);
-  const [loading, setLoading] = useState(true);
+  const [hasMore, setHasMore] = useState(true);
+  const [recLoading, setRecLoading] = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);
-  const [refreshing, setRefreshing] = useState(false);
-  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [recRefreshing, setRecRefreshing] = useState(false);
+  const [recError, setRecError] = useState<string | null>(null);
+
+  const [hotLoading, setHotLoading] = useState(false);
+  const [hotRefreshing, setHotRefreshing] = useState(false);
+  const [hotError, setHotError] = useState<string | null>(null);
+
+  const recReqIdRef = useRef(0);
+  const hotReqIdRef = useRef(0);
+  const loadingMoreRef = useRef(false);
+  const recRefreshingRef = useRef(false);
+  const hasMoreRef = useRef(true);
+  const threadsRef = useRef<TiebaThreadItem[]>([]);
+  const hotTopicsRef = useRef<TiebaHotTopic[]>([]);
+
+  const sessionRef = useRef(session);
+  sessionRef.current = session;
+  const followedNamesRef = useRef<string[]>([]);
+  followedNamesRef.current = followedBars.map((b) => b.name);
+  const sessionKey = session ? `${session.uid || ''}:${session.bduss}` : '';
 
   const [trackWidth, setTrackWidth] = useState(0);
   const segX = useRef(new Animated.Value(0)).current;
@@ -123,51 +167,142 @@ export default function RecommendFeedScreen() {
     }).start();
   }, [contentAnim]);
 
-  const followedNames = useMemo(() => followedBars.map((b) => b.name), [followedBars]);
-
   const loadRecommend = useCallback(
-    async (targetPage = 1, append = false, isRefresh = false) => {
-      if (!append && !isRefresh) setLoading(true);
-      else if (append) setLoadingMore(true);
-      setErrorMsg(null);
+    async (targetPage = 1, append = false, isRefresh = false): Promise<boolean> => {
+      if (append && (loadingMoreRef.current || recRefreshingRef.current || !hasMoreRef.current)) {
+        return false;
+      }
+
+      const reqId = ++recReqIdRef.current;
+      if (append) {
+        loadingMoreRef.current = true;
+        setLoadingMore(true);
+      } else {
+        loadingMoreRef.current = false;
+        setLoadingMore(false);
+        if (isRefresh) {
+          recRefreshingRef.current = true;
+          setRecRefreshing(true);
+        } else {
+          recRefreshingRef.current = false;
+          setRecRefreshing(false);
+          setRecLoading(true);
+        }
+      }
+      setRecError(null);
+
       try {
         const items = await tiebaApi.fetchSmartRecommendedFeed({
           page: targetPage,
-          session,
-          followedBarNames: followedNames,
+          session: sessionRef.current,
+          followedBarNames: followedNamesRef.current,
         });
-        setPage(targetPage);
-        setThreads((prev) => {
-          if (!append) return items;
-          const seen = new Set(prev.map((x) => x.tid));
-          return [...prev, ...items.filter((x) => !seen.has(x.tid))];
-        });
+        if (!mountedRef.current || reqId !== recReqIdRef.current) return false;
+
+        // Deduplicate incoming items by tid so keyExtractor={item => item.tid} never collides
+        const dedupedBatch: TiebaThreadItem[] = [];
+        const batchSeen = new Set<string>();
+        for (const item of items) {
+          if (item.tid && !batchSeen.has(item.tid)) {
+            batchSeen.add(item.tid);
+            dedupedBatch.push(item);
+          }
+        }
+
+        if (!append) {
+          threadsRef.current = dedupedBatch;
+          setThreads(dedupedBatch);
+          setPage(targetPage);
+          const nextHasMore = dedupedBatch.length > 0;
+          hasMoreRef.current = nextHasMore;
+          setHasMore(nextHasMore);
+        } else {
+          const existingSeen = new Set(threadsRef.current.map((x) => x.tid));
+          const freshItems = dedupedBatch.filter((x) => !existingSeen.has(x.tid));
+          if (freshItems.length === 0) {
+            hasMoreRef.current = false;
+            setHasMore(false);
+          } else {
+            const merged = [...threadsRef.current, ...freshItems];
+            threadsRef.current = merged;
+            setThreads(merged);
+            setPage(targetPage);
+            hasMoreRef.current = true;
+            setHasMore(true);
+          }
+        }
+        return true;
       } catch (err) {
-        setErrorMsg(err instanceof Error ? err.message : '加载推荐流失败');
+        if (!mountedRef.current || reqId !== recReqIdRef.current) return false;
+        const msg = err instanceof Error ? err.message : '加载推荐流失败';
+        setRecError(msg);
+        if (isRefresh && threadsRef.current.length > 0) {
+          showToast(`刷新失败：${msg}`);
+        }
+        return false;
       } finally {
-        setLoading(false);
-        setLoadingMore(false);
+        if (mountedRef.current && reqId === recReqIdRef.current) {
+          setRecLoading(false);
+          recRefreshingRef.current = false;
+          setRecRefreshing(false);
+          setLoadingMore(false);
+          loadingMoreRef.current = false;
+        }
       }
     },
-    [session, followedNames]
+    [showToast]
   );
 
-  const loadHotTopics = useCallback(async (isRefresh = false) => {
-    if (!isRefresh) setLoading(true);
-    setErrorMsg(null);
-    try {
-      const list = await tiebaApi.fetchHotTopics();
-      setHotTopics(list);
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : '加载贴吧热议失败');
-    } finally {
-      setLoading(false);
-    }
-  }, []);
+  const loadHotTopics = useCallback(
+    async (isRefresh = false): Promise<boolean> => {
+      const reqId = ++hotReqIdRef.current;
+      if (isRefresh) setHotRefreshing(true);
+      else {
+        setHotRefreshing(false);
+        setHotLoading(true);
+      }
+      setHotError(null);
+      try {
+        const list = await tiebaApi.fetchHotTopics();
+        if (!mountedRef.current || reqId !== hotReqIdRef.current) return false;
 
+        const deduped: TiebaHotTopic[] = [];
+        const seen = new Set<string>();
+        for (const item of list) {
+          const k = (item.topicId || item.topicName || '').trim();
+          if (k && !seen.has(k)) {
+            seen.add(k);
+            deduped.push(item);
+          }
+        }
+        hotTopicsRef.current = deduped;
+        setHotTopics(deduped);
+        return true;
+      } catch (err) {
+        if (!mountedRef.current || reqId !== hotReqIdRef.current) return false;
+        const msg = err instanceof Error ? err.message : '加载贴吧热议失败';
+        setHotError(msg);
+        if (isRefresh && hotTopicsRef.current.length > 0) {
+          showToast(`刷新失败：${msg}`);
+        }
+        return false;
+      } finally {
+        if (mountedRef.current && reqId === hotReqIdRef.current) {
+          setHotLoading(false);
+          setHotRefreshing(false);
+        }
+      }
+    },
+    [showToast]
+  );
+
+  // Cold-start & account-switch load ONLY — followedBars updates NEVER wipe user's current page N
   useEffect(() => {
-    loadRecommend(1, false);
-  }, [loadRecommend]);
+    if (!isHydrated) return;
+    hasMoreRef.current = true;
+    setHasMore(true);
+    loadRecommend(1, false, false);
+  }, [isHydrated, sessionKey, loadRecommend]);
 
   const activeTabRef = useRef(activeTab);
   activeTabRef.current = activeTab;
@@ -184,19 +319,14 @@ export default function RecommendFeedScreen() {
       hotListRef.current?.scrollToOffset({ offset: 0, animated: true });
     }
     doubleTapRefreshRef.current.resetScroll();
-    setRefreshing(true);
     const task = isRec
       ? doubleTapRefreshRef.current.loadRecommend(1, false, true)
       : doubleTapRefreshRef.current.loadHotTopics(true);
-    task
-      .then(() => {
-        if (!cancelled) {
-          doubleTapRefreshRef.current.showToast(isRec ? '已刷新纯净推荐' : '已刷新贴吧热议');
-        }
-      })
-      .finally(() => {
-        if (!cancelled) setRefreshing(false);
-      });
+    task.then((ok) => {
+      if (!cancelled && mountedRef.current && ok) {
+        doubleTapRefreshRef.current.showToast(isRec ? '已刷新纯净推荐' : '已刷新贴吧热议');
+      }
+    });
     return () => {
       cancelled = true;
     };
@@ -211,17 +341,12 @@ export default function RecommendFeedScreen() {
         hotListRef.current?.scrollToOffset({ offset: 0, animated: true });
       }
       resetScroll();
-      setRefreshing(true);
       const task = isRec ? loadRecommend(1, false, true) : loadHotTopics(true);
-      task
-        .then(() => {
-          if (showFeedback) {
-            showToast(isRec ? '已刷新纯净推荐' : '已刷新贴吧热议');
-          }
-        })
-        .finally(() => {
-          setRefreshing(false);
-        });
+      task.then((ok) => {
+        if (showFeedback && mountedRef.current && ok) {
+          showToast(isRec ? '已刷新纯净推荐' : '已刷新贴吧热议');
+        }
+      });
     },
     [loadHotTopics, loadRecommend, resetScroll, showToast]
   );
@@ -229,8 +354,9 @@ export default function RecommendFeedScreen() {
   const handleSwitchTab = useCallback(
     (nextTab: FeedTab, nextIdx: number, explicitDir?: 1 | -1) => {
       const isDirectTap = explicitDir === undefined;
+      const currentRefreshing = nextTab === 'recommend' ? recRefreshing : hotRefreshing;
       if (nextTab === activeTab) {
-        if (isDirectTap && !refreshing) {
+        if (isDirectTap && !currentRefreshing) {
           triggerTabRefresh(nextTab, true);
         }
         return;
@@ -239,28 +365,27 @@ export default function RecommendFeedScreen() {
       setActiveTab(nextTab);
       animateSwitch();
       if (isDirectTap) {
-        if (nextTab === 'hot' && hotTopics.length === 0) {
+        if (nextTab === 'hot' && hotTopicsRef.current.length === 0) {
           loadHotTopics(false);
-        } else if (nextTab === 'recommend' && threads.length === 0) {
-          loadRecommend(1, false);
+        } else if (nextTab === 'recommend' && threadsRef.current.length === 0) {
+          loadRecommend(1, false, false);
         } else {
           triggerTabRefresh(nextTab, true);
         }
-      } else if (nextTab === 'hot' && hotTopics.length === 0) {
+      } else if (nextTab === 'hot' && hotTopicsRef.current.length === 0) {
         loadHotTopics(false);
-      } else if (nextTab === 'recommend' && threads.length === 0) {
-        loadRecommend(1, false);
+      } else if (nextTab === 'recommend' && threadsRef.current.length === 0) {
+        loadRecommend(1, false, false);
       }
     },
     [
       activeTab,
       activeIdx,
       animateSwitch,
-      hotTopics.length,
-      threads.length,
       loadHotTopics,
       loadRecommend,
-      refreshing,
+      recRefreshing,
+      hotRefreshing,
       triggerTabRefresh,
     ]
   );
@@ -327,19 +452,39 @@ export default function RecommendFeedScreen() {
 
   const swipeGesture = usePanGesture(swipePanConfig);
 
+  const dislikedTidSet = useMemo(() => new Set(dislikedTids), [dislikedTids]);
+  const blockedBarSet = useMemo(
+    () => new Set(blockedBars.map((b) => b.trim().toLowerCase()).filter(Boolean)),
+    [blockedBars]
+  );
+  const blockedAuthorSet = useMemo(() => new Set(blockedAuthors), [blockedAuthors]);
+
   const visibleThreads = useMemo(
     () =>
       threads.filter(
         (t) =>
-          !dislikedTids.includes(t.tid) &&
-          !(t.forumName && blockedBars.includes(t.forumName)) &&
-          !(t.authorName && blockedAuthors.includes(t.authorName)) &&
+          !dislikedTidSet.has(t.tid) &&
+          !(t.forumName && blockedBarSet.has(t.forumName.trim().toLowerCase())) &&
+          !(t.authorName && blockedAuthorSet.has(t.authorName)) &&
           !matchesBlockedKeyword(t.title, blockedKeywords) &&
           !matchesBlockedKeyword(t.abstractText || '', blockedKeywords) &&
           !matchesBlockedKeyword(t.forumName || '', blockedKeywords)
       ),
-    [threads, blockedKeywords, blockedBars, blockedAuthors, dislikedTids]
+    [threads, blockedKeywords, blockedBarSet, blockedAuthorSet, dislikedTidSet]
   );
+
+  const visibleHotTopics = useMemo(
+    () =>
+      hotTopics.filter(
+        (item) =>
+          !matchesBlockedKeyword(item.topicName || '', blockedKeywords) &&
+          !matchesBlockedKeyword(item.topicDesc || '', blockedKeywords)
+      ),
+    [hotTopics, blockedKeywords]
+  );
+
+  const listBottomPadding = 96 + insets.bottom;
+  const toastBottomOffset = 84 + Math.max(10, insets.bottom + 6);
 
   return (
     <View style={styles.container}>
@@ -359,11 +504,21 @@ export default function RecommendFeedScreen() {
             <View style={[styles.brandBadge, { backgroundColor: palette.accentSoft }]}>
               <Ionicons name="snow" size={16} color={palette.accent} />
             </View>
-            <View>
-              <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.brandTitle, { color: palette.text }]}>
+            <View style={styles.brandTextCol}>
+              <Text
+                {...ANDROID_SAFE_TEXT_PROPS}
+                numberOfLines={1}
+                ellipsizeMode="tail"
+                style={[styles.brandTitle, { color: palette.text }]}
+              >
                 百度贴吧纯净版
               </Text>
-              <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.brandSub, { color: palette.textMuted }]}>
+              <Text
+                {...ANDROID_SAFE_TEXT_PROPS}
+                numberOfLines={1}
+                ellipsizeMode="tail"
+                style={[styles.brandSub, { color: palette.textMuted }]}
+              >
                 纯图文零广告 · 自动过滤短视频
               </Text>
             </View>
@@ -460,7 +615,9 @@ export default function RecommendFeedScreen() {
             },
           ]}
         >
-          {loading && (activeTab === 'recommend' ? threads.length === 0 : hotTopics.length === 0) ? (
+          {(activeTab === 'recommend'
+            ? recLoading && threads.length === 0
+            : hotLoading && hotTopics.length === 0) ? (
             <View style={styles.center}>
               <View style={[styles.emptyCard, { backgroundColor: palette.card, borderColor: palette.glassBorder }]}>
                 <ActivityIndicator size="large" color={palette.accent} />
@@ -473,18 +630,19 @@ export default function RecommendFeedScreen() {
             <GHFlatList
               ref={recommendListRef}
               data={visibleThreads}
-              keyExtractor={(item, idx) => `${item.tid}_${idx}`}
-              contentContainerStyle={visibleThreads.length === 0 ? styles.emptyList : styles.listContent}
+              keyExtractor={(item) => item.tid}
+              contentContainerStyle={[
+                visibleThreads.length === 0 ? styles.emptyList : styles.listContent,
+                { paddingBottom: listBottomPadding },
+              ]}
               overScrollMode="always"
               onScroll={handleTabBarScroll}
               scrollEventThrottle={16}
               refreshControl={
                 <GHRefreshControl
-                  refreshing={refreshing}
-                  onRefresh={async () => {
-                    setRefreshing(true);
-                    await loadRecommend(1, false, true);
-                    setRefreshing(false);
+                  refreshing={recRefreshing}
+                  onRefresh={() => {
+                    loadRecommend(1, false, true);
                   }}
                   colors={[palette.accent]}
                   progressBackgroundColor={palette.surface}
@@ -509,7 +667,7 @@ export default function RecommendFeedScreen() {
               )}
               onEndReachedThreshold={0.4}
               onEndReached={() => {
-                if (!loadingMore && !loading && visibleThreads.length > 0) {
+                if (hasMore && !loadingMore && !recLoading && !recRefreshing && visibleThreads.length > 0) {
                   loadRecommend(page + 1, true);
                 }
               }}
@@ -518,7 +676,7 @@ export default function RecommendFeedScreen() {
                   <View style={[styles.emptyCard, { backgroundColor: palette.card, borderColor: palette.glassBorder }]}>
                     <Ionicons name="sparkles-outline" size={34} color={palette.accent} />
                     <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.hintText, { color: palette.text }]}>
-                      {errorMsg || '暂时没有可展示的纯净图文帖子'}
+                      {recError || '暂时没有可展示的纯净图文帖子'}
                     </Text>
                     <Pressable
                       onPress={() => loadRecommend(1, false)}
@@ -535,42 +693,72 @@ export default function RecommendFeedScreen() {
                     <ActivityIndicator size="small" color={palette.accent} />
                     <Text style={{ color: palette.textSecondary, fontSize: 12.5 }}>加载更多推荐…</Text>
                   </View>
-                ) : visibleThreads.length > 0 ? (
+                ) : visibleThreads.length > 0 && hasMore ? (
                   <Pressable
-                    onPress={() => loadRecommend(page + 1, true)}
+                    disabled={recLoading || loadingMore || recRefreshing}
+                    onPress={() => {
+                      if (!recLoading && !loadingMore && !recRefreshing && hasMore) {
+                        loadRecommend(page + 1, true);
+                      }
+                    }}
                     style={[
                       styles.loadMoreBtn,
-                      { backgroundColor: palette.card, borderColor: palette.glassBorder },
+                      {
+                        backgroundColor: palette.card,
+                        borderColor: palette.glassBorder,
+                        opacity: recLoading || loadingMore || recRefreshing ? 0.6 : 1,
+                      },
                     ]}
                   >
                     <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.loadMoreText, { color: palette.accent }]}>
                       加载更多纯图文好帖
                     </Text>
                   </Pressable>
+                ) : visibleThreads.length > 0 && !hasMore ? (
+                  <View style={styles.footerLoader}>
+                    <Text style={{ color: palette.textMuted, fontSize: 12 }}>— 暂时没有更多推荐内容 —</Text>
+                  </View>
                 ) : undefined
               }
             />
           ) : (
             <GHFlatList
               ref={hotListRef}
-              data={hotTopics}
-              keyExtractor={(item, idx) => `${item.topicId}_${idx}`}
-              contentContainerStyle={hotTopics.length === 0 ? styles.emptyList : styles.listContent}
+              data={visibleHotTopics}
+              keyExtractor={(item) => item.topicId || item.topicName}
+              contentContainerStyle={[
+                visibleHotTopics.length === 0 ? styles.emptyList : styles.listContent,
+                { paddingBottom: listBottomPadding },
+              ]}
               overScrollMode="always"
               onScroll={handleTabBarScroll}
               scrollEventThrottle={16}
               refreshControl={
                 <GHRefreshControl
-                  refreshing={refreshing}
-                  onRefresh={async () => {
-                    setRefreshing(true);
-                    await loadHotTopics(true);
-                    setRefreshing(false);
+                  refreshing={hotRefreshing}
+                  onRefresh={() => {
+                    loadHotTopics(true);
                   }}
                   colors={[palette.accent]}
                   progressBackgroundColor={palette.surface}
                   tintColor={palette.accent}
                 />
+              }
+              ListEmptyComponent={
+                <View style={styles.center}>
+                  <View style={[styles.emptyCard, { backgroundColor: palette.card, borderColor: palette.glassBorder }]}>
+                    <Ionicons name="flame-outline" size={34} color={palette.accent} />
+                    <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.hintText, { color: palette.text }]}>
+                      {hotError || '暂时没有可展示的贴吧热议话题'}
+                    </Text>
+                    <Pressable
+                      onPress={() => loadHotTopics(false)}
+                      style={[styles.retryBtn, { borderColor: palette.accent }]}
+                    >
+                      <Text style={{ color: palette.accent, fontWeight: '700' }}>重新加载</Text>
+                    </Pressable>
+                  </View>
+                </View>
               }
               renderItem={({ item, index }) => (
                 <Pressable
@@ -607,7 +795,7 @@ export default function RecommendFeedScreen() {
                     <Text
                       style={[
                         styles.rankText,
-                        { color: index < 3 ? '#FFFFFF' : palette.textSecondary },
+                        { color: index < 3 ? palette.accentText : palette.textSecondary },
                       ]}
                     >
                       {index + 1}
@@ -677,12 +865,13 @@ export default function RecommendFeedScreen() {
         </View>
       ) : null}
 
-      {/* Floating Feedback Toast */}
+      {/* Floating Feedback Toast — positioned safely above Floating Dock */}
       {toastMsg ? (
-        <View pointerEvents="none" style={styles.toastWrap}>
+        <View pointerEvents="none" style={[styles.toastWrap, { bottom: toastBottomOffset }]}>
           <View
             style={[
               styles.toastPill,
+              getCardShadow(palette, 'sm'),
               { backgroundColor: palette.modalBg, borderColor: palette.glassBorder },
             ]}
           >
@@ -748,7 +937,9 @@ export default function RecommendFeedScreen() {
                     <Ionicons name="thumbs-down-outline" size={15} color={palette.textSecondary} />
                     <Text
                       {...ANDROID_SAFE_TEXT_PROPS}
-                      style={{ fontSize: 13, fontWeight: '700', color: palette.text }}
+                      numberOfLines={1}
+                      ellipsizeMode="tail"
+                      style={{ fontSize: 13, fontWeight: '700', color: palette.text, flexShrink: 1 }}
                     >
                       不喜欢此帖
                     </Text>
@@ -770,6 +961,7 @@ export default function RecommendFeedScreen() {
                     <Text
                       {...ANDROID_SAFE_TEXT_PROPS}
                       numberOfLines={1}
+                      ellipsizeMode="tail"
                       style={{ fontSize: 13, fontWeight: '700', color: palette.text, flexShrink: 1 }}
                     >
                       屏蔽作者
@@ -794,7 +986,8 @@ export default function RecommendFeedScreen() {
                     <Text
                       {...ANDROID_SAFE_TEXT_PROPS}
                       numberOfLines={1}
-                      style={{ fontSize: 13.5, fontWeight: '700', color: palette.danger }}
+                      ellipsizeMode="tail"
+                      style={{ fontSize: 13.5, fontWeight: '700', color: palette.danger, flexShrink: 1 }}
                     >
                       屏蔽：{dislikeTarget.forumName}吧
                     </Text>
@@ -824,9 +1017,18 @@ const styles = StyleSheet.create({
     gap: 10,
   },
   brandRow: {
+    flex: 1,
+    minWidth: 0,
+    maxWidth: '100%',
+    flexShrink: 1,
     flexDirection: 'row',
     alignItems: 'center',
     gap: 9,
+  },
+  brandTextCol: {
+    flex: 1,
+    minWidth: 0,
+    flexShrink: 1,
   },
   brandBadge: {
     width: 34,
@@ -834,6 +1036,7 @@ const styles = StyleSheet.create({
     borderRadius: 12,
     alignItems: 'center',
     justifyContent: 'center',
+    flexShrink: 0,
   },
   brandTitle: {
     fontSize: 16.5,
@@ -843,6 +1046,7 @@ const styles = StyleSheet.create({
     fontSize: 11,
   },
   quickSearchBtn: {
+    flexShrink: 0,
     flexDirection: 'row',
     alignItems: 'center',
     gap: 4,
@@ -1050,6 +1254,7 @@ const styles = StyleSheet.create({
   },
   dislikeHalfBtn: {
     flex: 1,
+    maxWidth: '100%',
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
@@ -1060,6 +1265,7 @@ const styles = StyleSheet.create({
     borderWidth: 1,
   },
   dislikeWideBtn: {
+    maxWidth: '100%',
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',

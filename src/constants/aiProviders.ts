@@ -26,6 +26,7 @@ export interface AiBillingRoute {
   protocol: AiProtocol;
   hint: string;
   keyLabel?: string;
+  models?: string[];
 }
 
 export interface AiProviderDefinition {
@@ -50,6 +51,7 @@ export interface AiSavedProfile {
   name: string;
   providerId: AiProviderId;
   routeId?: string;
+  slotKey?: string;
   model: string;
   customUrl?: string;
   builtIn?: boolean;
@@ -77,14 +79,14 @@ export const AI_PROVIDERS: AiProviderDefinition[] = [
     name: '自定义（兼容 OpenAI · 端口/网址）',
     shortName: '自定义API',
     protocol: 'openai',
-    defaultBaseUrl: 'http://192.168.1.20:11434/v1',
+    defaultBaseUrl: '',
     keyLabel: '自定义 API 密钥（本地可留空）',
     keyOptional: true,
     editableUrlByDefault: true,
     supportsVision: true,
     models: ['gpt-4o-mini', 'qwen2.5:14b', 'deepseek-r1:8b', 'llama-3.3-70b'],
     modelPlaceholder: '输入任意模型 ID，或点右侧「选择 / 拉取」',
-    modelHint: '支持任意 OpenAI 兼容地址或局域网端口（如 http://IP:端口/v1），末尾带不带 /v1 均自动兼容。',
+    modelHint: '支持任意兼容 OpenAI 的公网 HTTPS 接口或本机回环 http://127.0.0.1:端口/v1（局域网服务请用 adb reverse 端口转发或 https:// 反向代理，避免明文局域网 IP 被 Android 拦截），末尾带不带 /v1 均自动兼容。',
   },
   {
     id: 'volcengine',
@@ -113,6 +115,7 @@ export const AI_PROVIDERS: AiProviderDefinition[] = [
         protocol: 'openai',
         hint: '走订阅套餐额度（api/plan/v3）；已购套餐请勿填普通 v3，否则会产生额外按量费用。',
         keyLabel: '火山方舟套餐 API 密钥',
+        models: ['doubao-1-5-pro-32k', 'doubao-1-5-lite-32k', 'doubao-1-5-vision-pro-32k'],
       },
       {
         id: 'coding',
@@ -124,6 +127,7 @@ export const AI_PROVIDERS: AiProviderDefinition[] = [
         protocol: 'openai',
         hint: 'Coding Plan 编程套餐专用端点，请搭配套餐内支持的模型与专属 Key 使用。',
         keyLabel: '火山方舟 Coding Plan 密钥',
+        models: ['doubao-1-5-pro-32k', 'doubao-1-5-lite-32k'],
       },
       {
         id: 'payg',
@@ -135,6 +139,7 @@ export const AI_PROVIDERS: AiProviderDefinition[] = [
         protocol: 'openai',
         hint: '当前为标准按量付费端点（api/v3），直接扣除账户余额；已买订阅请切回 plan/v3。',
         keyLabel: '火山方舟按量 API 密钥',
+        models: ['doubao-1-5-pro-32k', 'doubao-1-5-lite-32k', 'doubao-1-5-vision-pro-32k'],
       },
     ],
   },
@@ -189,6 +194,7 @@ export const AI_PROVIDERS: AiProviderDefinition[] = [
         protocol: 'openai',
         hint: '走 GLM Coding Plan 专属端点，避免误刷普通余额；与标准 API Key 隔离不互通。',
         keyLabel: '智谱 Coding 套餐密钥',
+        models: ['glm-4.5', 'glm-4-plus', 'glm-4-flash', 'glm-4v-flash'],
       },
       {
         id: 'payg',
@@ -200,6 +206,7 @@ export const AI_PROVIDERS: AiProviderDefinition[] = [
         protocol: 'openai',
         hint: '智谱标准开放平台按量/资源包端点（api/paas/v4）。',
         keyLabel: '智谱标准 API 密钥',
+        models: ['glm-4-flash', 'glm-4-plus', 'glm-4.5', 'glm-4v-flash'],
       },
     ],
   },
@@ -224,6 +231,7 @@ export const AI_PROVIDERS: AiProviderDefinition[] = [
         protocol: 'openai',
         hint: '百炼标准按量/资源包端点，使用常规百炼 API Key。',
         keyLabel: '百炼标准 API 密钥',
+        models: ['qwen-plus', 'qwen-turbo', 'qwen-max', 'qwen-vl-max'],
       },
       {
         id: 'coding',
@@ -235,6 +243,7 @@ export const AI_PROVIDERS: AiProviderDefinition[] = [
         protocol: 'openai',
         hint: '与按量 Key 不互通，须配 sk-sp- 开头专属 Key；官方条款仅限交互式工具用途。',
         keyLabel: '百炼 Coding Plan 密钥 (sk-sp-)',
+        models: ['qwen3-coder-plus', 'qwen-plus', 'qwen-max'],
       },
     ],
   },
@@ -259,6 +268,7 @@ export const AI_PROVIDERS: AiProviderDefinition[] = [
         protocol: 'openai',
         hint: '开放平台标准按量计费端点（platform.moonshot.cn）。',
         keyLabel: 'Moonshot 开放平台密钥',
+        models: ['kimi-k2', 'moonshot-v1-32k', 'k3.1-pro'],
       },
       {
         id: 'kimi_code',
@@ -270,6 +280,7 @@ export const AI_PROVIDERS: AiProviderDefinition[] = [
         protocol: 'anthropic',
         hint: '走 api.kimi.com/coding/（自动切换 Claude 协议）；需 Kimi Code 专属 Key，仅建议交互用途。',
         keyLabel: 'Kimi Code 专属密钥',
+        models: ['kimi-for-coding', 'kimi-k2'],
       },
     ],
   },
@@ -294,6 +305,7 @@ export const AI_PROVIDERS: AiProviderDefinition[] = [
         protocol: 'openai',
         hint: '国内账号及 Token Plan 请用 minimaxi.com（带 i），否则鉴权会报错 401。',
         keyLabel: 'MiniMax 国内版密钥',
+        models: ['MiniMax-M4', 'MiniMax-Text-01', 'abab6.5s-chat'],
       },
       {
         id: 'intl',
@@ -305,6 +317,7 @@ export const AI_PROVIDERS: AiProviderDefinition[] = [
         protocol: 'openai',
         hint: '海外站 minimax.io 账号与 Key 专用，与国内版账号不互通。',
         keyLabel: 'MiniMax 国际版密钥',
+        models: ['MiniMax-M4', 'MiniMax-Text-01', 'abab6.5s-chat'],
       },
     ],
   },
@@ -357,7 +370,7 @@ export const AI_PROVIDERS: AiProviderDefinition[] = [
     editableUrlByDefault: true,
     supportsVision: true,
     models: ['qwen2.5:7b', 'gemma3:12b', 'deepseek-r1:8b'],
-    modelHint: '手机连电脑局域网 Ollama 时，请把 127.0.0.1 改为电脑局域网 IP（如 http://192.168.x.x:11434/v1）。',
+    modelHint: '支持本机回环 http://127.0.0.1:11434/v1 或 https:// 反向代理（手机连电脑 Ollama 请使用 adb reverse tcp:11434 tcp:11434 转发后访问 http://127.0.0.1:11434/v1，或配置 https:// 反向代理，避免明文局域网 IP 被 Android 拦截）。',
   },
 ];
 
@@ -403,8 +416,84 @@ export function getActiveRoute(
   return provider.routes.find((r) => r.id === targetId) || provider.routes[0];
 }
 
-export function makeSlotKey(providerId: AiProviderId, routeId?: string | null): string {
-  return routeId ? `${providerId}::${routeId}` : providerId;
+export function getRouteModels(
+  provider: AiProviderDefinition,
+  route?: AiBillingRoute | null
+): string[] {
+  if (route?.models && route.models.length > 0) {
+    return route.models;
+  }
+  return provider.models;
+}
+
+export function makeSlotKey(
+  providerId: AiProviderId,
+  routeId?: string | null,
+  profileId?: string | null
+): string {
+  const base = routeId ? `${providerId}::${routeId}` : providerId;
+  const cleanProfile = typeof profileId === 'string' ? profileId.trim() : '';
+  return cleanProfile ? `${base}::profile::${cleanProfile}` : base;
+}
+
+export function getProfileSlotKey(
+  profile: Pick<AiSavedProfile, 'id' | 'providerId' | 'routeId' | 'slotKey'>
+): string {
+  if (typeof profile.slotKey === 'string' && profile.slotKey.trim()) {
+    return profile.slotKey.trim();
+  }
+  return makeSlotKey(profile.providerId, profile.routeId, profile.id);
+}
+
+export function isModelVisionCapable(providerId: AiProviderId, model: string): boolean {
+  const m = (model || '').trim().toLowerCase();
+  if (!m) return false;
+
+  // DeepSeek official API models are text-only
+  if (providerId === 'deepseek') return false;
+
+  // Explicitly non-vision model families across all vendors
+  if (
+    /embedding|rerank|whisper|tts|moderation|aqa/.test(m) ||
+    /(?:^|[-_/:])o[13]-mini(?:$|[-_/:])|(?:^|[-_/:])o1-preview(?:$|[-_/:])/.test(m) ||
+    /gpt-3\.5|text-davinci|qwq|qwen\d*(?:\.\d+)?-coder|codellama|starcoder/.test(m)
+  ) {
+    return false;
+  }
+
+  // DeepSeek text models on third-party aggregators (SiliconFlow / OpenRouter / Ollama / Custom)
+  if (/deepseek/.test(m) && !/(?:^|[-_/:.])vl(?:$|[-_/:.\d])|vision|janus/.test(m)) {
+    return false;
+  }
+
+  // Explicit multimodal / vision model naming conventions
+  if (
+    /(?:^|[-_/:.])vl(?:$|[-_/:.\d])/.test(m) ||
+    /glm-?\d+(?:\.\d+)?v(?:$|[-_/:.])/.test(m) ||
+    /internvl|cogvlm|minicpm-v|vision|multimodal|llava|bakllava|moondream|pixtral|qvq|omni|ui-tars|janus/.test(
+      m
+    ) ||
+    /gemini/.test(m) ||
+    /claude-(?:3|4|sonnet-4|opus-4|haiku-4)/.test(m) ||
+    /gpt-4o|gpt-4\.1|gpt-4\.5|gpt-4-turbo|gpt-5|chatgpt-4o/.test(m) ||
+    /(?:^|\/)(?:o1|o3|o4)(?:$|-(?:pro|mini|\d{4}))/.test(m) ||
+    /gemma-?3(?![-:]1b(?:$|[-_:]))/.test(m) ||
+    /llama-?4/.test(m) ||
+    /doubao-seed-(?:1[-.]6|2)/.test(m)
+  ) {
+    return true;
+  }
+
+  // Provider-level defaults for natively multimodal model lines
+  if (providerId === 'google_ai_studio') {
+    return true;
+  }
+  if (providerId === 'claude') {
+    return !/claude-(?:2|instant)/.test(m);
+  }
+
+  // Conservative default: avoid sending images to unknown / pure-text models (prevents HTTP 400)
+  return false;
 }
 
 export function getProtocolLabel(protocol: AiProtocol): string {

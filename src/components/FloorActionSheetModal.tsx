@@ -1,5 +1,5 @@
 import { Ionicons } from '@expo/vector-icons';
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Modal,
@@ -60,19 +60,57 @@ export function FloorActionSheetModal({
   const insets = useSafeAreaInsets();
   const { palette } = useApp();
   const [busyKey, setBusyKey] = useState<string | null>(null);
+  const busyRef = useRef(false);
+  const targetGenRef = useRef(0);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    targetGenRef.current += 1;
+    busyRef.current = false;
+    setBusyKey(null);
+  }, [target?.kind, target?.pid, target?.spid, target?.imageUrl]);
 
   if (!target) return null;
 
   const hasImage = Boolean(target.imageUrl);
   const hasText = Boolean(target.text.trim());
 
-  const runAction = async (key: string, fn: () => void | Promise<void>) => {
-    if (busyKey) return;
+  const handleRequestClose = () => {
+    if (busyRef.current || busyKey !== null) return;
+    onClose();
+  };
+
+  const runAction = async (
+    key: string,
+    fn: () => void | Promise<void>,
+    closeAfter = false
+  ) => {
+    if (busyRef.current) return;
+    const gen = targetGenRef.current;
+    busyRef.current = true;
     setBusyKey(key);
     try {
       await fn();
+      if (closeAfter && mountedRef.current && targetGenRef.current === gen) {
+        busyRef.current = false;
+        setBusyKey(null);
+        onClose();
+        return;
+      }
+    } catch {
+      // Action callbacks surface user-facing feedback; guard against unhandled rejection
     } finally {
-      setBusyKey(null);
+      if (mountedRef.current && targetGenRef.current === gen) {
+        busyRef.current = false;
+        setBusyKey(null);
+      }
     }
   };
 
@@ -91,26 +129,33 @@ export function FloorActionSheetModal({
           icon: 'happy-outline',
           color: '#EF4444',
           onPress: () =>
-            runAction('sticker', async () => {
-              await onAddSticker(target.imageUrl!);
-              onClose();
-            }),
+            runAction(
+              'sticker',
+              async () => {
+                await onAddSticker(target.imageUrl!);
+              },
+              true
+            ),
         },
         {
           key: 'save_img',
           label: '保存到相册',
           icon: 'download-outline',
           onPress: () =>
-            runAction('save_img', async () => {
-              await onSaveImage(target.imageUrl!);
-              onClose();
-            }),
+            runAction(
+              'save_img',
+              async () => {
+                await onSaveImage(target.imageUrl!);
+              },
+              true
+            ),
         },
         {
           key: 'reply',
           label: '回复',
           icon: 'chatbubble-ellipses-outline',
           onPress: () => {
+            if (busyRef.current) return;
             onClose();
             onReply(target);
           },
@@ -120,6 +165,7 @@ export function FloorActionSheetModal({
           label: '分享',
           icon: 'share-outline',
           onPress: () => {
+            if (busyRef.current) return;
             onClose();
             onShare(target);
           },
@@ -131,16 +177,20 @@ export function FloorActionSheetModal({
           label: '复制',
           icon: 'copy-outline',
           onPress: () =>
-            runAction('copy', async () => {
-              await onCopyText(target.text.trim());
-              onClose();
-            }),
+            runAction(
+              'copy',
+              async () => {
+                await onCopyText(target.text.trim());
+              },
+              true
+            ),
         },
         {
           key: 'reply',
           label: '回复',
           icon: 'chatbubble-ellipses-outline',
           onPress: () => {
+            if (busyRef.current) return;
             onClose();
             onReply(target);
           },
@@ -150,6 +200,7 @@ export function FloorActionSheetModal({
           label: '分享',
           icon: 'share-outline',
           onPress: () => {
+            if (busyRef.current) return;
             onClose();
             onShare(target);
           },
@@ -160,10 +211,13 @@ export function FloorActionSheetModal({
           icon: target.isSaved ? 'star' : 'star-outline',
           color: target.isSaved ? palette.gold : undefined,
           onPress: () =>
-            runAction('fav', async () => {
-              await onToggleSave();
-              onClose();
-            }),
+            runAction(
+              'fav',
+              async () => {
+                await onToggleSave();
+              },
+              true
+            ),
         },
       ];
 
@@ -175,6 +229,7 @@ export function FloorActionSheetModal({
           icon: 'sparkles-outline',
           color: palette.accent,
           onPress: () => {
+            if (busyRef.current) return;
             onClose();
             onAskAi(target);
           },
@@ -185,22 +240,43 @@ export function FloorActionSheetModal({
   const row2: ActionItem[] = hasImage
     ? [
         ...askAiAction,
+        ...(hasText
+          ? [
+              {
+                key: 'copy',
+                label: '复制文字',
+                icon: 'copy-outline' as const,
+                onPress: () =>
+                  runAction(
+                    'copy',
+                    async () => {
+                      await onCopyText(target.text.trim());
+                    },
+                    true
+                  ),
+              },
+            ]
+          : []),
         {
           key: 'fav',
           label: target.isSaved ? '已收藏' : '收藏',
           icon: target.isSaved ? 'star' : 'star-outline',
           color: target.isSaved ? palette.gold : undefined,
           onPress: () =>
-            runAction('fav', async () => {
-              await onToggleSave();
-              onClose();
-            }),
+            runAction(
+              'fav',
+              async () => {
+                await onToggleSave();
+              },
+              true
+            ),
         },
         {
           key: 'report',
           label: '举报',
           icon: 'alert-circle-outline',
           onPress: () => {
+            if (busyRef.current) return;
             onClose();
             onReport(target);
           },
@@ -211,24 +287,11 @@ export function FloorActionSheetModal({
           icon: 'ban-outline',
           color: palette.danger,
           onPress: () => {
+            if (busyRef.current) return;
             onClose();
             onBlockAuthor(target);
           },
         },
-        ...(hasText && !onAskAi
-          ? [
-              {
-                key: 'copy',
-                label: '复制文字',
-                icon: 'copy-outline' as const,
-                onPress: () =>
-                  runAction('copy', async () => {
-                    await onCopyText(target.text.trim());
-                    onClose();
-                  }),
-              },
-            ]
-          : []),
       ]
     : [
         ...askAiAction,
@@ -237,6 +300,7 @@ export function FloorActionSheetModal({
           label: '举报',
           icon: 'alert-circle-outline',
           onPress: () => {
+            if (busyRef.current) return;
             onClose();
             onReport(target);
           },
@@ -247,6 +311,7 @@ export function FloorActionSheetModal({
           icon: 'ban-outline',
           color: palette.danger,
           onPress: () => {
+            if (busyRef.current) return;
             onClose();
             onBlockAuthor(target);
           },
@@ -265,7 +330,7 @@ export function FloorActionSheetModal({
             onPress={act.onPress}
             style={({ pressed }) => [
               styles.actionCell,
-              { opacity: pressed ? 0.65 : 1 },
+              { opacity: pressed ? 0.65 : busyKey && !isBusy ? 0.5 : 1 },
             ]}
           >
             <View
@@ -300,9 +365,15 @@ export function FloorActionSheetModal({
   );
 
   return (
-    <Modal visible transparent animationType="fade" onRequestClose={onClose}>
+    <Modal
+      visible
+      transparent
+      animationType="fade"
+      statusBarTranslucent
+      onRequestClose={handleRequestClose}
+    >
       <View style={styles.root}>
-        <Pressable style={styles.backdrop} onPress={onClose} />
+        <Pressable style={styles.backdrop} onPress={handleRequestClose} />
         <View
           style={[
             styles.sheet,
@@ -330,12 +401,14 @@ export function FloorActionSheetModal({
           {renderRow(row2)}
 
           <Pressable
-            onPress={onClose}
+            disabled={Boolean(busyKey)}
+            onPress={handleRequestClose}
             style={({ pressed }) => [
               styles.cancelBtn,
               {
                 borderTopColor: palette.divider,
                 backgroundColor: pressed ? palette.surfaceAlt : 'transparent',
+                opacity: busyKey ? 0.45 : 1,
               },
             ]}
           >
@@ -382,9 +455,11 @@ const styles = StyleSheet.create({
   },
   actionRow: {
     flexDirection: 'row',
+    flexWrap: 'wrap',
     alignItems: 'flex-start',
     paddingHorizontal: 12,
     paddingVertical: 10,
+    rowGap: 14,
   },
   actionCell: {
     width: '25%',

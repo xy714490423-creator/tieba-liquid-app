@@ -4,12 +4,12 @@ plugins {
 }
 
 group = 'cn.tieba.liquidglass'
-version = '1.0.1'
+version = '1.3.0'
 
 android {
   namespace "cn.tieba.liquidglass.cookiebridge"
   defaultConfig {
-    versionCode 1
-    versionName '1.0.1'
+    versionCode 18
+    versionName '1.3.0'
   }
 }

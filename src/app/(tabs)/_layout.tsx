@@ -1,8 +1,8 @@
 import { Ionicons } from '@expo/vector-icons';
 import { BlurTargetView, BlurView } from 'expo-blur';
 import { Tabs } from 'expo-router';
-import React, { useEffect, useRef, useState } from 'react';
-import { Animated, Pressable, StyleSheet, Text, View } from 'react-native';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { Animated, Keyboard, Platform, Pressable, StyleSheet, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { GlacierBackdrop } from '@/components/GlacierBackdrop';
@@ -26,19 +26,31 @@ const TAB_ICONS: Record<
 
 const DOCK_ROW_PAD = 6;
 
+function buildBarPropsSignature(p: CustomTabBarProps): string {
+  const routesKey = p.state.routes
+    .map((r) => `${r.key}:${r.name}:${String(p.descriptors[r.key]?.options?.title ?? '')}`)
+    .join('|');
+  return `${p.state.index}::${p.insets.bottom}::${routesKey}`;
+}
+
 function GlacierGlassTabBar({
   state,
   descriptors,
   navigateToTab,
+  navigateRef,
   insets: tabInsets,
   blurTargetRef,
-}: CustomTabBarProps & { blurTargetRef: React.RefObject<React.ComponentRef<typeof View> | null> }) {
+}: CustomTabBarProps & {
+  navigateRef: React.MutableRefObject<CustomTabBarProps['navigateToTab'] | null>;
+  blurTargetRef: React.RefObject<React.ComponentRef<typeof View> | null>;
+}) {
   const { palette, isDark, unreadMsgCount } = useApp();
   const { tabBarVisible, tabBarAnim, setTabBarShown, triggerRecommendRefresh } = useTabBar();
   const lastRecommendTapRef = useRef(0);
   const safeInsets = useSafeAreaInsets();
   const bottomOffset = Math.max(10, Math.max(tabInsets.bottom, safeInsets.bottom) + 6);
   const [rowWidth, setRowWidth] = useState(0);
+  const [keyboardOpen, setKeyboardOpen] = useState(false);
 
   const count = Math.max(1, state.routes.length);
   const innerWidth = Math.max(0, rowWidth - DOCK_ROW_PAD * 2);
@@ -49,6 +61,20 @@ function GlacierGlassTabBar({
   const scaleAnimsRef = useRef<Animated.Value[]>(
     Array.from({ length: 6 }, (_, i) => new Animated.Value(i === state.index ? 1.08 : 1))
   );
+
+  useEffect(() => {
+    if (Platform.OS !== 'android') return;
+    const showSub = Keyboard.addListener('keyboardDidShow', () => {
+      setKeyboardOpen(true);
+    });
+    const hideSub = Keyboard.addListener('keyboardDidHide', () => {
+      setKeyboardOpen(false);
+    });
+    return () => {
+      showSub.remove();
+      hideSub.remove();
+    };
+  }, []);
 
   useEffect(() => {
     if (itemWidth <= 0) return;
@@ -81,14 +107,20 @@ function GlacierGlassTabBar({
   }, [state.index, setTabBarShown]);
 
   const badgeLabel = unreadMsgCount > 99 ? '99+' : String(unreadMsgCount);
+  const interactive = tabBarVisible && !keyboardOpen;
 
   return (
-    <Animated.View
-      pointerEvents={tabBarVisible ? 'box-none' : 'none'}
+    <View
+      pointerEvents={interactive ? 'box-none' : 'none'}
       style={[
         styles.dockFloatingWrap,
-        {
-          bottom: bottomOffset,
+        { bottom: bottomOffset },
+        keyboardOpen && styles.dockKeyboardHidden,
+      ]}
+    >
+      <Animated.View
+        pointerEvents={interactive ? 'box-none' : 'none'}
+        style={{
           opacity: tabBarAnim,
           transform: [
             {
@@ -98,156 +130,194 @@ function GlacierGlassTabBar({
               }),
             },
           ],
-        },
-      ]}
-    >
-      <View
-        style={[
-          styles.dockGlassShell,
-          getCardShadow(palette, 'glass'),
-          { borderColor: palette.isDark ? palette.glassBorder : palette.glassRim },
-        ]}
+        }}
       >
-        <BlurView
-          blurTarget={blurTargetRef}
-          blurMethod="dimezisBlurView"
-          intensity={isDark ? 52 : 64}
-          blurReductionFactor={4}
-          tint={isDark ? 'dark' : 'light'}
-          style={[styles.blurFill, { borderRadius: 30 }]}
-        />
-
         <View
-          pointerEvents="none"
           style={[
-            styles.blurTint,
-            {
-              backgroundColor: palette.dockBlurTint,
-            },
+            styles.dockGlassShell,
+            getCardShadow(palette, 'glass'),
+            { borderColor: palette.isDark ? palette.glassBorder : palette.glassRim },
           ]}
-        />
-        <View
-          pointerEvents="none"
-          style={[styles.dockSheen, { backgroundColor: palette.glassSheen }]}
-        />
-        <View
-          pointerEvents="none"
-          style={[styles.dockTopSpecular, { backgroundColor: palette.glassTopHighlight }]}
-        />
-
-        <View
-          style={styles.dockRow}
-          onLayout={(e) => {
-            const w = e.nativeEvent.layout.width;
-            if (w > 0 && Math.abs(w - rowWidth) > 1) setRowWidth(w);
-          }}
         >
-          {itemWidth > 0 ? (
-            <Animated.View
-              pointerEvents="none"
-              style={[
-                styles.slidingPill,
-                {
-                  width: itemWidth,
-                  backgroundColor: palette.dockActivePill,
-                  borderColor: palette.isDark
-                    ? 'rgba(186, 222, 255, 0.24)'
-                    : 'rgba(255, 255, 255, 0.85)',
-                  transform: [{ translateX: pillX }],
-                },
-              ]}
-            />
-          ) : null}
+          <BlurView
+            blurTarget={blurTargetRef}
+            blurMethod="dimezisBlurView"
+            intensity={isDark ? 52 : 64}
+            blurReductionFactor={4}
+            tint={isDark ? 'dark' : 'light'}
+            style={[styles.blurFill, { borderRadius: 30 }]}
+          />
 
-          {state.routes.map((route, index) => {
-            const focused = state.index === index;
-            const { options } = descriptors[route.key];
-            const meta = TAB_ICONS[route.name] || {
-              active: 'ellipse',
-              inactive: 'ellipse-outline',
-              label: options.title || route.name,
-            };
-            const scaleAnim = scaleAnimsRef.current[index] || scaleAnimsRef.current[0];
-            const showBadge = route.name === 'messages' && unreadMsgCount > 0;
+          <View
+            pointerEvents="none"
+            style={[
+              styles.blurTint,
+              {
+                backgroundColor: palette.dockBlurTint,
+              },
+            ]}
+          />
+          <View
+            pointerEvents="none"
+            style={[styles.dockSheen, { backgroundColor: palette.glassSheen }]}
+          />
+          <View
+            pointerEvents="none"
+            style={[styles.dockTopSpecular, { backgroundColor: palette.glassTopHighlight }]}
+          />
 
-            return (
-              <Pressable
-                key={route.key}
-                accessibilityRole="button"
-                accessibilityState={focused ? { selected: true } : {}}
-                onPress={() => {
-                  if (!focused) {
-                    lastRecommendTapRef.current = 0;
-                    navigateToTab(route.key);
-                  } else if (route.name === 'index') {
-                    const now = Date.now();
-                    if (now - lastRecommendTapRef.current <= 380) {
+          <View
+            style={styles.dockRow}
+            onLayout={(e) => {
+              const w = e.nativeEvent.layout.width;
+              if (w > 0 && Math.abs(w - rowWidth) > 1) setRowWidth(w);
+            }}
+          >
+            {itemWidth > 0 ? (
+              <Animated.View
+                pointerEvents="none"
+                style={[
+                  styles.slidingPill,
+                  {
+                    width: itemWidth,
+                    backgroundColor: palette.dockActivePill,
+                    borderColor: palette.glassRim,
+                    transform: [{ translateX: pillX }],
+                  },
+                ]}
+              />
+            ) : null}
+
+            {state.routes.map((route, index) => {
+              const focused = state.index === index;
+              const { options } = descriptors[route.key];
+              const meta = TAB_ICONS[route.name] || {
+                active: 'ellipse',
+                inactive: 'ellipse-outline',
+                label: options.title || route.name,
+              };
+              const scaleAnim = scaleAnimsRef.current[index] || scaleAnimsRef.current[0];
+              const showBadge = route.name === 'messages' && unreadMsgCount > 0;
+
+              return (
+                <Pressable
+                  key={route.key}
+                  accessibilityRole="button"
+                  accessibilityState={focused ? { selected: true } : {}}
+                  onPress={() => {
+                    if (!focused) {
                       lastRecommendTapRef.current = 0;
-                      triggerRecommendRefresh();
-                    } else {
-                      lastRecommendTapRef.current = now;
+                      const navFn = navigateRef.current ?? navigateToTab;
+                      navFn(route.key);
+                    } else if (route.name === 'index') {
+                      const now = Date.now();
+                      if (now - lastRecommendTapRef.current <= 380) {
+                        lastRecommendTapRef.current = 0;
+                        triggerRecommendRefresh();
+                      } else {
+                        lastRecommendTapRef.current = now;
+                      }
                     }
-                  }
-                }}
-                style={({ pressed }) => [styles.dockItem, { opacity: pressed ? 0.78 : 1 }]}
-              >
-                <Animated.View
-                  style={[styles.dockItemInner, { transform: [{ scale: scaleAnim }] }]}
+                  }}
+                  style={({ pressed }) => [styles.dockItem, { opacity: pressed ? 0.78 : 1 }]}
                 >
-                  <View style={styles.iconWrap}>
-                    <Ionicons
-                      name={focused ? meta.active : meta.inactive}
-                      size={21}
-                      color={focused ? palette.accent : palette.textSecondary}
-                    />
-                    {showBadge ? (
-                      <View style={styles.unreadBadge}>
-                        <Text style={styles.unreadBadgeText} numberOfLines={1}>
-                          {badgeLabel}
-                        </Text>
-                      </View>
-                    ) : null}
-                  </View>
-                  <Text
-                    {...ANDROID_SAFE_TEXT_PROPS}
-                    style={[
-                      styles.dockLabel,
-                      {
-                        color: focused ? palette.accent : palette.textSecondary,
-                        fontWeight: focused ? '700' : '500',
-                      },
-                    ]}
-                    numberOfLines={1}
+                  <Animated.View
+                    style={[styles.dockItemInner, { transform: [{ scale: scaleAnim }] }]}
                   >
-                    {meta.label}
-                  </Text>
-                </Animated.View>
-              </Pressable>
-            );
-          })}
+                    <View style={styles.iconWrap}>
+                      <Ionicons
+                        name={focused ? meta.active : meta.inactive}
+                        size={21}
+                        color={focused ? palette.accent : palette.textSecondary}
+                      />
+                      {showBadge ? (
+                        <View
+                          style={[
+                            styles.unreadBadge,
+                            {
+                              backgroundColor: palette.danger,
+                              borderColor: palette.surface,
+                            },
+                          ]}
+                        >
+                          <Text
+                            style={[styles.unreadBadgeText, { color: palette.accentText }]}
+                            numberOfLines={1}
+                          >
+                            {badgeLabel}
+                          </Text>
+                        </View>
+                      ) : null}
+                    </View>
+                    <Text
+                      {...ANDROID_SAFE_TEXT_PROPS}
+                      style={[
+                        styles.dockLabel,
+                        {
+                          color: focused ? palette.accent : palette.textSecondary,
+                          fontWeight: focused ? '700' : '500',
+                        },
+                      ]}
+                      numberOfLines={1}
+                    >
+                      {meta.label}
+                    </Text>
+                  </Animated.View>
+                </Pressable>
+              );
+            })}
+          </View>
         </View>
-      </View>
-    </Animated.View>
+      </Animated.View>
+    </View>
   );
 }
 
 function TabBarBridge({
   barProps,
+  navigateRef,
   onSync,
 }: {
   barProps: CustomTabBarProps;
+  navigateRef: React.MutableRefObject<CustomTabBarProps['navigateToTab'] | null>;
   onSync: (p: CustomTabBarProps) => void;
 }) {
+  navigateRef.current = barProps.navigateToTab;
+  const latestPropsRef = useRef(barProps);
+  latestPropsRef.current = barProps;
+  const lastSigRef = useRef<string>('');
+  const sig = buildBarPropsSignature(barProps);
+
   useEffect(() => {
-    onSync(barProps);
-  }, [barProps, onSync]);
+    if (lastSigRef.current === sig) return;
+    lastSigRef.current = sig;
+    onSync(latestPropsRef.current);
+  }, [sig, onSync]);
+
   return null;
 }
 
 export default function TabsLayout() {
   const { palette } = useApp();
   const blurTargetRef = useRef<React.ComponentRef<typeof View> | null>(null);
+  const navigateRef = useRef<CustomTabBarProps['navigateToTab'] | null>(null);
   const [barProps, setBarProps] = useState<CustomTabBarProps | null>(null);
+
+  const syncBarProps = useCallback((next: CustomTabBarProps) => {
+    setBarProps((prev) => {
+      if (prev && buildBarPropsSignature(prev) === buildBarPropsSignature(next)) {
+        return prev;
+      }
+      return next;
+    });
+  }, []);
+
+  const renderTabBar = useCallback(
+    (props: CustomTabBarProps) => (
+      <TabBarBridge barProps={props} navigateRef={navigateRef} onSync={syncBarProps} />
+    ),
+    [syncBarProps]
+  );
 
   return (
     <TabBarProvider>
@@ -255,7 +325,7 @@ export default function TabsLayout() {
         <BlurTargetView ref={blurTargetRef} style={{ flex: 1 }}>
           <GlacierBackdrop />
           <Tabs
-            tabBar={(props) => <TabBarBridge barProps={props} onSync={setBarProps} />}
+            tabBar={renderTabBar}
             screenOptions={{
               animation: 'none',
               sceneStyle: { backgroundColor: 'transparent' },
@@ -273,7 +343,13 @@ export default function TabsLayout() {
           </Tabs>
         </BlurTargetView>
 
-        {barProps ? <GlacierGlassTabBar {...barProps} blurTargetRef={blurTargetRef} /> : null}
+        {barProps ? (
+          <GlacierGlassTabBar
+            {...barProps}
+            navigateRef={navigateRef}
+            blurTargetRef={blurTargetRef}
+          />
+        ) : null}
       </View>
     </TabBarProvider>
   );
@@ -285,6 +361,10 @@ const styles = StyleSheet.create({
     left: 14,
     right: 14,
     zIndex: 30,
+  },
+  dockKeyboardHidden: {
+    opacity: 0,
+    transform: [{ translateY: 200 }],
   },
   dockGlassShell: {
     width: '100%',
@@ -365,14 +445,11 @@ const styles = StyleSheet.create({
     height: 17,
     paddingHorizontal: 4,
     borderRadius: 8.5,
-    backgroundColor: '#EF4444',
     borderWidth: 1.4,
-    borderColor: '#FFFFFF',
     alignItems: 'center',
     justifyContent: 'center',
   },
   unreadBadgeText: {
-    color: '#FFFFFF',
     fontSize: 9.5,
     fontWeight: '700',
     fontVariant: ['tabular-nums'],

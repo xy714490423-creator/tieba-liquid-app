@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import Module from 'node:module';
 import test from 'node:test';
 
 import {
@@ -6,12 +7,14 @@ import {
   clampAiFloorLimit,
   DEFAULT_AI_PROFILES,
   getActiveRoute,
+  getProfileSlotKey,
   getProviderById,
   makeSlotKey,
   resolveSlotModelValue,
   stripLegacyBuiltInProfiles,
 } from '../src/constants/aiProviders';
 import {
+  AiRequestError,
   buildAnthropicMessagesUrl,
   buildGoogleGenerateUrl,
   buildOpenAiChatUrl,
@@ -23,14 +26,38 @@ import {
   fetchProviderModels,
   findMentionedAuthorsInQuestion,
   formatFriendlyAiHttpError,
+  normalizeAnthropicBaseUrl,
+  normalizeChatHistory,
+  normalizeGoogleBaseUrl,
   normalizeOpenAiBaseUrl,
   parseThreadSummaryJson,
   polishReplyWithAi,
+  sanitizeAiErrorText,
   selectThreadImageCandidates,
   stripHtmlTags,
+  stripThinkingTags,
   summarizeThreadWithAi,
   testAiConnection,
 } from '../src/services/aiAssistant';
+import type * as AiStorageModule from '../src/services/aiStorage';
+
+function loadAiStorageForTest(): typeof AiStorageModule {
+  const modApi = Module as unknown as {
+    _load: (request: string, parent: unknown, isMain: boolean) => unknown;
+  };
+  const originalLoad = modApi._load;
+  modApi._load = function patchedLoad(request: string, parent: unknown, isMain: boolean) {
+    if (request === 'expo-modules-core') {
+      return { requireOptionalNativeModule: () => null };
+    }
+    return originalLoad.call(this, request, parent, isMain);
+  };
+  try {
+    return require('../src/services/aiStorage') as typeof AiStorageModule;
+  } finally {
+    modApi._load = originalLoad;
+  }
+}
 
 test('providers include Volcengine subscription-first route and multi-route vendors', () => {
   assert.ok(AI_PROVIDERS.length >= 14);
@@ -363,4 +390,484 @@ test('selectThreadImageCandidates prioritizes mentioned floors and authors up to
   assert.equal(capturedBody.max_tokens, 4096);
   const sysMsg = String((capturedBody.messages as Array<{ content: string }>)?.[0]?.content || '');
   assert.ok(sysMsg.includes('严格使用简体中文'));
+});
+
+test('v1.3.0 Google Gemini protocol serializes uppercase thinkingLevel ("LOW") and respects model thinking rules', async () => {
+  let directBody: Record<string, unknown> = {};
+  await callAiChat({
+    protocol: 'google',
+    baseUrl: 'https://generativelanguage.googleapis.com',
+    apiKey: 'AIzaTestUpperThinkingKey',
+    model: 'gemini-3.6-flash',
+    googleThinkingLevel: 'low',
+    messages: [{ role: 'user', content: 'ping' }],
+    fetchImpl: (async (_url: string | URL | Request, init?: RequestInit) => {
+      directBody = JSON.parse(String(init?.body || '{}'));
+      return new Response(
+        JSON.stringify({ candidates: [{ content: { parts: [{ text: 'pong' }] } }] }),
+        { status: 200 }
+      );
+    }) as typeof fetch,
+  });
+
+  const directGenCfg = directBody.generationConfig as {
+    thinkingConfig?: { thinkingLevel?: string; thinkingBudget?: number };
+  };
+  assert.equal(directGenCfg?.thinkingConfig?.thinkingLevel, 'LOW');
+
+  // testAiConnection on Gemini 3+/4 models must automatically send uppercase thinkingLevel: "LOW"
+  let connTestBody: Record<string, unknown> = {};
+  const connRes = await testAiConnection({
+    protocol: 'google',
+    baseUrl: 'https://generativelanguage.googleapis.com',
+    apiKey: 'AIzaTestConnKey123456',
+    model: 'gemini-4-hydrogen',
+    fetchImpl: (async (_url: string | URL | Request, init?: RequestInit) => {
+      connTestBody = JSON.parse(String(init?.body || '{}'));
+      return new Response(
+        JSON.stringify({ candidates: [{ content: { parts: [{ text: 'OK' }] } }] }),
+        { status: 200 }
+      );
+    }) as typeof fetch,
+  });
+  assert.equal(connRes.ok, true);
+  const connGenCfg = connTestBody.generationConfig as {
+    thinkingConfig?: { thinkingLevel?: string };
+  };
+  assert.equal(connGenCfg?.thinkingConfig?.thinkingLevel, 'LOW');
+
+  // Gemini 2.5 Flash uses thinkingBudget: 0; Gemini 2.5 Pro omits thinkingConfig
+  let g25FlashBody: Record<string, unknown> = {};
+  await testAiConnection({
+    protocol: 'google',
+    baseUrl: 'https://generativelanguage.googleapis.com',
+    apiKey: 'AIzaTestConnKey123456',
+    model: 'gemini-2.5-flash',
+    fetchImpl: (async (_url: string | URL | Request, init?: RequestInit) => {
+      g25FlashBody = JSON.parse(String(init?.body || '{}'));
+      return new Response(
+        JSON.stringify({ candidates: [{ content: { parts: [{ text: 'OK' }] } }] }),
+        { status: 200 }
+      );
+    }) as typeof fetch,
+  });
+  assert.equal(
+    (g25FlashBody.generationConfig as { thinkingConfig?: { thinkingBudget?: number } })
+      ?.thinkingConfig?.thinkingBudget,
+    0
+  );
+
+  let g25ProBody: Record<string, unknown> = {};
+  await testAiConnection({
+    protocol: 'google',
+    baseUrl: 'https://generativelanguage.googleapis.com',
+    apiKey: 'AIzaTestConnKey123456',
+    model: 'gemini-2.5-pro',
+    fetchImpl: (async (_url: string | URL | Request, init?: RequestInit) => {
+      g25ProBody = JSON.parse(String(init?.body || '{}'));
+      return new Response(
+        JSON.stringify({ candidates: [{ content: { parts: [{ text: 'OK' }] } }] }),
+        { status: 200 }
+      );
+    }) as typeof fetch,
+  });
+  assert.equal(
+    (g25ProBody.generationConfig as { thinkingConfig?: unknown })?.thinkingConfig,
+    undefined
+  );
+});
+
+test('v1.3.0 stripThinkingTags strips leading orphan </think>, paired <think>...</think>, and unclosed trailing traces', async () => {
+  // Leading orphan </think> (prefilled prompt template case)
+  assert.equal(
+    stripThinkingTags('内部推理步骤 1 -> 2\n</think>\n最终回复正文'),
+    '最终回复正文'
+  );
+
+  // Leading orphan </think> followed by an additional paired <think>...</think> block
+  assert.equal(
+    stripThinkingTags('前导推理</think>前半句<think>二次思考</think>后半句'),
+    '前半句后半句'
+  );
+
+  // Standard paired <think> (case-insensitive & with attributes)
+  assert.equal(
+    stripThinkingTags('<think type="cot">思考过程</think>你好<THINK>补充思考</THINK>世界'),
+    '你好世界'
+  );
+
+  // Unclosed trailing <think> cut off by token ceiling
+  assert.equal(stripThinkingTags('可见结论<think>未闭合的思维链'), '可见结论');
+
+  // Integrated into parseThreadSummaryJson
+  const summary = parseThreadSummaryJson(
+    '先梳理一下帖内各楼立场...\n</think>\n{"conclusion":"结论明确","bullets":[{"text":"1楼提出问题","floors":[1]}],"stances":[],"jargons":[]}'
+  );
+  assert.equal(summary.conclusion, '结论明确');
+  assert.equal(summary.bullets.length, 1);
+
+  // Integrated into callAiChat: reasoning-only output raises friendly AiRequestError instead of blank reply
+  await assert.rejects(
+    () =>
+      callAiChat({
+        protocol: 'openai',
+        baseUrl: 'https://api.example.com/v1',
+        apiKey: 'sk-valid-test-key-123456',
+        model: 'deepseek-reasoner',
+        messages: [{ role: 'user', content: 'hi' }],
+        fetchImpl: (async () =>
+          new Response(
+            JSON.stringify({
+              choices: [{ message: { content: '仍在思考中尚未结束...</think>   ' } }],
+            }),
+            { status: 200 }
+          )) as typeof fetch,
+      }),
+    (err: unknown) => {
+      assert.ok(err instanceof AiRequestError);
+      assert.ok(err.message.includes('思考内容已耗尽输出上限'));
+      return true;
+    }
+  );
+});
+
+test('v1.3.0 sanitizeAiErrorText redacts explicit secrets (including BDUSS/STOKEN), Bearer tokens, API keys, and URL credentials', async () => {
+  const secretKey = 'custom+key/with=special123';
+  const encodedKey = encodeURIComponent(secretKey);
+  const fakeBduss = 'BDUSS_SECRET_TOKEN_9876543210';
+  const fakeStoken = 'STOKEN_SECRET_TOKEN_11223344';
+
+  const rawLeak = [
+    `Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig`,
+    `x-api-key: my-anthropic-secret-key`,
+    `x-goog-api-key: my-google-header-key`,
+    `https://admin:superpass@relay.example.com/v1?api_key=query_secret&token=tok_abc&access_token=acc_xyz&secret=sec_999`,
+    `https://solo_token@relay.example.com/v1`,
+    `keys: sk-proj1234567890abcd AIzaSyAbCdEfGhIj123456 gsk_1234567890abcdef`,
+    `explicit raw=${secretKey} encoded=${encodedKey}`,
+  ].join(' | ');
+
+  const sanitized = sanitizeAiErrorText(rawLeak, secretKey);
+  for (const forbidden of [
+    'eyJhbGciOiJIUzI1NiJ9.payload.sig',
+    'my-anthropic-secret-key',
+    'my-google-header-key',
+    'admin:superpass',
+    'solo_token@',
+    'query_secret',
+    'tok_abc',
+    'acc_xyz',
+    'sec_999',
+    'sk-proj1234567890abcd',
+    'AIzaSyAbCdEfGhIj123456',
+    'gsk_1234567890abcdef',
+    secretKey,
+    encodedKey,
+  ]) {
+    assert.equal(sanitized.includes(forbidden), false, `leak remained: ${forbidden}`);
+  }
+  assert.ok(sanitized.includes('Bearer [REDACTED]'));
+  assert.ok(sanitized.includes('x-api-key: [REDACTED]'));
+  assert.ok(sanitized.includes('x-goog-api-key: [REDACTED]'));
+
+  // Passing explicit sensitive tokens (e.g. BDUSS / STOKEN) as secret arg redacts raw & URL-encoded forms
+  assert.equal(
+    sanitizeAiErrorText(`Cookie BDUSS=${fakeBduss}`, fakeBduss).includes(fakeBduss),
+    false
+  );
+  assert.equal(
+    sanitizeAiErrorText(`Cookie STOKEN=${fakeStoken}`, fakeStoken).includes(fakeStoken),
+    false
+  );
+
+  // End-to-end check: callAiChat HTTP error and network error messages never leak API keys
+  const apiKey = 'sk-live-secret-never-leak-9988';
+  await assert.rejects(
+    () =>
+      callAiChat({
+        protocol: 'openai',
+        baseUrl: 'https://api.example.com/v1',
+        apiKey,
+        model: 'gpt-4o-mini',
+        messages: [{ role: 'user', content: 'hello' }],
+        fetchImpl: (async () =>
+          new Response(
+            JSON.stringify({
+              error: {
+                message: `Invalid Bearer ${apiKey} at https://u:p@api.example.com/v1?key=${apiKey}`,
+              },
+            }),
+            { status: 401 }
+          )) as typeof fetch,
+      }),
+    (err: unknown) => {
+      assert.ok(err instanceof AiRequestError);
+      assert.equal(err.isAuthError, true);
+      assert.equal(err.message.includes(apiKey), false);
+      assert.equal(err.message.includes('u:p@'), false);
+      return true;
+    }
+  );
+});
+
+test('v1.3.0 AI host/URL security boundaries enforce HTTPS for public hosts while allowing local/LAN ports & blocking SSRF image hosts', async () => {
+  // 1. Public HTTP endpoints (including tricky fc*/fd*/fe* public domains & Alibaba Cloud metadata IP) MUST be rejected
+  const disallowedHttpUrls = [
+    'http://api.openai.com/v1',
+    'http://api.example.com:8080/v1',
+    'http://fc00.example.com:8080/v1',
+    'http://fe80.example.com/v1',
+    'http://localhost.evil.com:11434/v1',
+    'http://100.100.100.200/v1',
+    'http://172.32.0.1:8080/v1',
+    'http://192.169.1.2:8080/v1',
+    'ftp://localhost:11434/v1',
+    'file:///etc/passwd',
+  ];
+  for (const badBaseUrl of disallowedHttpUrls) {
+    await assert.rejects(
+      () =>
+        callAiChat({
+          protocol: 'openai',
+          baseUrl: badBaseUrl,
+          apiKey: '',
+          keyOptional: true,
+          model: 'test-model',
+          messages: [{ role: 'user', content: 'hi' }],
+          fetchImpl: (async () => {
+            throw new Error('fetch should not be called for rejected URL');
+          }) as typeof fetch,
+        }),
+      (err: unknown) => {
+        assert.ok(err instanceof AiRequestError);
+        return true;
+      },
+      `should reject disallowed AI baseUrl: ${badBaseUrl}`
+    );
+  }
+
+  // 2. Local loopback & private LAN hosts with custom ports MUST be allowed over HTTP
+  const allowedLocalUrls = [
+    'http://localhost:11434',
+    'http://127.0.0.1:11434/v1',
+    'http://[::1]:11434/v1',
+    'http://192.168.1.20:8080',
+    'http://10.0.0.8:3000/v1',
+    'http://172.16.5.2:8000',
+    'http://172.31.0.1:8000',
+    'http://100.64.0.12:11434',
+    'http://[fd12:3456:789a::1]:11434/v1',
+    'http://ollama.local:11434',
+    'http://mybox.lan:8080',
+  ];
+  for (const okBaseUrl of allowedLocalUrls) {
+    let calledUrl = '';
+    const res = await callAiChat({
+      protocol: 'openai',
+      baseUrl: okBaseUrl,
+      apiKey: '',
+      keyOptional: true,
+      model: 'qwen2.5:7b',
+      messages: [{ role: 'user', content: 'hi' }],
+      fetchImpl: (async (url: string | URL | Request) => {
+        calledUrl = String(url);
+        return new Response(JSON.stringify({ choices: [{ message: { content: 'OK' } }] }), {
+          status: 200,
+        });
+      }) as typeof fetch,
+    });
+    assert.equal(res.text, 'OK');
+    assert.ok(calledUrl.endsWith('/chat/completions'), `unexpected resolved URL: ${calledUrl}`);
+  }
+
+  // 3. URL normalizers strip pasted credentials, query strings, and fragments
+  assert.equal(
+    normalizeOpenAiBaseUrl('https://user:pass@api.example.com:8443/v1/chat/completions?key=leak#top'),
+    'https://api.example.com:8443/v1'
+  );
+  assert.equal(
+    normalizeGoogleBaseUrl('https://user:pass@generativelanguage.googleapis.com/v1beta/models?key=AIzaLeak#frag'),
+    'https://generativelanguage.googleapis.com'
+  );
+  assert.equal(
+    normalizeAnthropicBaseUrl('https://user:pass@api.anthropic.com/v1/messages?x=1#frag'),
+    'https://api.anthropic.com/v1'
+  );
+
+  // 4. Image SSRF guard (isSafePublicImageUrl) blocks loopback/private/metadata/obfuscated IPs
+  const { isSafePublicImageUrl } = loadAiStorageForTest();
+  assert.equal(isSafePublicImageUrl('https://tiebapic.baidu.com/forum/pic/item/abc.jpg'), true);
+  assert.equal(isSafePublicImageUrl('https://198.18.0.12/clash-fake-ip.jpg'), true);
+  for (const ssrfUrl of [
+    'http://127.0.0.1:8080/a.png',
+    'http://localhost:3000/a.png',
+    'http://sub.localhost/a.png',
+    'http://10.0.0.1/a.png',
+    'http://172.16.0.1/a.png',
+    'http://192.168.1.1:8080/a.png',
+    'http://169.254.169.254/latest/meta-data/',
+    'http://100.100.100.200/latest/meta-data/',
+    'http://[::1]:8080/a.png',
+    'http://[::ffff:127.0.0.1]/a.png',
+    'http://[fc00::1]/a.png',
+    'http://[fe80::1]/a.png',
+    'http://[64:ff9b::127.0.0.1]/a.png',
+    'http://[2002:7f00:1::1]/a.png',
+    'http://2130706433/a.png',
+    'http://0x7f000001/a.png',
+    'http://0177.0.0.1/a.png',
+    'http://router/a.png',
+    'https://user:pass@tiebapic.baidu.com/a.png',
+    'file:///etc/passwd',
+  ]) {
+    assert.equal(isSafePublicImageUrl(ssrfUrl), false, `SSRF image URL must be blocked: ${ssrfUrl}`);
+  }
+});
+
+test('v1.3.0 applyProfileToConfig & updateActiveSlotInConfig enforce strict per-profile slot isolation', () => {
+  const {
+    applyProfileToConfig,
+    createDefaultAiConfig,
+    getSlotForConfig,
+    resolveEffectiveAiRuntime,
+    updateActiveSlotInConfig,
+  } = loadAiStorageForTest();
+
+  let cfg = createDefaultAiConfig();
+  cfg = {
+    ...cfg,
+    activeProviderId: 'openai_custom',
+    activeProfileId: null,
+    slots: {
+      ...cfg.slots,
+      openai_custom: {
+        apiKey: 'sk-base-provider-key',
+        customUrl: 'https://base.example.com/v1',
+        model: 'base-model',
+        recentModels: ['base-model'],
+        fetchedModels: [],
+      },
+    },
+    profiles: [
+      {
+        id: 'prof_relay_a',
+        name: '中转 A',
+        providerId: 'openai_custom',
+        model: 'model-a',
+        customUrl: 'https://relay-a.example.com/v1',
+      },
+      {
+        id: 'prof_relay_b',
+        name: '中转 B',
+        providerId: 'openai_custom',
+        model: 'model-b',
+        customUrl: 'https://relay-b.example.com/v1',
+      },
+      {
+        id: 'prof_volc_plan',
+        name: '火山套餐',
+        providerId: 'volcengine',
+        routeId: 'plan',
+        model: 'doubao-1-5-pro-32k',
+      },
+      {
+        id: 'prof_volc_coding',
+        name: '火山 Coding',
+        providerId: 'volcengine',
+        routeId: 'coding',
+        model: 'doubao-1-5-lite-32k',
+      },
+    ],
+  };
+
+  // Verify deterministic dedicated slot key helper
+  assert.equal(
+    getProfileSlotKey(cfg.profiles[0]),
+    makeSlotKey('openai_custom', undefined, 'prof_relay_a')
+  );
+  assert.equal(
+    getProfileSlotKey(cfg.profiles[2]),
+    makeSlotKey('volcengine', 'plan', 'prof_volc_plan')
+  );
+
+  // 1. Activate profile A and mutate its key/model/url -> base slot & profile B stay untouched
+  cfg = applyProfileToConfig(cfg, 'prof_relay_a');
+  assert.equal(cfg.activeProfileId, 'prof_relay_a');
+  assert.equal(resolveEffectiveAiRuntime(cfg).slotKey, 'openai_custom::profile::prof_relay_a');
+
+  cfg = updateActiveSlotInConfig(cfg, {
+    apiKey: 'sk-profile-a-exclusive',
+    model: 'model-a-v2',
+    customUrl: 'https://relay-a-v2.example.com/v1',
+  });
+  assert.equal(cfg.slots.openai_custom.apiKey, 'sk-base-provider-key');
+  assert.equal(cfg.slots.openai_custom.model, 'base-model');
+  assert.equal(cfg.slots.openai_custom.customUrl, 'https://base.example.com/v1');
+
+  // 2. Activate profile B -> gets its own slot key without leaking profile A's key/model/url
+  cfg = applyProfileToConfig(cfg, 'prof_relay_b');
+  const runtimeBInitial = resolveEffectiveAiRuntime(cfg);
+  assert.equal(runtimeBInitial.slotKey, 'openai_custom::profile::prof_relay_b');
+  assert.equal(runtimeBInitial.model, 'model-b');
+  assert.equal(runtimeBInitial.baseUrl, 'https://relay-b.example.com/v1');
+  assert.notEqual(runtimeBInitial.apiKey, 'sk-profile-a-exclusive');
+
+  cfg = updateActiveSlotInConfig(cfg, {
+    apiKey: 'sk-profile-b-exclusive',
+    model: 'model-b-v2',
+  });
+
+  // 3. Switch back to profile A -> profile A's values remain completely intact
+  cfg = applyProfileToConfig(cfg, 'prof_relay_a');
+  const runtimeAAfter = resolveEffectiveAiRuntime(cfg);
+  assert.equal(runtimeAAfter.apiKey, 'sk-profile-a-exclusive');
+  assert.equal(runtimeAAfter.model, 'model-a-v2');
+  assert.equal(runtimeAAfter.baseUrl, 'https://relay-a-v2.example.com/v1');
+
+  // Profile B slot still intact
+  const slotB = getSlotForConfig(cfg, 'openai_custom', undefined, 'openai_custom::profile::prof_relay_b');
+  assert.equal(slotB.apiKey, 'sk-profile-b-exclusive');
+  assert.equal(slotB.model, 'model-b-v2');
+
+  // 4. Multi-route profiles (volcengine plan vs coding) switch selectedRoutes and keep keys isolated
+  cfg = applyProfileToConfig(cfg, 'prof_volc_plan');
+  assert.equal(cfg.selectedRoutes.volcengine, 'plan');
+  cfg = updateActiveSlotInConfig(cfg, { apiKey: 'sk-volc-plan-key' });
+
+  cfg = applyProfileToConfig(cfg, 'prof_volc_coding');
+  assert.equal(cfg.selectedRoutes.volcengine, 'coding');
+  assert.equal(resolveEffectiveAiRuntime(cfg).apiKey, '');
+  cfg = updateActiveSlotInConfig(cfg, { apiKey: 'sk-volc-coding-key' });
+
+  cfg = applyProfileToConfig(cfg, 'prof_volc_plan');
+  assert.equal(resolveEffectiveAiRuntime(cfg).apiKey, 'sk-volc-plan-key');
+  assert.equal(cfg.selectedRoutes.volcengine, 'plan');
+
+  // 5. Deselecting profile returns cleanly to base provider slot without cross-contamination
+  cfg = { ...cfg, activeProviderId: 'openai_custom', activeProfileId: null };
+  const baseRuntime = resolveEffectiveAiRuntime(cfg);
+  assert.equal(baseRuntime.slotKey, 'openai_custom');
+  assert.equal(baseRuntime.apiKey, 'sk-base-provider-key');
+  assert.equal(baseRuntime.model, 'base-model');
+});
+
+test('v1.3.0 normalizeChatHistory enforces user-first strict alternation and coalesces consecutive turns', () => {
+  const normalized = normalizeChatHistory(
+    [
+      { role: 'assistant', content: '孤立开场助手消息应被裁掉' },
+      { role: 'user', content: '第一问' },
+      { role: 'user', content: '补充追问' },
+      { role: 'assistant', content: '第一答' },
+      { role: 'user', content: '尾部孤立提问应被裁掉' },
+    ],
+    { role: 'user', content: '当前最新提问' }
+  );
+
+  assert.equal(normalized.length, 3);
+  assert.equal(normalized[0].role, 'user');
+  assert.equal(normalized[0].content, '第一问\n\n补充追问');
+  assert.equal(normalized[1].role, 'assistant');
+  assert.equal(normalized[1].content, '第一答');
+  assert.equal(normalized[2].role, 'user');
+  assert.equal(normalized[2].content, '当前最新提问');
 });

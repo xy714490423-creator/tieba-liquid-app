@@ -1,7 +1,7 @@
 import { Ionicons } from '@expo/vector-icons';
 import { Image as ExpoImage } from 'expo-image';
 import * as ImagePicker from 'expo-image-picker';
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Keyboard,
@@ -18,8 +18,10 @@ import {
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { ANDROID_SAFE_TEXT_PROPS } from '@/constants/textSafety';
+import type { TiebaPalette } from '@/constants/tiebaTheme';
 import { useApp } from '@/context/AppContext';
 import {
+  AiRequestError,
   askThreadWithAi,
   extractAllFloorRefsFromReply,
   selectThreadImageCandidates,
@@ -47,12 +49,30 @@ interface PickedLocalImage {
 }
 
 interface DisplayChatMessage extends AiChatMessage {
+  id: string;
   attachedPhotoCount?: number;
   autoVisionNote?: string;
 }
 
+interface CachedThreadImage {
+  input: AiImageInput;
+  byteLength: number;
+}
+
+interface PendingTurnSnapshot {
+  userMsgId: string;
+  rawInput: string;
+  pickedSnapshot: PickedLocalImage[];
+}
+
 const MAX_PICKED_IMAGES = 10;
+const MAX_SINGLE_PICKED_IMAGE_BYTES = 4_500_000;
 const MAX_TOTAL_IMAGE_BYTES = 16 * 1024 * 1024;
+const MAX_STORED_MESSAGES = 60;
+const MAX_AUTO_VISION_IMAGES = 12;
+const MAX_AUTO_VISION_TOTAL_BYTES = 12_000_000;
+const MAX_CACHED_THREAD_IMAGES = 24;
+const MAX_CACHED_THREAD_BYTES = 20 * 1024 * 1024;
 const USER_LOOKUP_PREFILL = '请总结本帖里以下用户的所有发言和观点（逐层标出 #楼号）： ';
 
 const FALLBACK_PROMPTS = [
@@ -63,6 +83,178 @@ const FALLBACK_PROMPTS = [
 function formatFloorBadge(floor: number): string {
   return floor <= 1 ? '主楼' : `#${floor}`;
 }
+
+function trimMessageHistory(list: DisplayChatMessage[]): DisplayChatMessage[] {
+  if (list.length <= MAX_STORED_MESSAGES) return list;
+  const sliced = list.slice(-MAX_STORED_MESSAGES);
+  while (sliced.length > 1 && sliced[0].role === 'assistant') {
+    sliced.shift();
+  }
+  return sliced;
+}
+
+type InlineToken =
+  | { kind: 'text'; text: string; bold: boolean }
+  | { kind: 'floor'; text: string; floor: number; bold: boolean };
+
+function parseAssistantContentTokens(content: string): InlineToken[] {
+  const tokens: InlineToken[] = [];
+  const boldSegments = content.split(/(\*\*[^*\n]+?\*\*)/g);
+  for (const seg of boldSegments) {
+    if (!seg) continue;
+    const isBold = seg.startsWith('**') && seg.endsWith('**') && seg.length > 4;
+    const body = isBold ? seg.slice(2, -2) : seg;
+    const parts = body.split(/((?:#\d{1,5}\b)|(?:第?\s*\d{1,5}\s*楼))/g);
+    for (const part of parts) {
+      if (!part) continue;
+      const m = part.match(/^#(\d{1,5})$|^第?\s*(\d{1,5})\s*楼$/);
+      if (m) {
+        const num = Number(m[1] || m[2]);
+        if (Number.isFinite(num)) {
+          tokens.push({ kind: 'floor', text: part, floor: num, bold: isBold });
+          continue;
+        }
+      }
+      tokens.push({ kind: 'text', text: part, bold: isBold });
+    }
+  }
+  return tokens;
+}
+
+const ChatMessageItem = React.memo(function ChatMessageItem({
+  msg,
+  isCopied,
+  canJumpFloor,
+  onJumpFloor,
+  onCopy,
+  palette,
+}: {
+  msg: DisplayChatMessage;
+  isCopied: boolean;
+  canJumpFloor: boolean;
+  onJumpFloor: (floor: number) => void;
+  onCopy: (text: string, msgId: string) => void;
+  palette: TiebaPalette;
+}) {
+  const isUser = msg.role === 'user';
+
+  const parsed = useMemo(() => {
+    if (isUser) {
+      return { tokens: [] as InlineToken[], floorRefs: [] as number[] };
+    }
+    return {
+      tokens: parseAssistantContentTokens(msg.content),
+      floorRefs: extractAllFloorRefsFromReply(msg.content),
+    };
+  }, [isUser, msg.content]);
+
+  return (
+    <View style={[styles.msgRow, isUser ? styles.msgRowUser : styles.msgRowBot]}>
+      <View
+        style={[
+          styles.bubble,
+          isUser
+            ? { backgroundColor: palette.accent }
+            : {
+                backgroundColor: palette.surfaceAlt,
+                borderColor: palette.glassBorder,
+                borderWidth: 1,
+              },
+        ]}
+      >
+        {isUser ? (
+          <>
+            {msg.attachedPhotoCount ? (
+              <View style={styles.userPhotoTag}>
+                <Ionicons name="images-outline" size={12} color={palette.accentText} />
+                <Text style={[styles.userPhotoTagText, { color: palette.accentText }]}>
+                  已附带 {msg.attachedPhotoCount} 张相册图片
+                </Text>
+              </View>
+            ) : msg.autoVisionNote ? (
+              <View style={styles.userPhotoTag}>
+                <Ionicons name="eye-outline" size={12} color={palette.accentText} />
+                <Text style={[styles.userPhotoTagText, { color: palette.accentText }]}>
+                  {msg.autoVisionNote}
+                </Text>
+              </View>
+            ) : null}
+            <Text
+              {...ANDROID_SAFE_TEXT_PROPS}
+              selectable
+              style={[styles.bubbleText, { color: palette.accentText }]}
+            >
+              {msg.content}
+            </Text>
+          </>
+        ) : (
+          <>
+            <Text
+              {...ANDROID_SAFE_TEXT_PROPS}
+              selectable
+              style={[styles.bubbleText, { color: palette.text }]}
+            >
+              {parsed.tokens.map((tok, i) => {
+                if (tok.kind === 'floor' && canJumpFloor) {
+                  return (
+                    <Text
+                      key={`${msg.id}_fl_${i}`}
+                      onPress={() => onJumpFloor(tok.floor)}
+                      style={{
+                        color: palette.accent,
+                        fontWeight: '800',
+                        textDecorationLine: 'underline',
+                      }}
+                    >
+                      {tok.text}
+                    </Text>
+                  );
+                }
+                return (
+                  <Text
+                    key={`${msg.id}_tx_${i}`}
+                    style={tok.bold ? { fontWeight: '800', color: palette.text } : undefined}
+                  >
+                    {tok.text}
+                  </Text>
+                );
+              })}
+            </Text>
+            {parsed.floorRefs.length > 0 && canJumpFloor ? (
+              <View style={styles.replyFloorChips}>
+                {parsed.floorRefs.map((fl) => (
+                  <Pressable
+                    key={`${msg.id}_rfl_${fl}`}
+                    onPress={() => onJumpFloor(fl)}
+                    style={[styles.replyFloorChip, { backgroundColor: palette.accentSoft }]}
+                  >
+                    <Text style={[styles.replyFloorChipText, { color: palette.accent }]}>
+                      {formatFloorBadge(fl)}
+                    </Text>
+                  </Pressable>
+                ))}
+              </View>
+            ) : null}
+            <Pressable
+              onPress={() => onCopy(msg.content, msg.id)}
+              hitSlop={6}
+              style={styles.copyInlineBtn}
+            >
+              <Ionicons
+                name={isCopied ? 'checkmark' : 'copy-outline'}
+                size={12}
+                color={palette.textMuted}
+              />
+              <Text style={[styles.copyInlineText, { color: palette.textMuted }]}>
+                {isCopied ? '已复制' : '复制'}
+              </Text>
+            </Pressable>
+          </>
+        )}
+      </View>
+    </View>
+  );
+});
 
 export function AiThreadChatModal({
   visible,
@@ -99,21 +291,188 @@ export function AiThreadChatModal({
   const [sending, setSending] = useState(false);
   const [sendingStatus, setSendingStatus] = useState('正在思考中…');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [copiedIdx, setCopiedIdx] = useState<number | null>(null);
+  const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
+
+  const mountedRef = useRef(true);
+  const sendingRef = useRef(false);
+  const pickingRef = useRef(false);
+  const requestIdRef = useRef(0);
+  const abortControllerRef = useRef<AbortController | null>(null);
+  const pendingTurnRef = useRef<PendingTurnSnapshot | null>(null);
+  const msgSeqRef = useRef(0);
+  const threadKeyRef = useRef(threadKey);
+  const pickedImagesRef = useRef(pickedImages);
+  const timersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  const threadImageCacheRef = useRef<Map<string, CachedThreadImage>>(new Map());
+  const threadImageCacheBytesRef = useRef(0);
+
+  threadKeyRef.current = threadKey;
+  pickedImagesRef.current = pickedImages;
+
+  const clearManagedTimer = useCallback((key: string) => {
+    const prev = timersRef.current.get(key);
+    if (prev !== undefined) {
+      clearTimeout(prev);
+      timersRef.current.delete(key);
+    }
+  }, []);
+
+  const clearAllManagedTimers = useCallback(() => {
+    for (const handle of timersRef.current.values()) {
+      clearTimeout(handle);
+    }
+    timersRef.current.clear();
+  }, []);
+
+  const scheduleManagedTimer = useCallback((key: string, fn: () => void, delayMs: number) => {
+    const prev = timersRef.current.get(key);
+    if (prev !== undefined) {
+      clearTimeout(prev);
+    }
+    const handle = setTimeout(() => {
+      timersRef.current.delete(key);
+      if (!mountedRef.current) return;
+      fn();
+    }, delayMs);
+    timersRef.current.set(key, handle);
+  }, []);
+
+  const clearThreadImageCache = useCallback(() => {
+    threadImageCacheRef.current.clear();
+    threadImageCacheBytesRef.current = 0;
+  }, []);
+
+  const putThreadImageCache = useCallback((url: string, entry: CachedThreadImage) => {
+    if (entry.byteLength > MAX_CACHED_THREAD_BYTES) return;
+    const cache = threadImageCacheRef.current;
+    const existing = cache.get(url);
+    if (existing) {
+      threadImageCacheBytesRef.current = Math.max(
+        0,
+        threadImageCacheBytesRef.current - existing.byteLength
+      );
+      cache.delete(url);
+    }
+    while (
+      cache.size >= MAX_CACHED_THREAD_IMAGES ||
+      (cache.size > 0 && threadImageCacheBytesRef.current + entry.byteLength > MAX_CACHED_THREAD_BYTES)
+    ) {
+      const oldestKey = cache.keys().next().value;
+      if (oldestKey === undefined) break;
+      const oldestVal = cache.get(oldestKey);
+      cache.delete(oldestKey);
+      if (oldestVal) {
+        threadImageCacheBytesRef.current = Math.max(
+          0,
+          threadImageCacheBytesRef.current - oldestVal.byteLength
+        );
+      }
+    }
+    if (entry.byteLength <= MAX_CACHED_THREAD_BYTES) {
+      cache.set(url, entry);
+      threadImageCacheBytesRef.current += entry.byteLength;
+    }
+  }, []);
+
+  const rollbackPendingTurn = useCallback((pending: PendingTurnSnapshot | null) => {
+    if (!pending || !mountedRef.current) return;
+    setMessages((prev) => prev.filter((m) => m.id !== pending.userMsgId));
+    if (pending.rawInput) {
+      setInput((cur) => (cur.length > 0 ? cur : pending.rawInput));
+    }
+    if (pending.pickedSnapshot.length > 0) {
+      setPickedImages((cur) => (cur.length > 0 ? cur : pending.pickedSnapshot));
+    }
+  }, []);
+
+  const cancelInFlight = useCallback(
+    (opts?: { rollbackUnpaired?: boolean; clearError?: boolean; resetCopied?: boolean }) => {
+      requestIdRef.current += 1;
+      if (abortControllerRef.current) {
+        abortControllerRef.current.abort();
+        abortControllerRef.current = null;
+      }
+      const pending = pendingTurnRef.current;
+      pendingTurnRef.current = null;
+      sendingRef.current = false;
+
+      if (!mountedRef.current) return;
+      if (opts?.rollbackUnpaired && pending) {
+        rollbackPendingTurn(pending);
+      }
+      setSending(false);
+      setSendingStatus('正在思考中…');
+      if (opts?.clearError) {
+        setErrorMsg(null);
+      }
+      if (opts?.resetCopied) {
+        clearManagedTimer('copy');
+        setCopiedMsgId(null);
+      }
+    },
+    [clearManagedTimer, rollbackPendingTurn]
+  );
 
   useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      sendingRef.current = false;
+      pickingRef.current = false;
+      requestIdRef.current += 1;
+      abortControllerRef.current?.abort();
+      abortControllerRef.current = null;
+      pendingTurnRef.current = null;
+      clearAllManagedTimers();
+      clearThreadImageCache();
+    };
+  }, [clearAllManagedTimers, clearThreadImageCache]);
+
+  useEffect(() => {
+    cancelInFlight({ rollbackUnpaired: false, clearError: true, resetCopied: true });
+    clearManagedTimer('scroll');
+    clearManagedTimer('focus');
+    clearThreadImageCache();
     setMessages([]);
     setPickedImages([]);
-    setErrorMsg(null);
     setInput('');
-  }, [threadKey]);
+  }, [threadKey, cancelInFlight, clearManagedTimer, clearThreadImageCache]);
 
   useEffect(() => {
+    if (!visible) {
+      clearManagedTimer('scroll');
+      clearManagedTimer('focus');
+      cancelInFlight({ rollbackUnpaired: true, clearError: true, resetCopied: true });
+    }
+  }, [visible, cancelInFlight, clearManagedTimer]);
+
+  useEffect(() => {
+    if (!visible) return;
     const sub = Keyboard.addListener('keyboardDidShow', () => {
-      setTimeout(() => scrollRef.current?.scrollToEnd({ animated: true }), 80);
+      scheduleManagedTimer(
+        'scroll',
+        () => scrollRef.current?.scrollToEnd({ animated: true }),
+        80
+      );
     });
     return () => sub.remove();
-  }, []);
+  }, [visible, scheduleManagedTimer]);
+
+  const handleCloseModal = useCallback(() => {
+    clearManagedTimer('scroll');
+    clearManagedTimer('focus');
+    cancelInFlight({ rollbackUnpaired: true, clearError: true, resetCopied: true });
+    onClose();
+  }, [cancelInFlight, clearManagedTimer, onClose]);
+
+  const handleClearChat = useCallback(() => {
+    cancelInFlight({ rollbackUnpaired: false, clearError: true, resetCopied: true });
+    setMessages([]);
+  }, [cancelInFlight]);
+
+  const handleStopGeneration = useCallback(() => {
+    cancelInFlight({ rollbackUnpaired: true, clearError: true });
+  }, [cancelInFlight]);
 
   const promptRows = useMemo(() => {
     const aiSuggestions = (suggestedQuestions || [])
@@ -144,12 +503,15 @@ export function AiThreadChatModal({
   }, [suggestedQuestions]);
 
   const handlePickAlbumImages = async () => {
-    if (sending) return;
-    const remaining = MAX_PICKED_IMAGES - pickedImages.length;
+    if (pickingRef.current || sendingRef.current || sending) return;
+    const startThreadKey = threadKeyRef.current;
+    const currentPicked = pickedImagesRef.current;
+    const remaining = MAX_PICKED_IMAGES - currentPicked.length;
     if (remaining <= 0) {
       setErrorMsg(`最多可上传 ${MAX_PICKED_IMAGES} 张相册图片，请先删减后再选。`);
       return;
     }
+    pickingRef.current = true;
     try {
       const res = await ImagePicker.launchImageLibraryAsync({
         mediaTypes: ['images'],
@@ -158,102 +520,124 @@ export function AiThreadChatModal({
         quality: 0.6,
         base64: true,
       });
+      if (!mountedRef.current || threadKeyRef.current !== startThreadKey || sendingRef.current) {
+        return;
+      }
       if (res.canceled || !res.assets?.length) return;
+
+      const existingNow = pickedImagesRef.current;
+      const slotsLeft = MAX_PICKED_IMAGES - existingNow.length;
+      if (slotsLeft <= 0) {
+        setErrorMsg(`最多可上传 ${MAX_PICKED_IMAGES} 张相册图片，请先删减后再选。`);
+        return;
+      }
+
+      let runningBytes = existingNow.reduce((sum, img) => sum + img.approxBytes, 0);
       const added: PickedLocalImage[] = [];
+      let skippedSingleOversize = 0;
+      let skippedTotalOversize = 0;
+      let skippedUnreadable = 0;
+
       for (let i = 0; i < res.assets.length; i++) {
+        if (added.length >= slotsLeft) break;
         const asset = res.assets[i];
-        if (!asset.base64) continue;
-        const mimeType = asset.mimeType || 'image/jpeg';
+        if (!asset.base64) {
+          skippedUnreadable += 1;
+          continue;
+        }
         const approxBytes = Math.ceil((asset.base64.length * 3) / 4);
+        if (approxBytes > MAX_SINGLE_PICKED_IMAGE_BYTES) {
+          skippedSingleOversize += 1;
+          continue;
+        }
+        if (runningBytes + approxBytes > MAX_TOTAL_IMAGE_BYTES) {
+          skippedTotalOversize += 1;
+          continue;
+        }
+        const mimeType = asset.mimeType || 'image/jpeg';
+        runningBytes += approxBytes;
         added.push({
-          id: `pick_${Date.now()}_${i}`,
+          id: `pick_${Date.now()}_${i}_${Math.random().toString(36).slice(2, 6)}`,
           uri: asset.uri,
           mimeType,
           base64: asset.base64,
           approxBytes,
         });
       }
+
+      const skipReasons: string[] = [];
+      if (skippedSingleOversize > 0) {
+        skipReasons.push(`${skippedSingleOversize} 张单图超过 4.5 MB`);
+      }
+      if (skippedTotalOversize > 0) {
+        skipReasons.push(`${skippedTotalOversize} 张超出总上限 16 MB`);
+      }
+      if (skippedUnreadable > 0) {
+        skipReasons.push(`${skippedUnreadable} 张无法读取内容`);
+      }
+
       if (added.length === 0) {
-        setErrorMsg('未能读取所选图片内容，请重试选择。');
+        setErrorMsg(
+          skipReasons.length > 0
+            ? `所选图片均未加入（${skipReasons.join('，')}），建议压缩或删减后重试。`
+            : '未能读取所选图片内容，请重试选择。'
+        );
         return;
       }
-      setErrorMsg(null);
+
       setPickedImages((prev) => [...prev, ...added].slice(0, MAX_PICKED_IMAGES));
+      setErrorMsg(
+        skipReasons.length > 0
+          ? `已添加 ${added.length} 张，自动跳过体积超限或异常图片（${skipReasons.join('，')}）。`
+          : null
+      );
     } catch (err) {
+      if (!mountedRef.current || threadKeyRef.current !== startThreadKey) return;
       setErrorMsg(err instanceof Error ? err.message : '打开相册选图失败');
+    } finally {
+      pickingRef.current = false;
     }
   };
 
-  const handleJumpFloor = (floorNum: number) => {
-    if (!onJumpFloor) return;
-    Keyboard.dismiss();
-    onClose();
-    setTimeout(() => {
-      onJumpFloor(floorNum);
-    }, 120);
-  };
-
-  const renderFloorInlineText = (chunk: string, keyPrefix: string, bold: boolean) => {
-    const parts = chunk.split(/((?:#\d{1,5}\b)|(?:第?\s*\d{1,5}\s*楼))/g);
-    return parts.map((part, i) => {
-      if (!part) return null;
-      const m = part.match(/^#(\d{1,5})$|^第?\s*(\d{1,5})\s*楼$/);
-      if (m && onJumpFloor) {
-        const num = Number(m[1] || m[2]);
-        if (Number.isFinite(num)) {
-          return (
-            <Text
-              key={`${keyPrefix}_fl_${i}`}
-              onPress={() => handleJumpFloor(num)}
-              style={{ color: palette.accent, fontWeight: '800', textDecorationLine: 'underline' }}
-            >
-              {part}
-            </Text>
-          );
-        }
-      }
-      return (
-        <Text
-          key={`${keyPrefix}_tx_${i}`}
-          style={bold ? { fontWeight: '800', color: palette.text } : undefined}
-        >
-          {part}
-        </Text>
+  const handleJumpFloor = useCallback(
+    (floorNum: number) => {
+      if (!onJumpFloor) return;
+      Keyboard.dismiss();
+      handleCloseModal();
+      scheduleManagedTimer(
+        'jumpFloor',
+        () => {
+          onJumpFloor(floorNum);
+        },
+        120
       );
-    });
-  };
+    },
+    [handleCloseModal, onJumpFloor, scheduleManagedTimer]
+  );
 
-  const renderAssistantText = (content: string) => {
-    const boldSegments = content.split(/(\*\*[^*\n]+?\*\*)/g);
-    return (
-      <Text
-        {...ANDROID_SAFE_TEXT_PROPS}
-        selectable
-        style={[styles.bubbleText, { color: palette.text }]}
-      >
-        {boldSegments.map((seg, idx) => {
-          if (!seg) return null;
-          if (seg.startsWith('**') && seg.endsWith('**') && seg.length > 4) {
-            return (
-              <React.Fragment key={`b_${idx}`}>
-                {renderFloorInlineText(seg.slice(2, -2), `b_${idx}`, true)}
-              </React.Fragment>
-            );
-          }
-          return (
-            <React.Fragment key={`p_${idx}`}>
-              {renderFloorInlineText(seg, `p_${idx}`, false)}
-            </React.Fragment>
-          );
-        })}
-      </Text>
-    );
-  };
+  const handleCopyReply = useCallback(
+    async (text: string, msgId: string) => {
+      try {
+        await copyTextNative(text);
+        if (!mountedRef.current) return;
+        setCopiedMsgId(msgId);
+        scheduleManagedTimer(
+          'copy',
+          () => setCopiedMsgId((cur) => (cur === msgId ? null : cur)),
+          1500
+        );
+      } catch {
+        // ignore clipboard failure
+      }
+    },
+    [scheduleManagedTimer]
+  );
 
   const sendQuestion = async (rawQuestion: string) => {
-    const pickedSnapshot = [...pickedImages];
-    const q = rawQuestion.trim() || (pickedSnapshot.length > 0 ? '请帮我解读这些图片' : '');
-    if (!q || sending) return;
+    const pickedSnapshot = [...pickedImagesRef.current];
+    const trimmedRaw = rawQuestion.trim();
+    const q = trimmedRaw || (pickedSnapshot.length > 0 ? '请帮我解读这些图片' : '');
+    if (!q || sendingRef.current) return;
 
     if (!runtime.isConfigured) {
       setErrorMsg('尚未填写当前服务商的 API Key 或模型，请先前往「AI 助手设置」。');
@@ -269,23 +653,42 @@ export function AiThreadChatModal({
       }
     }
 
-    setErrorMsg(null);
-    setInput('');
-    setPickedImages([]);
+    sendingRef.current = true;
+    requestIdRef.current += 1;
+    const reqId = requestIdRef.current;
+    abortControllerRef.current?.abort();
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+
+    msgSeqRef.current += 1;
+    const userMsgId = `msg_u_${Date.now()}_${msgSeqRef.current}`;
+    const pendingSnapshot: PendingTurnSnapshot = {
+      userMsgId,
+      rawInput: rawQuestion,
+      pickedSnapshot,
+    };
+    pendingTurnRef.current = pendingSnapshot;
+
     const historySnapshot: AiChatMessage[] = messages.map((m) => ({
       role: m.role,
       content: m.content,
     }));
     const baseUserMsg: DisplayChatMessage = {
+      id: userMsgId,
       role: 'user',
       content: q,
       attachedPhotoCount: pickedSnapshot.length > 0 ? pickedSnapshot.length : undefined,
     };
-    let currentMsgs: DisplayChatMessage[] = [...messages, baseUserMsg];
-    setMessages(currentMsgs);
+
+    setErrorMsg(null);
+    setInput('');
+    setPickedImages([]);
+    setMessages((prev) => trimMessageHistory([...prev, baseUserMsg]));
     setSending(true);
     setSendingStatus('正在准备上下文…');
-    setTimeout(() => scrollRef.current?.scrollToEnd({ animated: true }), 80);
+    scheduleManagedTimer('scroll', () => scrollRef.current?.scrollToEnd({ animated: true }), 80);
+
+    const endpointSnapshot = { ...runtime };
 
     try {
       let images: AiImageInput[] | undefined;
@@ -297,50 +700,123 @@ export function AiThreadChatModal({
           base64: p.base64,
         }));
         imageManifestNote = `【本次随消息附带了用户手动上传的 ${images.length} 张图片，请结合图片内容回答】`;
-      } else if (config.autoVision && runtime.supportsVision) {
+      } else if (config.autoVision && endpointSnapshot.supportsVision) {
         const { selected, omittedFloors } = selectThreadImageCandidates({
           floors,
           question: q,
           focusFloor,
-          maxImages: 12,
+          maxImages: MAX_AUTO_VISION_IMAGES,
         });
         if (selected.length > 0) {
-          setSendingStatus(`正在自动拉取 ${selected.length} 张帖内配图…`);
-          const fetched = await fetchLabeledImagesAsBase64(
-            selected.map((c) => ({
-              url: c.url,
-              label: `${c.floorLabel} (${c.author})`,
-            })),
-            {
-              referer: 'https://tieba.baidu.com/',
-              maxImages: 12,
-              maxBytesPerImage: 4_500_000,
-              maxTotalBytes: 12_000_000,
-              timeoutMs: 10000,
+          const dedupedSelected: Array<{ url: string; displayLabel: string }> = [];
+          const seenUrlSet = new Set<string>();
+          for (const c of selected) {
+            const cleanUrl = c.url.trim();
+            if (!cleanUrl || seenUrlSet.has(cleanUrl)) continue;
+            seenUrlSet.add(cleanUrl);
+            dedupedSelected.push({
+              url: cleanUrl,
+              displayLabel: `${c.floorLabel} (${c.author})`,
+            });
+          }
+
+          const turnCacheHits = new Map<string, CachedThreadImage>();
+          const missingItems: Array<{ url: string; displayLabel: string }> = [];
+          for (const item of dedupedSelected) {
+            const cached = threadImageCacheRef.current.get(item.url);
+            if (cached) {
+              // Refresh LRU recency before inserting newly fetched images so current-turn hits sit at MRU tail
+              threadImageCacheRef.current.delete(item.url);
+              threadImageCacheRef.current.set(item.url, cached);
+              turnCacheHits.set(item.url, cached);
+            } else {
+              missingItems.push(item);
             }
-          );
-          if (fetched.images.length > 0) {
-            images = fetched.images;
-            const manifestLines = fetched.labels.map((lbl, i) => `图${i + 1}：${lbl}`);
-            imageManifestNote = `【本次随消息附带的帖内配图对应楼层（共 ${fetched.images.length} 张）】\n${manifestLines.join('\n')}`;
+          }
+          let failedCount = 0;
+
+          if (missingItems.length > 0) {
+            setSendingStatus(`正在自动拉取 ${missingItems.length} 张帖内配图…`);
+            const fetched = await fetchLabeledImagesAsBase64(
+              missingItems.map((item, idx) => ({
+                url: item.url,
+                label: `${idx}::${item.url}`,
+              })),
+              {
+                referer: 'https://tieba.baidu.com/',
+                maxImages: missingItems.length,
+                maxBytesPerImage: MAX_SINGLE_PICKED_IMAGE_BYTES,
+                maxTotalBytes: MAX_AUTO_VISION_TOTAL_BYTES,
+                timeoutMs: 10000,
+                signal: controller.signal,
+              }
+            );
+            if (!mountedRef.current || requestIdRef.current !== reqId || controller.signal.aborted) {
+              return;
+            }
+            failedCount = fetched.failedCount;
+            for (let i = 0; i < fetched.images.length; i++) {
+              const rawLbl = fetched.labels[i] || '';
+              const sepIdx = rawLbl.indexOf('::');
+              const matchedUrl = sepIdx >= 0 ? rawLbl.slice(sepIdx + 2) : '';
+              const imgInput = fetched.images[i];
+              if (matchedUrl && imgInput) {
+                const byteLength = Math.ceil((imgInput.base64.length * 3) / 4);
+                putThreadImageCache(matchedUrl, { input: imgInput, byteLength });
+              }
+            }
+          }
+
+          const resolvedImages: AiImageInput[] = [];
+          const resolvedLabels: string[] = [];
+          let resolvedBytes = 0;
+          for (const item of dedupedSelected) {
+            const cached =
+              threadImageCacheRef.current.get(item.url) ?? turnCacheHits.get(item.url);
+            if (!cached) continue;
+            // Refresh LRU recency only if entry is still tracked in cache (avoid byte-counter drift)
+            if (threadImageCacheRef.current.has(item.url)) {
+              threadImageCacheRef.current.delete(item.url);
+              threadImageCacheRef.current.set(item.url, cached);
+            }
+            if (
+              resolvedBytes + cached.byteLength > MAX_AUTO_VISION_TOTAL_BYTES &&
+              resolvedImages.length > 0
+            ) {
+              continue;
+            }
+            resolvedBytes += cached.byteLength;
+            resolvedImages.push(cached.input);
+            resolvedLabels.push(item.displayLabel);
+          }
+
+          if (resolvedImages.length > 0) {
+            images = resolvedImages;
+            const manifestLines = resolvedLabels.map((lbl, i) => `图${i + 1}：${lbl}`);
+            imageManifestNote = `【本次随消息附带的帖内配图对应楼层（共 ${resolvedImages.length} 张）】\n${manifestLines.join('\n')}`;
             const omittedText =
               omittedFloors.length > 0
                 ? `（另有 ${omittedFloors.slice(0, 4).map((f) => `#${f}`).join('、')} 等带图，点名楼号可看）`
                 : '';
-            const autoNote = `已自动附带 ${fetched.images.length} 张帖内配图${omittedText}`;
-            currentMsgs = [
-              ...messages,
-              { ...baseUserMsg, autoVisionNote: autoNote },
-            ];
-            setMessages(currentMsgs);
-          } else if (fetched.failedCount > 0) {
-            currentMsgs = [
-              ...messages,
-              { ...baseUserMsg, autoVisionNote: '帖内配图拉取失败或超限，本次仅按文字回答' },
-            ];
-            setMessages(currentMsgs);
+            const cacheTag = missingItems.length === 0 ? '（复用缓存）' : '';
+            const autoNote = `已自动附带 ${resolvedImages.length} 张帖内配图${cacheTag}${omittedText}`;
+            setMessages((prev) =>
+              prev.map((m) => (m.id === userMsgId ? { ...m, autoVisionNote: autoNote } : m))
+            );
+          } else if (failedCount > 0) {
+            setMessages((prev) =>
+              prev.map((m) =>
+                m.id === userMsgId
+                  ? { ...m, autoVisionNote: '帖内配图拉取失败或超限，本次仅按文字回答' }
+                  : m
+              )
+            );
           }
         }
+      }
+
+      if (!mountedRef.current || requestIdRef.current !== reqId || controller.signal.aborted) {
+        return;
       }
 
       setSendingStatus('正在思考中…');
@@ -349,7 +825,7 @@ export function AiThreadChatModal({
         : undefined;
 
       const res = await askThreadWithAi({
-        endpoint: runtime,
+        endpoint: endpointSnapshot,
         communityName: '百度贴吧',
         boardName: boardName ? `${boardName}吧` : undefined,
         title: threadTitle,
@@ -360,35 +836,59 @@ export function AiThreadChatModal({
         images,
         imageManifestNote,
         focusFloorNote: focusNote,
+        signal: controller.signal,
       });
-      setMessages([...currentMsgs, { role: 'assistant', content: res.text }]);
-      setTimeout(() => scrollRef.current?.scrollToEnd({ animated: true }), 100);
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : '请求失败，请检查 AI 设置或网络');
-      if (pickedSnapshot.length > 0) {
-        setPickedImages(pickedSnapshot);
-      }
-    } finally {
-      setSending(false);
-    }
-  };
 
-  const handleCopyReply = async (text: string, idx: number) => {
-    await copyTextNative(text);
-    setCopiedIdx(idx);
-    setTimeout(() => setCopiedIdx((cur) => (cur === idx ? null : cur)), 1500);
+      if (!mountedRef.current || requestIdRef.current !== reqId || controller.signal.aborted) {
+        return;
+      }
+
+      pendingTurnRef.current = null;
+      msgSeqRef.current += 1;
+      const assistantMsg: DisplayChatMessage = {
+        id: `msg_a_${Date.now()}_${msgSeqRef.current}`,
+        role: 'assistant',
+        content: res.text,
+      };
+      setMessages((prev) => trimMessageHistory([...prev, assistantMsg]));
+      scheduleManagedTimer('scroll', () => scrollRef.current?.scrollToEnd({ animated: true }), 100);
+    } catch (err) {
+      if (!mountedRef.current || requestIdRef.current !== reqId || controller.signal.aborted) {
+        return;
+      }
+      const pending = pendingTurnRef.current;
+      pendingTurnRef.current = null;
+      rollbackPendingTurn(pending);
+      if (err instanceof AiRequestError && err.isAborted) return;
+      setErrorMsg(err instanceof Error ? err.message : '请求失败，请检查 AI 设置或网络');
+    } finally {
+      if (abortControllerRef.current === controller) {
+        abortControllerRef.current = null;
+      }
+      if (requestIdRef.current === reqId) {
+        sendingRef.current = false;
+        if (mountedRef.current) {
+          setSending(false);
+          setSendingStatus('正在思考中…');
+        }
+      }
+    }
   };
 
   const canSend = !sending && (Boolean(input.trim()) || pickedImages.length > 0);
   const focusPreviewText = focusFloor ? stripHtmlTags(focusFloor.text) : '';
+  const pickedTotalMb = useMemo(() => {
+    const bytes = pickedImages.reduce((sum, img) => sum + img.approxBytes, 0);
+    return (bytes / (1024 * 1024)).toFixed(1);
+  }, [pickedImages]);
 
   return (
-    <Modal visible={visible} transparent animationType="slide" onRequestClose={onClose}>
+    <Modal visible={visible} transparent animationType="slide" onRequestClose={handleCloseModal}>
       <KeyboardAvoidingView
         behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
         style={styles.backdrop}
       >
-        <Pressable style={styles.dismissArea} onPress={onClose} />
+        <Pressable style={styles.dismissArea} onPress={handleCloseModal} />
         <View
           style={[
             styles.sheet,
@@ -424,13 +924,13 @@ export function AiThreadChatModal({
 
             <View style={styles.headerRight}>
               {messages.length > 0 ? (
-                <Pressable onPress={() => setMessages([])} hitSlop={8} style={styles.iconBtn}>
+                <Pressable onPress={handleClearChat} hitSlop={8} style={styles.iconBtn}>
                   <Ionicons name="trash-outline" size={18} color={palette.textMuted} />
                 </Pressable>
               ) : null}
               <Pressable
                 onPress={() => {
-                  onClose();
+                  handleCloseModal();
                   onOpenSettings();
                 }}
                 hitSlop={8}
@@ -438,7 +938,7 @@ export function AiThreadChatModal({
               >
                 <Ionicons name="settings-outline" size={18} color={palette.textSecondary} />
               </Pressable>
-              <Pressable onPress={onClose} hitSlop={8} style={styles.iconBtn}>
+              <Pressable onPress={handleCloseModal} hitSlop={8} style={styles.iconBtn}>
                 <Ionicons name="close" size={20} color={palette.textSecondary} />
               </Pressable>
             </View>
@@ -480,10 +980,10 @@ export function AiThreadChatModal({
                       disabled={sending}
                       onPress={() => {
                         if (item.mode === 'send') {
-                          sendQuestion(item.label);
+                          void sendQuestion(item.label);
                         } else {
                           setInput(USER_LOOKUP_PREFILL);
-                          setTimeout(() => inputRef.current?.focus(), 40);
+                          scheduleManagedTimer('focus', () => inputRef.current?.focus(), 40);
                         }
                       }}
                       style={({ pressed }) => [
@@ -512,89 +1012,17 @@ export function AiThreadChatModal({
                 </Text>
               </View>
             ) : (
-              messages.map((msg, idx) => {
-                const isUser = msg.role === 'user';
-                const floorRefs = !isUser ? extractAllFloorRefsFromReply(msg.content) : [];
-                return (
-                  <View
-                    key={`msg_${idx}`}
-                    style={[styles.msgRow, isUser ? styles.msgRowUser : styles.msgRowBot]}
-                  >
-                    <View
-                      style={[
-                        styles.bubble,
-                        isUser
-                          ? { backgroundColor: palette.accent }
-                          : {
-                              backgroundColor: palette.surfaceAlt,
-                              borderColor: palette.glassBorder,
-                              borderWidth: 1,
-                            },
-                      ]}
-                    >
-                      {isUser ? (
-                        <>
-                          {msg.attachedPhotoCount ? (
-                            <View style={styles.userPhotoTag}>
-                              <Ionicons name="images-outline" size={12} color={palette.accentText} />
-                              <Text style={[styles.userPhotoTagText, { color: palette.accentText }]}>
-                                已附带 {msg.attachedPhotoCount} 张相册图片
-                              </Text>
-                            </View>
-                          ) : msg.autoVisionNote ? (
-                            <View style={styles.userPhotoTag}>
-                              <Ionicons name="eye-outline" size={12} color={palette.accentText} />
-                              <Text style={[styles.userPhotoTagText, { color: palette.accentText }]}>
-                                {msg.autoVisionNote}
-                              </Text>
-                            </View>
-                          ) : null}
-                          <Text
-                            {...ANDROID_SAFE_TEXT_PROPS}
-                            selectable
-                            style={[styles.bubbleText, { color: palette.accentText }]}
-                          >
-                            {msg.content}
-                          </Text>
-                        </>
-                      ) : (
-                        <>
-                          {renderAssistantText(msg.content)}
-                          {floorRefs.length > 0 && onJumpFloor ? (
-                            <View style={styles.replyFloorChips}>
-                              {floorRefs.map((fl) => (
-                                <Pressable
-                                  key={`rfl_${idx}_${fl}`}
-                                  onPress={() => handleJumpFloor(fl)}
-                                  style={[styles.replyFloorChip, { backgroundColor: palette.accentSoft }]}
-                                >
-                                  <Text style={[styles.replyFloorChipText, { color: palette.accent }]}>
-                                    {formatFloorBadge(fl)}
-                                  </Text>
-                                </Pressable>
-                              ))}
-                            </View>
-                          ) : null}
-                          <Pressable
-                            onPress={() => handleCopyReply(msg.content, idx)}
-                            hitSlop={6}
-                            style={styles.copyInlineBtn}
-                          >
-                            <Ionicons
-                              name={copiedIdx === idx ? 'checkmark' : 'copy-outline'}
-                              size={12}
-                              color={palette.textMuted}
-                            />
-                            <Text style={[styles.copyInlineText, { color: palette.textMuted }]}>
-                              {copiedIdx === idx ? '已复制' : '复制'}
-                            </Text>
-                          </Pressable>
-                        </>
-                      )}
-                    </View>
-                  </View>
-                );
-              })
+              messages.map((msg) => (
+                <ChatMessageItem
+                  key={msg.id}
+                  msg={msg}
+                  isCopied={copiedMsgId === msg.id}
+                  canJumpFloor={Boolean(onJumpFloor)}
+                  onJumpFloor={handleJumpFloor}
+                  onCopy={handleCopyReply}
+                  palette={palette}
+                />
+              ))
             )}
 
             {sending ? (
@@ -608,6 +1036,17 @@ export function AiThreadChatModal({
                 >
                   <ActivityIndicator size="small" color={palette.accent} />
                   <Text style={[styles.thinkingText, { color: palette.textMuted }]}>{sendingStatus}</Text>
+                  <Pressable
+                    onPress={handleStopGeneration}
+                    hitSlop={6}
+                    style={[
+                      styles.stopPillBtn,
+                      { backgroundColor: palette.dangerSoft, borderColor: palette.danger },
+                    ]}
+                  >
+                    <Ionicons name="stop" size={11} color={palette.danger} />
+                    <Text style={[styles.stopPillText, { color: palette.danger }]}>停止生成</Text>
+                  </Pressable>
                 </View>
               </View>
             ) : null}
@@ -624,7 +1063,7 @@ export function AiThreadChatModal({
                 </Text>
                 <Pressable
                   onPress={() => {
-                    onClose();
+                    handleCloseModal();
                     onOpenSettings();
                   }}
                   style={[styles.errSettingBtn, { backgroundColor: palette.accent }]}
@@ -641,7 +1080,7 @@ export function AiThreadChatModal({
             <View style={[styles.pickedBar, { borderTopColor: palette.divider }]}>
               <View style={styles.pickedMetaRow}>
                 <Text style={[styles.pickedMetaText, { color: palette.textMuted }]}>
-                  已选相册图片 {pickedImages.length}/{MAX_PICKED_IMAGES}
+                  已选相册图片 {pickedImages.length}/{MAX_PICKED_IMAGES} · 约 {pickedTotalMb} MB
                 </Text>
                 <Pressable onPress={() => setPickedImages([])} hitSlop={8}>
                   <Text style={[styles.pickedClearText, { color: palette.accent }]}>清空</Text>
@@ -678,12 +1117,14 @@ export function AiThreadChatModal({
 
           <View style={[styles.inputRow, { borderTopColor: palette.divider }]}>
             <Pressable
+              disabled={sending}
               onPress={handlePickAlbumImages}
               style={[
                 styles.visionBtn,
                 {
                   backgroundColor: pickedImages.length > 0 ? palette.accentSoft : palette.surfaceAlt,
                   borderColor: pickedImages.length > 0 ? palette.accent : palette.divider,
+                  opacity: sending ? 0.55 : 1,
                 },
               ]}
             >
@@ -705,7 +1146,9 @@ export function AiThreadChatModal({
               placeholder="提问、打楼号看图，或粘贴 ID 查发言…"
               placeholderTextColor={palette.textMuted}
               returnKeyType="send"
-              onSubmitEditing={() => sendQuestion(input)}
+              onSubmitEditing={() => {
+                if (!sending) void sendQuestion(input);
+              }}
               style={[
                 styles.textInput,
                 {
@@ -715,19 +1158,29 @@ export function AiThreadChatModal({
                 },
               ]}
             />
-            <Pressable
-              disabled={!canSend}
-              onPress={() => sendQuestion(input)}
-              style={[
-                styles.sendBtn,
-                {
-                  backgroundColor: palette.accent,
-                  opacity: canSend ? 1 : 0.45,
-                },
-              ]}
-            >
-              <Ionicons name="arrow-up" size={18} color={palette.accentText} />
-            </Pressable>
+            {sending ? (
+              <Pressable
+                onPress={handleStopGeneration}
+                accessibilityLabel="停止生成"
+                style={[styles.sendBtn, { backgroundColor: palette.danger }]}
+              >
+                <Ionicons name="stop" size={16} color="#FFFFFF" />
+              </Pressable>
+            ) : (
+              <Pressable
+                disabled={!canSend}
+                onPress={() => void sendQuestion(input)}
+                style={[
+                  styles.sendBtn,
+                  {
+                    backgroundColor: palette.accent,
+                    opacity: canSend ? 1 : 0.45,
+                  },
+                ]}
+              >
+                <Ionicons name="arrow-up" size={18} color={palette.accentText} />
+              </Pressable>
+            )}
           </View>
         </View>
       </KeyboardAvoidingView>
@@ -845,8 +1298,18 @@ const styles = StyleSheet.create({
     paddingTop: 2,
   },
   copyInlineText: { fontSize: 11 },
-  thinkingBubble: { flexDirection: 'row', alignItems: 'center', gap: 8 },
+  thinkingBubble: { flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 8 },
   thinkingText: { fontSize: 12.5 },
+  stopPillBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: 999,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  stopPillText: { fontSize: 11.5, fontWeight: '700' },
   errBanner: {
     borderRadius: 12,
     borderWidth: 1,

@@ -13,9 +13,11 @@ import { AppProvider, useApp } from '@/context/AppContext';
 import {
   markAndCheckDuplicateTiebaRoute,
   resolveIncomingTiebaTarget,
+  sanitizeExternalDeepLinkRoute,
 } from '@/services/deepLinkState';
 import type { TiebaInternalLink } from '@/services/tiebaHelpers';
 import {
+  clearPendingIncomingShareNative,
   consumeIncomingShareNative,
   getClipboardTextNative,
   getLastSelfCopiedText,
@@ -42,43 +44,82 @@ function RootNavigator() {
   const insets = useSafeAreaInsets();
   const [clipPrompt, setClipPrompt] = useState<ClipboardBannerPrompt | null>(null);
   const dismissedClipboardSetRef = useRef<Set<string>>(new Set());
+  const mountedRef = useRef(true);
+  const inspectingClipboardRef = useRef<Promise<void> | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const openInternalRoute = useCallback(
     (route: string) => {
-      if (markAndCheckDuplicateTiebaRoute(route)) return;
-      router.push(route as any);
+      if (!mountedRef.current) return;
+      const safeRoute = sanitizeExternalDeepLinkRoute(route);
+      if (!safeRoute) return;
+      if (markAndCheckDuplicateTiebaRoute(safeRoute)) return;
+      router.push(safeRoute as any);
     },
     [router]
   );
 
   const handleIncomingShareText = useCallback(
     async (payload: string) => {
-      const resolved = await resolveIncomingTiebaTarget(payload);
-      if (resolved) {
-        dismissedClipboardSetRef.current.add(payload.trim());
-        dismissedClipboardSetRef.current.add(resolved.route);
-        setClipPrompt(null);
-        openInternalRoute(resolved.route);
-      }
+      const trimmed = payload.trim();
+      if (!trimmed) return;
+      const resolved = await resolveIncomingTiebaTarget(trimmed);
+      if (!mountedRef.current || !resolved) return;
+      dismissedClipboardSetRef.current.add(trimmed);
+      dismissedClipboardSetRef.current.add(resolved.route);
+      setClipPrompt(null);
+      openInternalRoute(resolved.route);
     },
     [openInternalRoute]
   );
 
   const inspectClipboardForShareLink = useCallback(async () => {
-    const clip = (await getClipboardTextNative()).trim();
-    if (!clip || clip.length < 10) return;
-    if (clip === getLastSelfCopiedText()) return;
-    if (dismissedClipboardSetRef.current.has(clip)) return;
+    if (inspectingClipboardRef.current) {
+      return inspectingClipboardRef.current;
+    }
 
-    const resolved = await resolveIncomingTiebaTarget(clip);
-    if (!resolved) return;
-    if (dismissedClipboardSetRef.current.has(resolved.route)) return;
+    const task = (async () => {
+      const clip = (await getClipboardTextNative()).trim();
+      if (!mountedRef.current) return;
+      if (!clip || clip.length < 10) return;
+      if (clip === getLastSelfCopiedText()) return;
+      if (dismissedClipboardSetRef.current.has(clip)) return;
 
-    setClipPrompt({
-      rawKey: clip,
-      label: formatShareBannerLabel(resolved.target),
-      route: resolved.route,
-    });
+      const resolved = await resolveIncomingTiebaTarget(clip);
+      if (!mountedRef.current || !resolved) return;
+      const safeRoute = sanitizeExternalDeepLinkRoute(resolved.route);
+      if (!safeRoute) return;
+      if (
+        dismissedClipboardSetRef.current.has(clip) ||
+        dismissedClipboardSetRef.current.has(safeRoute)
+      ) {
+        return;
+      }
+
+      setClipPrompt((prev) => {
+        if (prev?.route === safeRoute && prev.rawKey === clip) return prev;
+        return {
+          rawKey: clip,
+          label: formatShareBannerLabel(resolved.target),
+          route: safeRoute,
+        };
+      });
+    })();
+
+    inspectingClipboardRef.current = task;
+    try {
+      await task;
+    } finally {
+      if (inspectingClipboardRef.current === task) {
+        inspectingClipboardRef.current = null;
+      }
+    }
   }, []);
 
   useEffect(() => {
@@ -93,25 +134,26 @@ function RootNavigator() {
     let mounted = true;
     consumeIncomingShareNative()
       .then((initial) => {
-        if (mounted && initial) {
+        if (!mounted || !mountedRef.current) return;
+        if (initial) {
           return handleIncomingShareText(initial);
         }
-        if (mounted) {
-          return inspectClipboardForShareLink();
-        }
+        return inspectClipboardForShareLink();
       })
       .catch(() => undefined);
 
     const unsubShare = subscribeIncomingShare((payload) => {
-      if (mounted && payload) {
-        handleIncomingShareText(payload).catch(() => undefined);
-      }
+      if (!mounted || !mountedRef.current || !payload) return;
+      // Clear pending native share immediately after consuming event to prevent duplicate jumps on foreground resume
+      clearPendingIncomingShareNative().catch(() => undefined);
+      handleIncomingShareText(payload).catch(() => undefined);
     });
 
     const appStateSub = AppState.addEventListener('change', (nextState) => {
-      if (nextState === 'active' && mounted) {
+      if (nextState === 'active' && mounted && mountedRef.current) {
         consumeIncomingShareNative()
           .then((pending) => {
+            if (!mounted || !mountedRef.current) return;
             if (pending) {
               return handleIncomingShareText(pending);
             }
@@ -188,7 +230,10 @@ function RootNavigator() {
               }}
               style={[styles.clipOpenBtn, { backgroundColor: palette.accent }]}
             >
-              <Text {...ANDROID_SAFE_TEXT_PROPS} style={styles.clipOpenText}>
+              <Text
+                {...ANDROID_SAFE_TEXT_PROPS}
+                style={[styles.clipOpenText, { color: palette.accentText }]}
+              >
                 立即打开
               </Text>
             </Pressable>
@@ -250,7 +295,6 @@ const styles = StyleSheet.create({
     borderRadius: 14,
   },
   clipOpenText: {
-    color: '#FFFFFF',
     fontSize: 12.5,
     fontWeight: '700',
   },

@@ -1,7 +1,8 @@
 import type { PrevPageLanding } from '../types/tieba';
 
 export function getBjtDayKey(nowMs = Date.now()): string {
-  const d = new Date(nowMs + 8 * 3600 * 1000);
+  const safeMs = Number.isFinite(nowMs) ? nowMs : Date.now();
+  const d = new Date(safeMs + 8 * 3600 * 1000);
   const y = d.getUTCFullYear();
   const m = String(d.getUTCMonth() + 1).padStart(2, '0');
   const day = String(d.getUTCDate()).padStart(2, '0');
@@ -9,15 +10,17 @@ export function getBjtDayKey(nowMs = Date.now()): string {
 }
 
 export function formatTiebaTime(unixSec: number, nowMs = Date.now()): string {
-  if (!unixSec || !Number.isFinite(unixSec)) return '';
-  const diffSec = Math.floor(nowMs / 1000) - unixSec;
+  if (!unixSec || !Number.isFinite(unixSec) || unixSec <= 0) return '';
+  const safeNowMs = Number.isFinite(nowMs) ? nowMs : Date.now();
+  const normalizedSec = unixSec >= 1e11 ? Math.floor(unixSec / 1000) : Math.floor(unixSec);
+  const diffSec = Math.floor(safeNowMs / 1000) - normalizedSec;
   if (diffSec < 60) return '刚刚';
   if (diffSec < 3600) return `${Math.floor(diffSec / 60)}分钟前`;
   if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}小时前`;
   if (diffSec < 86400 * 7) return `${Math.floor(diffSec / 86400)}天前`;
-  const d = new Date(unixSec * 1000);
+  const d = new Date(normalizedSec * 1000);
   const y = d.getFullYear();
-  const nowY = new Date(nowMs).getFullYear();
+  const nowY = new Date(safeNowMs).getFullYear();
   const mm = String(d.getMonth() + 1).padStart(2, '0');
   const dd = String(d.getDate()).padStart(2, '0');
   const hh = String(d.getHours()).padStart(2, '0');
@@ -32,23 +35,39 @@ export function formatCount(num?: number): string {
   return String(num);
 }
 
+export function isSafeHttpUrl(raw?: string): boolean {
+  if (!raw) return false;
+  const trimmed = raw.trim();
+  if (!trimmed || /[\u0000-\u001f\u007f]/.test(trimmed)) return false;
+  try {
+    const parsed = new URL(trimmed);
+    return (
+      (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+      Boolean(parsed.hostname)
+    );
+  } catch {
+    return false;
+  }
+}
+
 export function resolvePortraitUrl(portrait?: string): string | undefined {
   if (!portrait) return undefined;
   const clean = portrait.trim();
   if (!clean) return undefined;
-  if (clean.startsWith('http://')) return clean.replace(/^http:\/\//i, 'https://');
-  if (clean.startsWith('https://')) return clean;
+  if (clean.startsWith('//')) return `https:${clean}`;
+  if (/^http:\/\//i.test(clean)) return clean.replace(/^http:\/\//i, 'https://');
+  if (/^https:\/\//i.test(clean)) return clean.replace(/^https:\/\//i, 'https://');
   return `https://gss0.bdstatic.com/6LZ1dD3d1sgCo2Kml5_Y_D3/sys/portrait/item/${clean}`;
 }
 
 export function resolveTiebaEmojiUrl(name?: string): string | undefined {
   if (!name) return undefined;
-  const clean = name.trim();
+  const clean = name.trim().toLowerCase();
   if (!clean) return undefined;
-  if (/^image_emoticon$/i.test(clean)) {
+  if (clean === 'image_emoticon') {
     return 'https://gsp0.baidu.com/5aAHeD3nKhI2p27j8IqW0jdnxx1xbK/tb/editor/images/client/image_emoticon1.png';
   }
-  if (/^image_emoticon\d+$/i.test(clean)) {
+  if (/^image_emoticon\d+$/.test(clean)) {
     return `https://gsp0.baidu.com/5aAHeD3nKhI2p27j8IqW0jdnxx1xbK/tb/editor/images/client/${clean}.png`;
   }
   return undefined;
@@ -57,24 +76,44 @@ export function resolveTiebaEmojiUrl(name?: string): string | undefined {
 export function upgradeHttps(url?: string): string {
   if (!url) return '';
   const trimmed = url.trim();
+  if (!trimmed) return '';
   if (trimmed.startsWith('//')) return `https:${trimmed}`;
-  if (trimmed.startsWith('http://')) return trimmed.replace(/^http:\/\//i, 'https://');
+  if (/^http:\/\//i.test(trimmed)) return trimmed.replace(/^http:\/\//i, 'https://');
+  if (/^https:\/\//i.test(trimmed)) return trimmed.replace(/^https:\/\//i, 'https://');
   return trimmed;
+}
+
+function safeDecodeCookieValue(val: string): string {
+  try {
+    return decodeURIComponent(val);
+  } catch {
+    return val;
+  }
+}
+
+function isValidCookieToken(val: string): boolean {
+  if (!val) return false;
+  // Strictly printable ASCII excluding whitespace, control chars, semicolons, and non-ASCII
+  return /^[\x21-\x3a\x3c-\x7e]+$/.test(val);
 }
 
 export function parseBaiduCookie(raw: string): { bduss: string; stoken?: string } | null {
   const cleaned = raw.trim();
   if (!cleaned) return null;
-  const bdussMatch = cleaned.match(/(?:^|;\s*)BDUSS=([^;\s]+)/i);
-  const stokenMatch = cleaned.match(/(?:^|;\s*)STOKEN=([^;\s]+)/i);
+  const bdussMatch = cleaned.match(/(?:^|[;\r\n\s])BDUSS=([^\s;]+)/i);
+  const stokenMatch = cleaned.match(/(?:^|[;\r\n\s])STOKEN=([^\s;]+)/i);
   if (bdussMatch?.[1]) {
-    return {
-      bduss: decodeURIComponent(bdussMatch[1]),
-      stoken: stokenMatch?.[1] ? decodeURIComponent(stokenMatch[1]) : undefined,
-    };
+    const bduss = safeDecodeCookieValue(bdussMatch[1]);
+    if (!isValidCookieToken(bduss)) return null;
+    if (stokenMatch?.[1]) {
+      const stoken = safeDecodeCookieValue(stokenMatch[1]);
+      if (!isValidCookieToken(stoken)) return null;
+      return { bduss, stoken };
+    }
+    return { bduss, stoken: undefined };
   }
-  // Allow pasting raw BDUSS token directly if no key=val format
-  if (!cleaned.includes('=') && cleaned.length >= 40) {
+  // Allow pasting raw BDUSS token directly if no key=val format and token is strictly safe ASCII
+  if (!cleaned.includes('=') && cleaned.length >= 40 && isValidCookieToken(cleaned)) {
     return { bduss: cleaned };
   }
   return null;
@@ -85,7 +124,7 @@ export function extractTidFromInput(raw: string): string | null {
   if (!t) return null;
   const parsed = parseTiebaInternalLink(t);
   if (parsed?.kind === 'thread') return parsed.tid;
-  if (/^\d{8,14}$/.test(t)) return t;
+  if (/^\d{6,15}$/.test(t)) return t;
   return null;
 }
 
@@ -108,9 +147,36 @@ function safeDecode(val: string): string {
   return cur;
 }
 
+function isAllowedTiebaHost(hostname: string): boolean {
+  const h = hostname.toLowerCase().replace(/\.$/, '');
+  if (!h || h.startsWith('.') || h.includes('..')) return false;
+  return (
+    h === 'tieba.baidu.com' ||
+    h.endsWith('.tieba.baidu.com') ||
+    h === 'tiebac.baidu.com' ||
+    h === 'wapp.baidu.com' ||
+    h === 'jump2.bdimg.com'
+  );
+}
+
+function isBaiduDomainHost(hostname: string): boolean {
+  const h = hostname.toLowerCase().replace(/\.$/, '');
+  if (!h || h.startsWith('.') || h.includes('..')) return false;
+  return isAllowedTiebaHost(h) || h === 'baidu.com' || h.endsWith('.baidu.com');
+}
+
+function parseOptionalPositivePage(raw?: string | number | null): number | undefined {
+  if (raw === undefined || raw === null || raw === '') return undefined;
+  const s = String(raw).trim();
+  if (!/^\d+$/.test(s)) return undefined;
+  const n = Number(s);
+  return Number.isFinite(n) && n >= 1 ? Math.floor(n) : undefined;
+}
+
 /**
  * Extracts a Baidu / Tieba short redirect URL (e.g. https://mr.baidu.com/r/xxxx)
  * from mixed WeChat/QQ share text when the URL requires HTTP 301/302 resolution to reveal tid.
+ * Strictly validates protocol, hostname whitelist, absence of userinfo/custom ports to prevent SSRF.
  */
 export function extractTiebaShortRedirectUrl(rawInput?: string): string | null {
   if (!rawInput) return null;
@@ -118,13 +184,23 @@ export function extractTiebaShortRedirectUrl(rawInput?: string): string | null {
   if (!matches) return null;
   for (const candidate of matches) {
     const cleaned = candidate.replace(/[,.!?;:)]+$/, '');
+    if (!cleaned || /\\/.test(cleaned)) continue;
     if (parseTiebaInternalLink(cleaned)) continue;
-    if (
-      /^https?:\/\/(?:mr\.baidu\.com|mbd\.baidu\.com|dwz\.cn|tieba\.baidu\.com\/mo\/q\/)/i.test(
-        cleaned
-      )
-    ) {
-      return cleaned;
+    let parsed: URL;
+    try {
+      parsed = new URL(cleaned);
+    } catch {
+      continue;
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') continue;
+    if (parsed.username || parsed.password || parsed.port) continue;
+    const host = parsed.hostname.toLowerCase().replace(/\.$/, '');
+    const pathLower = parsed.pathname.toLowerCase();
+    const isShortRedirect =
+      ((host === 'mr.baidu.com' || host === 'mbd.baidu.com') && parsed.pathname.length > 1) ||
+      (host === 'tieba.baidu.com' && pathLower.startsWith('/mo/q/'));
+    if (isShortRedirect) {
+      return parsed.href;
     }
   }
   return null;
@@ -142,35 +218,18 @@ export function buildTiebaRouteFromLink(target: TiebaInternalLink): string {
   return `/topic/${encodeURIComponent(target.topicId)}?name=${encodeURIComponent(target.topicName)}`;
 }
 
-/**
- * Parse internal Tieba links, official Baidu Tieba wakeup schemes (com.baidu.tieba://, tieba://, tbpb://, tbfrs://),
- * mobile share pages (c.tieba.baidu.com, jump2.bdimg.com, wapp.baidu.com), and mixed WeChat/QQ share copy-text
- * so shared links open directly inside our app instead of redirecting to Baidu's APK download page.
- */
-export function parseTiebaInternalLink(rawUrl?: string): TiebaInternalLink | null {
-  if (!rawUrl) return null;
-  let url = rawUrl.trim();
+function parseSingleTiebaUrl(rawUrl: string, depth: number): TiebaInternalLink | null {
+  const url = rawUrl.trim();
   if (!url) return null;
-
-  // If input is mixed share text (e.g. "【百度贴吧】神贴 https://tieba.baidu.com/p/9123456789?share=9105 快看"),
-  // extract the embedded scheme or http(s) URL first.
-  if (/\s/.test(url) || (!/^[a-z][a-z0-9+.-]*:\/\//i.test(url) && url.includes('://'))) {
-    const embedded = url.match(
-      /(?:com\.baidu\.tieba|tiebaliquidapp|tieba|tbpb|tbfrs|https?):\/\/[^\s"'<>【】（）()，。！？、；：《》“”‘’]+/i
-    );
-    if (embedded?.[0]) {
-      url = embedded[0].replace(/[，。！？、；：,.!?;:）)]+$/, '');
-    }
-  }
 
   // Handle our own app scheme: tiebaliquidapp://thread/123456 or tiebaliquidapp://bar/xxx
   const selfThread = url.match(/^tiebaliquidapp:\/\/thread\/(\d{6,15})/i);
   if (selfThread?.[1]) {
-    const pnM = url.match(/[?&]page=(\d+)/i);
+    const pnM = url.match(/[?&](?:page|pn)=(\d+)/i);
     return {
       kind: 'thread',
       tid: selfThread[1],
-      page: pnM?.[1] ? Math.max(1, Number(pnM[1]) || 1) : undefined,
+      page: parseOptionalPositivePage(pnM?.[1]),
     };
   }
   const selfBar = url.match(/^tiebaliquidapp:\/\/bar\/([^/?#]+)/i);
@@ -180,93 +239,216 @@ export function parseTiebaInternalLink(rawUrl?: string): TiebaInternalLink | nul
   }
 
   // 0. Official Baidu Tieba wakeup URI schemes:
-  //    com.baidu.tieba://unidispatch/pb?tid=9123456789 or params=%7B%22tid%22%3A%229123456789%22%7D
+  //    com.baidu.tieba://unidispatch/pb?tid=9123456789 or params=%7B%22tid%22%3A%229123456789%22%2C%22pn%22%3A2%7D
   //    com.baidu.tieba://unidispatch/frs?kw=%E5%AD%99%E7%AC%91%E5%B7%9D
   //    tieba://pb/9123456789 | tbpb://tieba.baidu.com/tid=9123456789 | tbfrs://...
   if (/^(?:com\.baidu\.tieba|tieba|tbpb|tbfrs):\/\//i.test(url)) {
     const decodedWhole = safeDecode(url);
 
-    const directSchemeTid =
-      url.match(/[?&](?:tid|kz|thread_id)=(\d{6,15})/i)?.[1] ||
-      decodedWhole.match(/(?:[?&]|["'])(?:tid|kz|thread_id)(?:["']\s*:\s*["']?|=)(\d{6,15})/i)?.[1] ||
-      decodedWhole.match(/(?:\/pb\/|\/p\/)(\d{6,15})/i)?.[1];
-    if (directSchemeTid) {
-      const pnMatch = decodedWhole.match(/[?&](?:pn|page)=(\d+)/i);
-      return {
-        kind: 'thread',
-        tid: directSchemeTid,
-        page: pnMatch?.[1] ? Math.max(1, Number(pnMatch[1]) || 1) : undefined,
-      };
-    }
-
-    const schemeKwRaw =
-      url.match(/[?&](?:kw|fname|word|forum_name)=([^&#]+)/i)?.[1] ||
-      decodedWhole.match(/["'](?:kw|fname|forum_name)["']\s*:\s*["']([^"']+)["']/i)?.[1];
-    if (schemeKwRaw) {
-      const kw = safeDecode(schemeKwRaw.replace(/\+/g, ' ')).trim();
-      if (kw) return { kind: 'bar', kw };
-    }
-  }
-
-  // Unwrap Baidu checkurl / safecheck / jump redirect wrappers if they contain a nested url/target param
-  try {
-    if (/checkurl|safecheck|mo\/q\/checkurl/i.test(url)) {
-      const m = url.match(/[?&](?:url|target|u)=([^&#]+)/i);
-      if (m?.[1]) {
-        const decoded = safeDecode(m[1]);
-        if (/^(?:https?|com\.baidu\.tieba|tieba):\/\//i.test(decoded)) {
-          return parseTiebaInternalLink(decoded);
+    // Parse embedded JSON params={"tid":...,"pn":2,"kw":...} when present
+    let jsonParams: Record<string, unknown> | null = null;
+    const rawParamsMatch = url.match(/[?&]params=([^&#]+)/i);
+    if (rawParamsMatch?.[1]) {
+      let candidate = rawParamsMatch[1];
+      for (let i = 0; i < 3; i++) {
+        try {
+          const parsedJson: unknown = JSON.parse(candidate);
+          if (parsedJson && typeof parsedJson === 'object' && !Array.isArray(parsedJson)) {
+            jsonParams = parsedJson as Record<string, unknown>;
+            break;
+          }
+        } catch {
+          // Try decoding one URL-encoded layer at a time
+        }
+        try {
+          const next = decodeURIComponent(candidate.replace(/\+/g, ' '));
+          if (next === candidate) break;
+          candidate = next;
+        } catch {
+          break;
         }
       }
     }
-  } catch {
-    // ignore malformed percent encoding
-  }
 
-  // 1. Thread URL: /p/12345678 across tieba.baidu.com, c.tieba.baidu.com, tiebac.baidu.com, jump2.bdimg.com, wapp.baidu.com
-  const pMatch = url.match(
-    /(?:^|\/\/[^/]*(?:tieba\.baidu\.com|bdimg\.com|tiebac\.baidu\.com|wapp\.baidu\.com))\/p\/(\d{6,15})/i
-  );
-  if (pMatch?.[1]) {
-    const pnMatch = url.match(/[?&](?:pn|page)=(\d+)/i);
-    return {
-      kind: 'thread',
-      tid: pMatch[1],
-      page: pnMatch?.[1] ? Math.max(1, Number(pnMatch[1]) || 1) : undefined,
-    };
-  }
+    const jsonTidRaw = jsonParams
+      ? String(jsonParams.tid ?? jsonParams.kz ?? jsonParams.thread_id ?? '').trim()
+      : '';
+    const jsonTid = /^\d{6,15}$/.test(jsonTidRaw) ? jsonTidRaw : undefined;
 
-  const isTiebaHost =
-    /(?:^|\/\/)[^/]*(?:tieba\.baidu\.com|tiebac\.baidu\.com|wapp\.baidu\.com|bdimg\.com)/i.test(
-      url
-    );
-  if (isTiebaHost) {
-    const kzMatch = url.match(/[?&](?:kz|tid|z)=(\d{6,15})/i);
-    if (kzMatch?.[1]) {
-      const pnMatch = url.match(/[?&](?:pn|page)=(\d+)/i);
+    const directSchemeTid =
+      jsonTid ||
+      url.match(/[?&/](?:tid|kz|thread_id)=(\d{6,15})(?:$|[&#/?])/i)?.[1] ||
+      decodedWhole.match(/(?:[?&/]|["'])(?:tid|kz|thread_id)(?:["']\s*:\s*["']?|=)(\d{6,15})/i)?.[1] ||
+      decodedWhole.match(/(?:\/pb\/|\/p\/)(\d{6,15})(?:$|[&#/?])/i)?.[1];
+    if (directSchemeTid) {
+      const jsonPn = jsonParams ? parseOptionalPositivePage(jsonParams.pn as string | number | undefined) ?? parseOptionalPositivePage(jsonParams.page as string | number | undefined) : undefined;
+      const pnMatch =
+        decodedWhole.match(/[?&](?:pn|page)=(\d+)/i)?.[1] ||
+        decodedWhole.match(/["'](?:pn|page)["']\s*:\s*["']?(\d+)["']?/i)?.[1];
       return {
         kind: 'thread',
-        tid: kzMatch[1],
-        page: pnMatch?.[1] ? Math.max(1, Number(pnMatch[1]) || 1) : undefined,
+        tid: directSchemeTid,
+        page: jsonPn ?? parseOptionalPositivePage(pnMatch),
       };
     }
 
-    // 2. Hot topic link
-    if (/\/hottopic\/browse\/hottopic/i.test(url)) {
-      const idM = url.match(/[?&]topic_id=([^&#]+)/i);
-      const nameM = url.match(/[?&]topic_name=([^&#]+)/i);
-      const topicId = idM?.[1] ? safeDecode(idM[1]) : '';
-      const topicName = nameM?.[1] ? safeDecode(nameM[1].replace(/\+/g, ' ')) : '';
-      if (topicId || topicName) {
-        return { kind: 'topic', topicId: topicId || topicName, topicName: topicName || topicId };
-      }
+    const jsonKwRaw = jsonParams
+      ? [jsonParams.kw, jsonParams.fname, jsonParams.word, jsonParams.forum_name]
+          .map((v) => (typeof v === 'string' || typeof v === 'number' ? String(v).trim() : ''))
+          .find(Boolean) || ''
+      : '';
+    if (jsonKwRaw) {
+      return { kind: 'bar', kw: jsonKwRaw };
     }
 
-    // 3. Bar / Forum link: /f?kw=xxx or ?fname=xxx
-    const kwMatch = url.match(/[?&](?:kw|fname|word)=([^&#]+)/i);
-    if (kwMatch?.[1]) {
-      const kw = safeDecode(kwMatch[1].replace(/\+/g, ' ')).trim();
+    const rawQueryKw = url.match(/[?&/](?:kw|fname|word|forum_name)=([^&#]+)/i)?.[1];
+    if (rawQueryKw) {
+      const kw = safeDecode(rawQueryKw.replace(/\+/g, ' ')).trim();
       if (kw) return { kind: 'bar', kw };
+    }
+
+    const decodedJsonKw = decodedWhole
+      .match(/["'](?:kw|fname|word|forum_name)["']\s*:\s*["']([^"']+)["']/i)?.[1]
+      ?.trim();
+    if (decodedJsonKw) {
+      return { kind: 'bar', kw: decodedJsonKw };
+    }
+    return null;
+  }
+
+  // Relative /p/<tid> path (no host)
+  if (/^\/p\/\d{6,15}(?:$|[/?#])/i.test(url)) {
+    const relMatch = url.match(/^\/p\/(\d{6,15})/i);
+    if (relMatch?.[1]) {
+      const pnM = url.match(/[?&](?:pn|page)=(\d+)/i);
+      return {
+        kind: 'thread',
+        tid: relMatch[1],
+        page: parseOptionalPositivePage(pnM?.[1]),
+      };
+    }
+  }
+
+  // Strictly parse HTTP/HTTPS URLs with `new URL()` and verify hostname boundaries
+  if (!/^https?:\/\//i.test(url)) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+  if (parsed.username || parsed.password) return null;
+
+  const host = parsed.hostname.toLowerCase().replace(/\.$/, '');
+
+  // Unwrap Baidu checkurl / safecheck redirect wrappers ONLY under Baidu domains, with max recursion depth 3
+  if (
+    depth < 3 &&
+    isBaiduDomainHost(host) &&
+    /(?:checkurl|safecheck|mo\/q\/checkurl)/i.test(parsed.pathname)
+  ) {
+    const nested =
+      parsed.searchParams.get('url') ||
+      parsed.searchParams.get('target') ||
+      parsed.searchParams.get('u');
+    if (nested) {
+      const allowedSchemeRe =
+        /^(?:https?|com\.baidu\.tieba|tiebaliquidapp|tieba|tbpb|tbfrs):\/\//i;
+      let decoded = nested.trim();
+      for (let i = 0; i < 2 && !allowedSchemeRe.test(decoded); i++) {
+        try {
+          const next = decodeURIComponent(decoded).trim();
+          if (next === decoded) break;
+          decoded = next;
+        } catch {
+          break;
+        }
+      }
+      if (allowedSchemeRe.test(decoded)) {
+        return parseSingleTiebaUrl(decoded, depth + 1);
+      }
+    }
+  }
+
+  if (!isAllowedTiebaHost(host)) return null;
+
+  const pageFromQuery = parseOptionalPositivePage(
+    parsed.searchParams.get('pn') || parsed.searchParams.get('page')
+  );
+
+  // 1. Thread URL: /p/12345678
+  const pMatch = parsed.pathname.match(/(?:^|\/)p\/(\d{6,15})(?:\/|$)/i);
+  if (pMatch?.[1]) {
+    return {
+      kind: 'thread',
+      tid: pMatch[1],
+      page: pageFromQuery,
+    };
+  }
+
+  // Thread query: ?kz= / ?tid= / ?z=
+  const kzRaw = (
+    parsed.searchParams.get('kz') ||
+    parsed.searchParams.get('tid') ||
+    parsed.searchParams.get('z') ||
+    ''
+  ).trim();
+  if (/^\d{6,15}$/.test(kzRaw)) {
+    return {
+      kind: 'thread',
+      tid: kzRaw,
+      page: pageFromQuery,
+    };
+  }
+
+  // 2. Hot topic link
+  if (/\/hottopic\/browse\/hottopic/i.test(parsed.pathname)) {
+    const topicId = safeDecode(parsed.searchParams.get('topic_id') || '').trim();
+    const topicName = safeDecode(parsed.searchParams.get('topic_name') || '').trim();
+    if (topicId || topicName) {
+      return { kind: 'topic', topicId: topicId || topicName, topicName: topicName || topicId };
+    }
+  }
+
+  // 3. Bar / Forum link: /f?kw=xxx or ?fname=xxx or ?word=xxx
+  const kwRaw =
+    parsed.searchParams.get('kw') ||
+    parsed.searchParams.get('fname') ||
+    parsed.searchParams.get('word');
+  if (kwRaw) {
+    const kw = safeDecode(kwRaw).trim();
+    if (kw) return { kind: 'bar', kw };
+  }
+
+  return null;
+}
+
+/**
+ * Parse internal Tieba links, official Baidu Tieba wakeup schemes (com.baidu.tieba://, tieba://, tbpb://, tbfrs://),
+ * mobile share pages (c.tieba.baidu.com, jump2.bdimg.com, wapp.baidu.com), and mixed WeChat/QQ share copy-text
+ * so shared links open directly inside our app instead of redirecting to Baidu's APK download page.
+ */
+export function parseTiebaInternalLink(rawUrl?: string): TiebaInternalLink | null {
+  if (!rawUrl) return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+
+  // Direct parse when input is a single URL or relative path without whitespace
+  if (!/\s/.test(trimmed)) {
+    const direct = parseSingleTiebaUrl(trimmed, 0);
+    if (direct) return direct;
+  }
+
+  // Mixed text with one or multiple embedded URLs: scan ALL candidate URLs in order
+  const candidates = trimmed.match(
+    /(?:com\.baidu\.tieba|tiebaliquidapp|tieba|tbpb|tbfrs|https?):\/\/[^\s"'<>【】（）()，。！？、；：《》“”‘’]+/gi
+  );
+  if (candidates) {
+    for (const rawCandidate of candidates) {
+      const cleaned = rawCandidate.replace(/[，。！？、；：,.!?;:）)]+$/, '');
+      const parsed = parseSingleTiebaUrl(cleaned, 0);
+      if (parsed) return parsed;
     }
   }
 
@@ -368,10 +550,19 @@ export function matchesBlockedKeyword(text: string, blockedKeywords: string[]): 
   });
 }
 
+function toPositivePicDimension(val: unknown, fallback: number): number {
+  const n = Number(val);
+  if (!Number.isFinite(n) || n <= 0) return fallback;
+  return Math.max(1, Math.round(n));
+}
+
 export function formatTiebaPicTag(picId: string, width = 800, height = 600): string {
-  const cleanId = picId.trim();
-  const w = Math.max(1, Math.round(Number(width) || 800));
-  const h = Math.max(1, Math.round(Number(height) || 600));
+  const cleanId = String(picId || '')
+    .trim()
+    .replace(/[\s,()#]+/g, '');
+  if (!cleanId) return '';
+  const w = toPositivePicDimension(width, 800);
+  const h = toPositivePicDimension(height, 600);
   return `#(pic,${cleanId},${w},${h})`;
 }
 
@@ -381,7 +572,11 @@ export function appendTiebaPicturesToContent(
 ): string {
   const trimmed = content.trim();
   if (!pics.length) return trimmed;
-  const picTags = pics.map((p) => formatTiebaPicTag(p.picId, p.width, p.height)).join('\n');
+  const picTags = pics
+    .map((p) => formatTiebaPicTag(p.picId, p.width, p.height))
+    .filter(Boolean)
+    .join('\n');
+  if (!picTags) return trimmed;
   return trimmed ? `${trimmed}\n${picTags}` : picTags;
 }
 

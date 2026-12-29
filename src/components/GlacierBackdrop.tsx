@@ -1,5 +1,5 @@
 import { Image as ExpoImage } from 'expo-image';
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import { StyleSheet, View } from 'react-native';
 
 import {
@@ -32,47 +32,88 @@ export const BUILTIN_WALLPAPERS: Array<{
   },
 ];
 
-export function GlacierBackdrop() {
-  const { palette, isDark, backgroundPref } = useApp();
+function getThemeFallbackColor(isDark: boolean, isWarm: boolean): string {
+  if (isWarm) return isDark ? '#140F0B' : '#F5E9D6';
+  return isDark ? '#0C1524' : '#E6F1FC';
+}
 
-  if (backgroundPref.kind === 'custom' && backgroundPref.uri) {
+function getFallbackPresetWallpaper(isDark: boolean, isWarm: boolean) {
+  const targetId: WallpaperPresetId = isWarm
+    ? isDark
+      ? 'wall-warm-amber'
+      : 'wall-warm-sunset'
+    : 'wall-glacier';
+  return BUILTIN_WALLPAPERS.find((w) => w.id === targetId) || BUILTIN_WALLPAPERS[0];
+}
+
+function GlacierBackdropInner() {
+  const { palette, isDark, isWarm, backgroundPref } = useApp();
+  const [customLoadFailed, setCustomLoadFailed] = useState(false);
+  const [presetLoadFailed, setPresetLoadFailed] = useState(false);
+
+  const customUri = backgroundPref.kind === 'custom' ? backgroundPref.uri : '';
+  const presetId: WallpaperPresetId =
+    backgroundPref.kind === 'preset' ? backgroundPref.id : 'wall-glacier';
+
+  useEffect(() => {
+    setCustomLoadFailed(false);
+  }, [customUri]);
+
+  useEffect(() => {
+    setPresetLoadFailed(false);
+  }, [presetId, isDark, isWarm, customLoadFailed]);
+
+  const fallbackSolidBg = getThemeFallbackColor(isDark, isWarm);
+
+  if (backgroundPref.kind === 'custom' && customUri && !customLoadFailed) {
     return (
-      <View pointerEvents="none" style={styles.fill}>
+      <View pointerEvents="none" style={[styles.fill, { backgroundColor: fallbackSolidBg }]}>
         <ExpoImage
-          source={{ uri: backgroundPref.uri }}
+          source={{ uri: customUri }}
           style={styles.fill}
           contentFit="cover"
           cachePolicy="memory-disk"
+          onError={() => setCustomLoadFailed(true)}
         />
         <View style={[styles.fill, { backgroundColor: palette.wallpaperOverlay }]} />
       </View>
     );
   }
 
-  const presetId = backgroundPref.kind === 'preset' ? backgroundPref.id : 'wall-glacier';
-  const solid = SOLID_WALLPAPER_PRESETS.find((s) => s.id === presetId);
-  if (solid) {
-    return (
-      <View
-        pointerEvents="none"
-        style={[styles.fill, { backgroundColor: isDark ? solid.darkColor : solid.lightColor }]}
-      />
-    );
+  if (backgroundPref.kind === 'preset') {
+    const solid = SOLID_WALLPAPER_PRESETS.find((s) => s.id === presetId);
+    if (solid) {
+      return (
+        <View
+          pointerEvents="none"
+          style={[styles.fill, { backgroundColor: isDark ? solid.darkColor : solid.lightColor }]}
+        />
+      );
+    }
   }
 
-  const wall = BUILTIN_WALLPAPERS.find((w) => w.id === presetId) || BUILTIN_WALLPAPERS[0];
+  const wall =
+    backgroundPref.kind === 'custom'
+      ? getFallbackPresetWallpaper(isDark, isWarm)
+      : BUILTIN_WALLPAPERS.find((w) => w.id === presetId) || BUILTIN_WALLPAPERS[0];
+
   return (
-    <View pointerEvents="none" style={styles.fill}>
-      <ExpoImage
-        source={wall.source}
-        style={styles.fill}
-        contentFit="cover"
-        cachePolicy="memory-disk"
-      />
+    <View pointerEvents="none" style={[styles.fill, { backgroundColor: fallbackSolidBg }]}>
+      {!presetLoadFailed ? (
+        <ExpoImage
+          source={wall.source}
+          style={styles.fill}
+          contentFit="cover"
+          cachePolicy="memory-disk"
+          onError={() => setPresetLoadFailed(true)}
+        />
+      ) : null}
       <View style={[styles.fill, { backgroundColor: palette.wallpaperOverlay }]} />
     </View>
   );
 }
+
+export const GlacierBackdrop = React.memo(GlacierBackdropInner);
 
 const styles = StyleSheet.create({
   fill: {

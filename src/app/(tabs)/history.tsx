@@ -12,6 +12,7 @@ import {
   TextInput,
   View,
 } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { ANDROID_SAFE_TEXT_PROPS } from '@/constants/textSafety';
 import { getCardShadow } from '@/constants/tiebaTheme';
@@ -21,6 +22,7 @@ import { formatTiebaTime } from '@/services/tiebaHelpers';
 
 export default function HistoryScreen() {
   const router = useRouter();
+  const insets = useSafeAreaInsets();
   const { history, removeHistory, clearHistory, palette } = useApp();
   const { onScroll: handleTabBarScroll } = useTabBarScroll();
   const [filter, setFilter] = useState('');
@@ -42,14 +44,21 @@ export default function HistoryScreen() {
   const filtered = useMemo(() => {
     const q = filter.trim().toLowerCase();
     if (!q) return history;
-    return history.filter(
-      (h) =>
-        h.title.toLowerCase().includes(q) ||
-        h.forumName.toLowerCase().includes(q) ||
-        h.authorName.toLowerCase().includes(q) ||
-        h.tid.includes(q)
-    );
+    return history.filter((h) => {
+      const title = typeof h?.title === 'string' ? h.title.toLowerCase() : '';
+      const forumName = typeof h?.forumName === 'string' ? h.forumName.toLowerCase() : '';
+      const authorName = typeof h?.authorName === 'string' ? h.authorName.toLowerCase() : '';
+      const tid = typeof h?.tid === 'string' ? h.tid : String(h?.tid ?? '');
+      return (
+        title.includes(q) ||
+        forumName.includes(q) ||
+        authorName.includes(q) ||
+        tid.includes(q)
+      );
+    });
   }, [history, filter]);
+
+  const listBottomPadding = 96 + insets.bottom;
 
   const confirmClear = () => {
     if (history.length === 0) return;
@@ -104,7 +113,10 @@ export default function HistoryScreen() {
       <FlatList
         data={filtered}
         keyExtractor={(item) => item.tid}
-        contentContainerStyle={filtered.length === 0 ? styles.emptyContainer : styles.listContent}
+        contentContainerStyle={[
+          filtered.length === 0 ? styles.emptyContainer : styles.listContent,
+          { paddingBottom: listBottomPadding },
+        ]}
         onScroll={handleTabBarScroll}
         scrollEventThrottle={16}
         renderItem={({ item }) => (
@@ -115,8 +127,8 @@ export default function HistoryScreen() {
                 params: {
                   tid: item.tid,
                   page: String(item.lastReadPage || 1),
-                  title: item.title,
-                  kw: item.forumName,
+                  title: item.title || '',
+                  kw: item.forumName || '',
                 },
               })
             }
@@ -131,22 +143,31 @@ export default function HistoryScreen() {
           >
             <View style={styles.cardTop}>
               <View style={[styles.barTag, { backgroundColor: palette.accentSoft }]}>
-                <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.barTagText, { color: palette.accent }]}>
+                <Text
+                  {...ANDROID_SAFE_TEXT_PROPS}
+                  numberOfLines={1}
+                  ellipsizeMode="tail"
+                  style={[styles.barTagText, { color: palette.accent }]}
+                >
                   {item.forumName ? `${item.forumName}吧` : '贴吧'}
                 </Text>
               </View>
-              <Text style={[styles.timeText, { color: palette.textMuted }]}>
-                {formatTiebaTime(Math.floor(item.visitedAt / 1000))}
+              <Text
+                {...ANDROID_SAFE_TEXT_PROPS}
+                numberOfLines={1}
+                style={[styles.timeText, { color: palette.textMuted }]}
+              >
+                {formatTiebaTime(Math.floor((item.visitedAt || 0) / 1000))}
               </Text>
             </View>
 
             <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.subject, { color: palette.text }]} numberOfLines={2}>
-              {item.title}
+              {item.title || '无标题帖子'}
             </Text>
 
             <View style={styles.cardBottom}>
               <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.meta, { color: palette.textMuted }]} numberOfLines={1}>
-                {item.authorName} · {item.replyNum} 回复 · 上次看到第 {item.lastReadPage || 1} 页
+                {item.authorName || '匿名吧友'} · {item.replyNum ?? 0} 回复 · 上次看到第 {item.lastReadPage || 1} 页
               </Text>
               <Pressable
                 onPress={(e) => {
@@ -237,8 +258,11 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
+    gap: 8,
   },
   barTag: {
+    maxWidth: '100%',
+    flexShrink: 1,
     paddingHorizontal: 8,
     paddingVertical: 2.5,
     borderRadius: 8,
@@ -247,9 +271,11 @@ const styles = StyleSheet.create({
     fontSize: 11,
     fontWeight: '700',
     paddingRight: 2,
+    flexShrink: 1,
   },
   timeText: {
     fontSize: 11,
+    flexShrink: 0,
   },
   subject: {
     fontSize: 15,

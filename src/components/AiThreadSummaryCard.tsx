@@ -1,5 +1,5 @@
 import { Ionicons } from '@expo/vector-icons';
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { ActivityIndicator, Pressable, StyleSheet, Text, View } from 'react-native';
 
 import { ANDROID_SAFE_TEXT_PROPS } from '@/constants/textSafety';
@@ -43,7 +43,11 @@ export function AiThreadSummaryCard({
   const { palette } = useApp();
   const [tab, setTab] = useState<SummaryTab>('summary');
 
-  if (!visible) return null;
+  useEffect(() => {
+    setTab('summary');
+  }, [data]);
+
+  if (!visible || (!loading && !error && !data)) return null;
 
   const latencySec =
     data?.latencyMs && data.latencyMs > 0 ? ` · ${(data.latencyMs / 1000).toFixed(1)}s` : '';
@@ -191,10 +195,25 @@ export function AiThreadSummaryCard({
                         {b.floors.map((fl) => (
                           <Pressable
                             key={`fl_${idx}_${fl}`}
-                            onPress={() => onJumpFloor?.(fl)}
-                            style={[styles.floorChip, { backgroundColor: palette.accentSoft }]}
+                            disabled={!onJumpFloor}
+                            onPress={onJumpFloor ? () => onJumpFloor(fl) : undefined}
+                            style={[
+                              styles.floorChip,
+                              {
+                                backgroundColor: onJumpFloor
+                                  ? palette.accentSoft
+                                  : palette.surfaceAlt,
+                              },
+                            ]}
                           >
-                            <Text style={[styles.floorChipText, { color: palette.accent }]}>
+                            <Text
+                              style={[
+                                styles.floorChipText,
+                                {
+                                  color: onJumpFloor ? palette.accent : palette.textMuted,
+                                },
+                              ]}
+                            >
                               {fl <= 1 ? '主楼' : `${fl}楼`}
                             </Text>
                           </Pressable>

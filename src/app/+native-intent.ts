@@ -1,19 +1,8 @@
 import {
   markAndCheckDuplicateTiebaRoute,
   resolveIncomingTiebaTarget,
+  sanitizeExternalDeepLinkRoute,
 } from '@/services/deepLinkState';
-
-const INTERNAL_ROUTE_PREFIXES = [
-  '/(tabs)',
-  '/thread/',
-  '/bar/',
-  '/topic/',
-  '/user/',
-  '/compose',
-  '/keywords',
-  '/web-view',
-  '/login',
-];
 
 export async function redirectSystemPath({
   path,
@@ -25,9 +14,11 @@ export async function redirectSystemPath({
     const raw = (path || '').trim();
     if (!raw || raw === '/') return '/';
 
-    if (INTERNAL_ROUTE_PREFIXES.some((prefix) => raw.startsWith(prefix))) {
-      markAndCheckDuplicateTiebaRoute(raw);
-      return raw;
+    // Allow only strictly validated, normalized external routes (/thread/^\d+$/, /bar/..., /topic/...)
+    const safeDirectRoute = sanitizeExternalDeepLinkRoute(raw);
+    if (safeDirectRoute) {
+      markAndCheckDuplicateTiebaRoute(safeDirectRoute);
+      return safeDirectRoute;
     }
 
     const resolved = await resolveIncomingTiebaTarget(raw);

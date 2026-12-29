@@ -1,8 +1,8 @@
 import { Ionicons } from '@expo/vector-icons';
 import { Image as ExpoImage } from 'expo-image';
 import * as ImagePicker from 'expo-image-picker';
-import { Stack, useLocalSearchParams, useRouter } from 'expo-router';
-import React, { useRef, useState } from 'react';
+import { Stack, useLocalSearchParams, usePreventRemove, useRouter } from 'expo-router';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -40,6 +40,52 @@ interface PendingPhoto {
 }
 
 const MAX_PHOTOS = 9;
+const MAX_TITLE_LENGTH = 31;
+const MIN_TITLE_LENGTH = 2;
+
+function safeDecodeParam(raw?: string | string[]): string {
+  const val = Array.isArray(raw) ? raw[0] : raw;
+  if (!val) return '';
+  try {
+    return decodeURIComponent(val);
+  } catch {
+    return val;
+  }
+}
+
+function parseInitialPhotos(raw?: string | string[]): PendingPhoto[] {
+  const decoded = safeDecodeParam(raw).trim();
+  if (!decoded) return [];
+  try {
+    const parsed: unknown = JSON.parse(decoded);
+    if (!Array.isArray(parsed)) return [];
+    const seen = new Set<string>();
+    const out: PendingPhoto[] = [];
+    for (let i = 0; i < parsed.length && out.length < MAX_PHOTOS; i++) {
+      const item = parsed[i];
+      if (!item || typeof item !== 'object') continue;
+      const obj = item as Record<string, unknown>;
+      const uri = typeof obj.uri === 'string' ? obj.uri.trim() : '';
+      if (!uri || seen.has(uri)) continue;
+      seen.add(uri);
+      out.push({
+        id:
+          typeof obj.id === 'string' && obj.id.trim()
+            ? obj.id.trim()
+            : `init_${Date.now()}_${i}`,
+        uri,
+        width: typeof obj.width === 'number' && Number.isFinite(obj.width) ? obj.width : undefined,
+        height:
+          typeof obj.height === 'number' && Number.isFinite(obj.height) ? obj.height : undefined,
+        mimeType: typeof obj.mimeType === 'string' ? obj.mimeType : undefined,
+        fileName: typeof obj.fileName === 'string' ? obj.fileName : undefined,
+      });
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
 
 export default function ComposeScreen() {
   const params = useLocalSearchParams<{
@@ -54,6 +100,7 @@ export default function ComposeScreen() {
     quotePreview?: string;
     floor?: string;
     initialDraft?: string;
+    initialImages?: string;
   }>();
 
   const router = useRouter();
@@ -61,29 +108,128 @@ export default function ComposeScreen() {
   const { palette, session } = useApp();
   const bodyInputRef = useRef<React.ComponentRef<typeof TextInput> | null>(null);
 
-  const mode = params.mode || 'reply';
-  const kw = params.kw ? decodeURIComponent(params.kw) : '';
-  const fid = params.fid ? decodeURIComponent(params.fid) : '';
-  const tid = params.tid ? decodeURIComponent(params.tid) : '';
-  const threadTitle = params.threadTitle ? decodeURIComponent(params.threadTitle) : '';
-  const quotePid = params.quotePid ? decodeURIComponent(params.quotePid) : '';
-  const replySpid = params.replySpid ? decodeURIComponent(params.replySpid) : '';
-  const replyToAuthor = params.replyToAuthor ? decodeURIComponent(params.replyToAuthor) : '';
-  const quotePreview = params.quotePreview ? decodeURIComponent(params.quotePreview) : '';
-  const initialDraft = params.initialDraft ? decodeURIComponent(params.initialDraft) : '';
-  const floorLabel = params.floor ? `${params.floor}楼` : '';
+  const rawMode = Array.isArray(params.mode) ? params.mode[0] : params.mode;
+  const mode: 'thread' | 'reply' | 'subreply' =
+    rawMode === 'thread' || rawMode === 'subreply' ? rawMode : 'reply';
+  const kw = safeDecodeParam(params.kw).trim();
+  const fid = safeDecodeParam(params.fid).trim();
+  const tid = safeDecodeParam(params.tid).trim();
+  const threadTitle = safeDecodeParam(params.threadTitle);
+  const quotePid = safeDecodeParam(params.quotePid).trim();
+  const replySpid = safeDecodeParam(params.replySpid).trim();
+  const replyToAuthor = safeDecodeParam(params.replyToAuthor);
+  const quotePreview = safeDecodeParam(params.quotePreview);
+  const initialDraft = safeDecodeParam(params.initialDraft);
+  const initialPhotos = useMemo(() => parseInitialPhotos(params.initialImages), [params.initialImages]);
+  const floorRaw = safeDecodeParam(params.floor).trim();
+  const floorLabel = floorRaw && floorRaw !== '0' ? `${floorRaw}楼` : '';
 
   const [title, setTitle] = useState('');
   const [content, setContent] = useState(initialDraft);
-  const [photos, setPhotos] = useState<PendingPhoto[]>([]);
+  const [photos, setPhotos] = useState<PendingPhoto[]>(initialPhotos);
   const [panelOpen, setPanelOpen] = useState(false);
   const [panelTab, setPanelTab] = useState<EmojiPanelTab>('emoji');
   const [submitting, setSubmitting] = useState(false);
+  const [submitted, setSubmitted] = useState(false);
   const [statusText, setStatusText] = useState('');
+
+  const mountedRef = useRef(true);
+  const submittingRef = useRef(false);
+  const pickingRef = useRef(false);
+  const contentRef = useRef(content);
+  contentRef.current = content;
+  const photosRef = useRef(photos);
+  photosRef.current = photos;
+  const selectionRef = useRef<{ start: number; end: number }>({
+    start: initialDraft.length,
+    end: initialDraft.length,
+  });
+  const ignoreNextSelectionRef = useRef(false);
+  const keyboardVisibleRef = useRef(false);
+  const pendingPanelTabRef = useRef<EmojiPanelTab | null>(null);
+  const panelOpenRef = useRef(panelOpen);
+  panelOpenRef.current = panelOpen;
+  const panelSwitchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const focusTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const clearTimers = useCallback(() => {
+    if (panelSwitchTimerRef.current !== null) {
+      clearTimeout(panelSwitchTimerRef.current);
+      panelSwitchTimerRef.current = null;
+    }
+    if (focusTimerRef.current !== null) {
+      clearTimeout(focusTimerRef.current);
+      focusTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      clearTimers();
+    };
+  }, [clearTimers]);
+
+  useEffect(() => {
+    const showSub = Keyboard.addListener('keyboardDidShow', () => {
+      keyboardVisibleRef.current = true;
+      pendingPanelTabRef.current = null;
+      if (panelSwitchTimerRef.current !== null) {
+        clearTimeout(panelSwitchTimerRef.current);
+        panelSwitchTimerRef.current = null;
+      }
+      if (panelOpenRef.current && mountedRef.current) {
+        setPanelOpen(false);
+      }
+    });
+    const hideSub = Keyboard.addListener('keyboardDidHide', () => {
+      keyboardVisibleRef.current = false;
+      if (pendingPanelTabRef.current && mountedRef.current) {
+        const nextTab = pendingPanelTabRef.current;
+        pendingPanelTabRef.current = null;
+        if (panelSwitchTimerRef.current !== null) {
+          clearTimeout(panelSwitchTimerRef.current);
+          panelSwitchTimerRef.current = null;
+        }
+        setPanelTab(nextTab);
+        setPanelOpen(true);
+      }
+    });
+    return () => {
+      showSub.remove();
+      hideSub.remove();
+    };
+  }, []);
+
+  const hasUnsavedDraft =
+    !submitted &&
+    (photos.length > 0 ||
+      content.trim().length > 0 ||
+      (mode === 'thread' && title.trim().length > 0));
+
+  const disablePrevention = usePreventRemove(submitting || hasUnsavedDraft, ({ repeat }) => {
+    if (submittingRef.current) return;
+    Alert.alert('放弃当前草稿？', '返回后未发布的内容与已选图片将会丢失。', [
+      { text: '继续编辑', style: 'cancel' },
+      {
+        text: '放弃并返回',
+        style: 'destructive',
+        onPress: () => {
+          Keyboard.dismiss();
+          setSubmitted(true);
+          disablePrevention();
+          repeat();
+        },
+      },
+    ]);
+  });
 
   const headerTitle =
     mode === 'thread'
-      ? `在 ${kw}吧 发新帖`
+      ? kw
+        ? `在 ${kw}吧 发新帖`
+        : '发表新帖'
       : mode === 'subreply'
         ? replyToAuthor
           ? `回复 ${replyToAuthor}`
@@ -95,28 +241,84 @@ export default function ComposeScreen() {
       ? `https://tieba.baidu.com/f?kw=${encodeURIComponent(kw)}`
       : `https://tieba.baidu.com/p/${encodeURIComponent(tid)}`;
 
+  const updateBodyContent = useCallback((nextText: string, nextCursor?: number) => {
+    contentRef.current = nextText;
+    setContent(nextText);
+    if (typeof nextCursor === 'number') {
+      const clamped = Math.max(0, Math.min(nextText.length, nextCursor));
+      selectionRef.current = { start: clamped, end: clamped };
+      if (bodyInputRef.current?.isFocused?.()) {
+        ignoreNextSelectionRef.current = true;
+        requestAnimationFrame(() => {
+          try {
+            bodyInputRef.current?.setSelection?.(clamped, clamped);
+          } catch {
+            // ignore native setSelection errors
+          }
+          ignoreNextSelectionRef.current = false;
+        });
+      }
+    }
+  }, []);
+
+  const insertAtCursor = useCallback(
+    (token: string) => {
+      if (submittingRef.current) return;
+      const cur = contentRef.current;
+      const sel = selectionRef.current;
+      const start = Math.max(0, Math.min(cur.length, sel.start));
+      const end = Math.max(start, Math.min(cur.length, sel.end));
+      const next = cur.slice(0, start) + token + cur.slice(end);
+      updateBodyContent(next, start + token.length);
+    },
+    [updateBodyContent]
+  );
+
+  const backspaceAtCursor = useCallback(() => {
+    if (submittingRef.current) return;
+    const cur = contentRef.current;
+    if (!cur) return;
+    const sel = selectionRef.current;
+    const start = Math.max(0, Math.min(cur.length, sel.start));
+    const end = Math.max(start, Math.min(cur.length, sel.end));
+    if (start !== end) {
+      updateBodyContent(cur.slice(0, start) + cur.slice(end), start);
+      return;
+    }
+    if (start === 0) return;
+    const before = deleteLastEmojiOrChar(cur.slice(0, start));
+    updateBodyContent(before + cur.slice(start), before.length);
+  }, [updateBodyContent]);
+
   const openWebFallback = async () => {
+    if (submittingRef.current) return;
     const draft = mode === 'thread' ? `${title}\n${content}`.trim() : content.trim();
     if (draft) {
       await copyTextNative(draft).catch(() => undefined);
     }
+    Keyboard.dismiss();
+    setSubmitted(true);
+    disablePrevention();
     router.replace({
       pathname: '/web-view',
       params: {
-        url: fallbackWebUrl,
-        title: mode === 'thread' ? `${kw}吧 · 网页发帖` : '贴吧网页原帖回复',
+        url: encodeURIComponent(fallbackWebUrl),
+        title: mode === 'thread' ? `${kw || '贴吧'}吧 · 网页发帖` : '贴吧网页原帖回复',
         hint: '草稿已自动复制到剪贴板，在下方网页粘贴即可过百度验证发送',
       },
     });
   };
 
   const handlePickPhotos = async () => {
+    if (submittingRef.current || pickingRef.current) return;
+    const curPhotos = photosRef.current;
+    const remaining = Math.max(0, MAX_PHOTOS - curPhotos.length);
+    if (remaining <= 0) {
+      Alert.alert('已达上限', `单次最多选择 ${MAX_PHOTOS} 张图片。`);
+      return;
+    }
+    pickingRef.current = true;
     try {
-      const remaining = Math.max(0, MAX_PHOTOS - photos.length);
-      if (remaining <= 0) {
-        Alert.alert('已达上限', `单次最多选择 ${MAX_PHOTOS} 张图片。`);
-        return;
-      }
       const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
       if (!perm.granted) {
         Alert.alert('需要相册权限', '请授予相册访问权限以选择图片。');
@@ -128,9 +330,11 @@ export default function ComposeScreen() {
         selectionLimit: remaining,
         quality: 0.88,
       });
-      if (res.canceled || !res.assets?.length) return;
+      if (!mountedRef.current || res.canceled || !res.assets?.length) return;
+      const latest = photosRef.current;
+      const seenUris = new Set(latest.map((p) => p.uri));
       const added: PendingPhoto[] = res.assets
-        .filter((a) => Boolean(a.uri))
+        .filter((a) => Boolean(a.uri) && !seenUris.has(a.uri))
         .map((a, idx) => ({
           id: `ph_${Date.now()}_${idx}`,
           uri: a.uri,
@@ -139,36 +343,79 @@ export default function ComposeScreen() {
           mimeType: a.mimeType ?? undefined,
           fileName: a.fileName ?? undefined,
         }));
-      setPhotos((prev) => [...prev, ...added].slice(0, MAX_PHOTOS));
+      if (added.length > 0) {
+        const next = [...latest, ...added].slice(0, MAX_PHOTOS);
+        photosRef.current = next;
+        setPhotos(next);
+      }
     } catch (err) {
-      Alert.alert('选图失败', err instanceof Error ? err.message : '请重试');
+      if (mountedRef.current) {
+        Alert.alert('选图失败', err instanceof Error ? err.message : '请重试');
+      }
+    } finally {
+      pickingRef.current = false;
     }
   };
 
   const handleAttachSticker = (stk: TiebaFavoriteSticker) => {
-    setPhotos((prev) => {
-      if (prev.length >= MAX_PHOTOS) {
-        Alert.alert('已达上限', `单次最多附带 ${MAX_PHOTOS} 张图片/表情包。`);
-        return prev;
-      }
-      if (prev.some((p) => p.uri === stk.localUri)) return prev;
-      return [
-        ...prev,
-        {
-          id: `stk_${stk.id}_${Date.now()}`,
-          uri: stk.localUri,
-          width: stk.width,
-          height: stk.height,
-          mimeType: stk.mimeType,
-        },
-      ];
-    });
+    if (submittingRef.current) return;
+    const cur = photosRef.current;
+    if (cur.some((p) => p.uri === stk.localUri)) return;
+    if (cur.length >= MAX_PHOTOS) {
+      Alert.alert('已达上限', `单次最多附带 ${MAX_PHOTOS} 张图片/表情包。`);
+      return;
+    }
+    const next: PendingPhoto[] = [
+      ...cur,
+      {
+        id: `stk_${stk.id}_${Date.now()}`,
+        uri: stk.localUri,
+        width: stk.width,
+        height: stk.height,
+        mimeType: stk.mimeType,
+      },
+    ].slice(0, MAX_PHOTOS);
+    photosRef.current = next;
+    setPhotos(next);
   };
 
   const togglePanel = (targetTab: EmojiPanelTab) => {
+    if (submittingRef.current) return;
+    if (panelSwitchTimerRef.current !== null) {
+      clearTimeout(panelSwitchTimerRef.current);
+      panelSwitchTimerRef.current = null;
+    }
     if (panelOpen && panelTab === targetTab) {
-      setPanelOpen(false);
-      setTimeout(() => bodyInputRef.current?.focus(), 60);
+      pendingPanelTabRef.current = null;
+      if (Platform.OS === 'android') {
+        bodyInputRef.current?.focus();
+        panelSwitchTimerRef.current = setTimeout(() => {
+          panelSwitchTimerRef.current = null;
+          if (mountedRef.current) setPanelOpen(false);
+        }, 160);
+      } else {
+        setPanelOpen(false);
+        focusTimerRef.current = setTimeout(() => {
+          focusTimerRef.current = null;
+          if (mountedRef.current && !submittingRef.current) {
+            bodyInputRef.current?.focus();
+          }
+        }, 60);
+      }
+    } else if (panelOpen) {
+      setPanelTab(targetTab);
+    } else if (Platform.OS === 'android' && keyboardVisibleRef.current) {
+      pendingPanelTabRef.current = targetTab;
+      Keyboard.dismiss();
+      panelSwitchTimerRef.current = setTimeout(() => {
+        panelSwitchTimerRef.current = null;
+        if (pendingPanelTabRef.current && mountedRef.current) {
+          const tab = pendingPanelTabRef.current;
+          pendingPanelTabRef.current = null;
+          setPanelTab(tab);
+          setPanelOpen(true);
+        }
+      }, 140);
     } else {
       Keyboard.dismiss();
       setPanelTab(targetTab);
@@ -176,7 +423,20 @@ export default function ComposeScreen() {
     }
   };
 
+  const clearDraftAfterSuccess = useCallback(() => {
+    contentRef.current = '';
+    photosRef.current = [];
+    selectionRef.current = { start: 0, end: 0 };
+    setTitle('');
+    setContent('');
+    setPhotos([]);
+    setPanelOpen(false);
+    setSubmitted(true);
+    disablePrevention();
+  }, [disablePrevention]);
+
   const performSubmit = async (forceMainFloor = false) => {
+    if (submittingRef.current) return;
     if (!session?.bduss) {
       Alert.alert('请先登录', '发帖与回帖需要登录百度贴吧账号。', [
         { text: '取消', style: 'cancel' },
@@ -186,24 +446,46 @@ export default function ComposeScreen() {
     }
 
     const cleanTitle = title.trim();
-    const cleanContent = content.trim();
-    if (mode === 'thread' && cleanTitle.length < 2) {
-      Alert.alert('标题太短', '请输入至少 2 个字的帖子标题。');
+    const cleanContent = contentRef.current.trim();
+    const currentPhotos = [...photosRef.current];
+
+    if (mode === 'thread') {
+      if (!kw) {
+        Alert.alert('缺少目标贴吧', '未指定要发帖的贴吧名称，请返回贴吧页面重新进入。');
+        return;
+      }
+      if (cleanTitle.length < MIN_TITLE_LENGTH) {
+        Alert.alert('标题太短', `请输入至少 ${MIN_TITLE_LENGTH} 个字的帖子标题。`);
+        return;
+      }
+      if (cleanTitle.length > MAX_TITLE_LENGTH) {
+        Alert.alert('标题过长', `帖子标题不能超过 ${MAX_TITLE_LENGTH} 个字，请精简后再发。`);
+        return;
+      }
+    } else if (!tid) {
+      Alert.alert('缺少帖子信息', '未识别到要回复的帖子 ID，请返回重试。');
       return;
     }
-    if (!cleanContent && photos.length === 0) {
+
+    if (!cleanContent && currentPhotos.length === 0) {
       Alert.alert('内容为空', '请先输入文字或选择图片。');
       return;
     }
 
+    submittingRef.current = true;
     setSubmitting(true);
+    setPanelOpen(false);
+    Keyboard.dismiss();
+
     try {
       const resolvedFid =
         fid || (kw ? await tiebaApi.resolveForumId(kw, session).catch(() => '') : '');
       const uploadedPics: TiebaUploadedImage[] = [];
-      for (let i = 0; i < photos.length; i++) {
-        const ph = photos[i];
-        setStatusText(`上传图片 ${i + 1}/${photos.length}…`);
+      for (let i = 0; i < currentPhotos.length; i++) {
+        const ph = currentPhotos[i];
+        if (mountedRef.current) {
+          setStatusText(`上传图片 ${i + 1}/${currentPhotos.length}…`);
+        }
         const up = await tiebaApi.uploadPicture({
           session,
           uri: ph.uri,
@@ -217,7 +499,9 @@ export default function ComposeScreen() {
       }
 
       const finalBody = appendTiebaPicturesToContent(cleanContent, uploadedPics);
-      setStatusText('正在发布…');
+      if (mountedRef.current) {
+        setStatusText('正在发布…');
+      }
 
       if (mode === 'thread') {
         const res = await tiebaApi.createThread({
@@ -227,21 +511,28 @@ export default function ComposeScreen() {
           title: cleanTitle,
           content: finalBody,
         });
-        Alert.alert('发布成功', `已发布到 ${kw}吧！`, [
-          {
-            text: res.tid ? '查看新帖' : '返回贴吧',
-            onPress: () => {
-              if (res.tid) {
-                router.replace({
-                  pathname: '/thread/[tid]',
-                  params: { tid: res.tid, title: cleanTitle, kw },
-                });
-              } else {
-                router.back();
-              }
+        if (!mountedRef.current) return;
+        clearDraftAfterSuccess();
+        Alert.alert(
+          '发布成功',
+          `已发布到 ${kw}吧！`,
+          [
+            {
+              text: res.tid ? '查看新帖' : '返回贴吧',
+              onPress: () => {
+                if (res.tid) {
+                  router.replace({
+                    pathname: '/thread/[tid]',
+                    params: { tid: res.tid, title: cleanTitle, kw },
+                  });
+                } else {
+                  router.back();
+                }
+              },
             },
-          },
-        ]);
+          ],
+          { cancelable: false }
+        );
       } else if (mode === 'subreply' && quotePid && !forceMainFloor) {
         await tiebaApi.replyToSubFloor({
           session,
@@ -253,9 +544,14 @@ export default function ComposeScreen() {
           replyToAuthor: replyToAuthor || undefined,
           content: finalBody,
         });
-        Alert.alert('回复成功', '楼中楼回复已发送。', [
-          { text: '好的', onPress: () => router.back() },
-        ]);
+        if (!mountedRef.current) return;
+        clearDraftAfterSuccess();
+        Alert.alert(
+          '回复成功',
+          '楼中楼回复已发送。',
+          [{ text: '好的', onPress: () => router.back() }],
+          { cancelable: false }
+        );
       } else {
         await tiebaApi.replyToThread({
           session,
@@ -264,11 +560,17 @@ export default function ComposeScreen() {
           tid,
           content: finalBody,
         });
-        Alert.alert('回帖成功', '你的回复已发送，返回帖子即可刷新查看。', [
-          { text: '好的', onPress: () => router.back() },
-        ]);
+        if (!mountedRef.current) return;
+        clearDraftAfterSuccess();
+        Alert.alert(
+          '回帖成功',
+          '你的回复已发送，返回帖子即可查看最新回复。',
+          [{ text: '好的', onPress: () => router.back() }],
+          { cancelable: false }
+        );
       }
     } catch (err) {
+      if (!mountedRef.current) return;
       const msg = err instanceof Error ? err.message : '发送失败，请稍后重试';
       const isVerify = err instanceof TiebaApiError && err.needsWebVerify;
       Alert.alert(
@@ -280,13 +582,17 @@ export default function ComposeScreen() {
         ]
       );
     } finally {
-      setSubmitting(false);
-      setStatusText('');
+      submittingRef.current = false;
+      if (mountedRef.current) {
+        setSubmitting(false);
+        setStatusText('');
+      }
     }
   };
 
   const handleSubmit = () => {
-    if (mode === 'subreply' && photos.length > 0) {
+    if (submittingRef.current) return;
+    if (mode === 'subreply' && photosRef.current.length > 0) {
       Alert.alert(
         '楼中楼附带图片提示',
         '百度贴吧协议对楼中楼直接插大图有限制，建议改为主帖新楼层带图回复，或在内置网页发送。',
@@ -331,6 +637,7 @@ export default function ComposeScreen() {
       <KeyboardAvoidingView
         style={{ flex: 1 }}
         behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+        enabled={!panelOpen || Platform.OS === 'ios'}
       >
         <ScrollView
           style={{ flex: 1 }}
@@ -346,7 +653,9 @@ export default function ComposeScreen() {
                 { backgroundColor: palette.quoteBg, borderColor: palette.accent },
               ]}
             >
-              <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
+              <View
+                style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}
+              >
                 <Text
                   {...ANDROID_SAFE_TEXT_PROPS}
                   style={{ fontSize: 12.5, fontWeight: '700', color: palette.accent }}
@@ -376,12 +685,26 @@ export default function ComposeScreen() {
             >
               <TextInput
                 value={title}
+                editable={!submitting}
                 onChangeText={setTitle}
-                onFocus={() => setPanelOpen(false)}
+                onFocus={() => {
+                  pendingPanelTabRef.current = null;
+                  if (Platform.OS !== 'android') {
+                    setPanelOpen(false);
+                  } else if (panelOpen) {
+                    if (panelSwitchTimerRef.current !== null) {
+                      clearTimeout(panelSwitchTimerRef.current);
+                    }
+                    panelSwitchTimerRef.current = setTimeout(() => {
+                      panelSwitchTimerRef.current = null;
+                      if (mountedRef.current) setPanelOpen(false);
+                    }, 150);
+                  }
+                }}
                 placeholder="输入帖子标题（必填，2~31字）…"
                 placeholderTextColor={palette.textMuted}
-                maxLength={60}
-                style={[styles.titleInput, { color: palette.text }]}
+                maxLength={MAX_TITLE_LENGTH}
+                style={[styles.titleInput, { color: palette.text, opacity: submitting ? 0.65 : 1 }]}
               />
             </View>
           ) : null}
@@ -396,8 +719,29 @@ export default function ComposeScreen() {
             <TextInput
               ref={bodyInputRef}
               value={content}
-              onChangeText={setContent}
-              onFocus={() => setPanelOpen(false)}
+              editable={!submitting}
+              onChangeText={(txt) => updateBodyContent(txt)}
+              onSelectionChange={(e) => {
+                if (ignoreNextSelectionRef.current) {
+                  ignoreNextSelectionRef.current = false;
+                  return;
+                }
+                selectionRef.current = e.nativeEvent.selection;
+              }}
+              onFocus={() => {
+                pendingPanelTabRef.current = null;
+                if (Platform.OS !== 'android') {
+                  setPanelOpen(false);
+                } else if (panelOpen) {
+                  if (panelSwitchTimerRef.current !== null) {
+                    clearTimeout(panelSwitchTimerRef.current);
+                  }
+                  panelSwitchTimerRef.current = setTimeout(() => {
+                    panelSwitchTimerRef.current = null;
+                    if (mountedRef.current) setPanelOpen(false);
+                  }, 150);
+                }
+              }}
               placeholder={
                 mode === 'thread'
                   ? '输入正文内容，下方可直接相册发多图、插黄豆或收藏表情包…'
@@ -407,7 +751,7 @@ export default function ComposeScreen() {
               multiline
               textAlignVertical="top"
               autoFocus={mode !== 'thread'}
-              style={[styles.bodyInput, { color: palette.text }]}
+              style={[styles.bodyInput, { color: palette.text, opacity: submitting ? 0.65 : 1 }]}
             />
 
             {/* Attached Images Grid (Gallery photos & ❤️ Stickers) */}
@@ -421,8 +765,13 @@ export default function ComposeScreen() {
                       contentFit="cover"
                     />
                     <Pressable
-                      onPress={() => setPhotos((prev) => prev.filter((x) => x.id !== ph.id))}
-                      style={styles.photoRemoveBtn}
+                      disabled={submitting}
+                      onPress={() => {
+                        const next = photosRef.current.filter((x) => x.id !== ph.id);
+                        photosRef.current = next;
+                        setPhotos(next);
+                      }}
+                      style={[styles.photoRemoveBtn, { opacity: submitting ? 0.4 : 1 }]}
                       hitSlop={6}
                     >
                       <Ionicons name="close" size={13} color="#FFFFFF" />
@@ -431,10 +780,15 @@ export default function ComposeScreen() {
                 ))}
                 {photos.length < MAX_PHOTOS ? (
                   <Pressable
+                    disabled={submitting}
                     onPress={handlePickPhotos}
                     style={[
                       styles.photoAddTile,
-                      { backgroundColor: palette.surfaceAlt, borderColor: palette.glassBorder },
+                      {
+                        backgroundColor: palette.surfaceAlt,
+                        borderColor: palette.glassBorder,
+                        opacity: submitting ? 0.45 : 1,
+                      },
                     ]}
                   >
                     <Ionicons name="add" size={26} color={palette.accent} />
@@ -447,12 +801,17 @@ export default function ComposeScreen() {
             ) : null}
           </View>
 
-          <AiPolishBar
-            draft={content}
-            onApplyDraft={setContent}
-            threadTitle={threadTitle || title}
-            quotePreview={quotePreview}
-          />
+          <View
+            pointerEvents={submitting ? 'none' : 'auto'}
+            style={submitting ? { opacity: 0.55 } : undefined}
+          >
+            <AiPolishBar
+              draft={content}
+              onApplyDraft={(nextText) => updateBodyContent(nextText, nextText.length)}
+              threadTitle={threadTitle || title}
+              quotePreview={quotePreview}
+            />
+          </View>
 
           {statusText ? (
             <View style={styles.statusBanner}>
@@ -465,10 +824,15 @@ export default function ComposeScreen() {
 
           {/* Web Fallback Shortcut */}
           <Pressable
+            disabled={submitting}
             onPress={openWebFallback}
             style={[
               styles.webFallbackRow,
-              { backgroundColor: palette.glassBg, borderColor: palette.glassBorder },
+              {
+                backgroundColor: palette.glassBg,
+                borderColor: palette.glassBorder,
+                opacity: submitting ? 0.45 : 1,
+              },
             ]}
           >
             <Ionicons name="shield-checkmark-outline" size={16} color={palette.accent} />
@@ -494,10 +858,12 @@ export default function ComposeScreen() {
         >
           <View style={styles.toolbarRow}>
             <Pressable
+              disabled={submitting}
               onPress={handlePickPhotos}
               style={({ pressed }) => [
                 styles.toolBtn,
                 pressed ? { backgroundColor: palette.surfaceAlt } : null,
+                submitting ? { opacity: 0.45 } : null,
               ]}
             >
               <Ionicons
@@ -517,10 +883,12 @@ export default function ComposeScreen() {
             </Pressable>
 
             <Pressable
+              disabled={submitting}
               onPress={() => togglePanel('emoji')}
               style={({ pressed }) => [
                 styles.toolBtn,
                 pressed ? { backgroundColor: palette.surfaceAlt } : null,
+                submitting ? { opacity: 0.45 } : null,
               ]}
             >
               <Ionicons
@@ -540,10 +908,12 @@ export default function ComposeScreen() {
             </Pressable>
 
             <Pressable
+              disabled={submitting}
               onPress={() => togglePanel('favorite')}
               style={({ pressed }) => [
                 styles.toolBtn,
                 pressed ? { backgroundColor: palette.surfaceAlt } : null,
+                submitting ? { opacity: 0.45 } : null,
               ]}
             >
               <Ionicons
@@ -563,10 +933,12 @@ export default function ComposeScreen() {
             </Pressable>
 
             <Pressable
-              onPress={() => setContent((prev) => `${prev}@`)}
+              disabled={submitting}
+              onPress={() => insertAtCursor('@')}
               style={({ pressed }) => [
                 styles.toolBtn,
                 pressed ? { backgroundColor: palette.surfaceAlt } : null,
+                submitting ? { opacity: 0.45 } : null,
               ]}
             >
               <Ionicons name="at-outline" size={21} color={palette.textSecondary} />
@@ -574,13 +946,19 @@ export default function ComposeScreen() {
           </View>
 
           {panelOpen ? (
-            <View style={{ paddingBottom: Math.max(4, insets.bottom) }}>
+            <View
+              pointerEvents={submitting ? 'none' : 'auto'}
+              style={{
+                paddingBottom: Math.max(4, insets.bottom),
+                opacity: submitting ? 0.55 : 1,
+              }}
+            >
               <EmojiStickerPanel
                 activeTab={panelTab}
                 onChangeTab={setPanelTab}
-                onSelectEmojiToken={(token) => setContent((prev) => `${prev}${token}`)}
+                onSelectEmojiToken={insertAtCursor}
                 onSelectSticker={handleAttachSticker}
-                onBackspace={() => setContent((prev) => deleteLastEmojiOrChar(prev))}
+                onBackspace={backspaceAtCursor}
                 height={244}
               />
             </View>

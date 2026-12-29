@@ -65,8 +65,25 @@ export default function BarsDirectoryScreen() {
 
   const searchInputRef = useRef<React.ComponentRef<typeof TextInput>>(null);
   const postListRef = useRef<React.ComponentRef<typeof FlatList<TiebaThreadItem>>>(null);
+  const mountedRef = useRef(true);
   const postReqIdRef = useRef(0);
   const postLoadingMoreRef = useRef(false);
+  const refreshingPostsRef = useRef(false);
+  const followedRefreshReqIdRef = useRef(0);
+  const postSearchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      postReqIdRef.current += 1;
+      followedRefreshReqIdRef.current += 1;
+      if (postSearchTimerRef.current) {
+        clearTimeout(postSearchTimerRef.current);
+        postSearchTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const [query, setQuery] = useState('');
   const [searchTab, setSearchTab] = useState<SearchTab>('posts');
@@ -99,7 +116,13 @@ export default function BarsDirectoryScreen() {
   }, [params.focusSearch]);
 
   const exitSearch = useCallback(() => {
+    if (postSearchTimerRef.current) {
+      clearTimeout(postSearchTimerRef.current);
+      postSearchTimerRef.current = null;
+    }
     postReqIdRef.current += 1;
+    postLoadingMoreRef.current = false;
+    refreshingPostsRef.current = false;
     setQuery('');
     setSearchResults([]);
     setPostResults([]);
@@ -109,7 +132,7 @@ export default function BarsDirectoryScreen() {
     setSearchingBars(false);
     setSearchingPosts(false);
     setLoadingMorePosts(false);
-    postLoadingMoreRef.current = false;
+    setRefreshingPosts(false);
     resetScroll();
     Keyboard.dismiss();
   }, [resetScroll]);
@@ -137,14 +160,23 @@ export default function BarsDirectoryScreen() {
     ) => {
       const cleanWord = word.trim();
       if (!cleanWord) return;
-      if (append && postLoadingMoreRef.current) return;
+      if (append && (postLoadingMoreRef.current || refreshingPostsRef.current)) return;
 
       const reqId = ++postReqIdRef.current;
       if (append) {
         postLoadingMoreRef.current = true;
         setLoadingMorePosts(true);
-      } else if (!isRefresh) {
-        setSearchingPosts(true);
+      } else {
+        postLoadingMoreRef.current = false;
+        setLoadingMorePosts(false);
+        if (isRefresh) {
+          refreshingPostsRef.current = true;
+          setRefreshingPosts(true);
+        } else {
+          refreshingPostsRef.current = false;
+          setRefreshingPosts(false);
+          setSearchingPosts(true);
+        }
       }
       setPostError(null);
 
@@ -155,7 +187,7 @@ export default function BarsDirectoryScreen() {
           sort: sortMode,
           session,
         });
-        if (reqId !== postReqIdRef.current) return;
+        if (!mountedRef.current || reqId !== postReqIdRef.current) return;
         setPostPage(targetPage);
         setPostHasMore(res.hasMore);
         setPostResults((prev) => {
@@ -164,11 +196,13 @@ export default function BarsDirectoryScreen() {
           return [...prev, ...res.threads.filter((x) => !seen.has(x.tid))];
         });
       } catch (err) {
-        if (reqId !== postReqIdRef.current) return;
+        if (!mountedRef.current || reqId !== postReqIdRef.current) return;
         setPostError(err instanceof Error ? err.message : '搜索帖子失败，请稍后重试');
       } finally {
-        if (reqId === postReqIdRef.current) {
+        if (mountedRef.current && reqId === postReqIdRef.current) {
           setSearchingPosts(false);
+          refreshingPostsRef.current = false;
+          setRefreshingPosts(false);
           setLoadingMorePosts(false);
           postLoadingMoreRef.current = false;
         }
@@ -204,34 +238,57 @@ export default function BarsDirectoryScreen() {
 
   // Debounced live global post search
   useEffect(() => {
+    if (postSearchTimerRef.current) {
+      clearTimeout(postSearchTimerRef.current);
+      postSearchTimerRef.current = null;
+    }
     if (!trimmed || directTid) {
       postReqIdRef.current += 1;
+      postLoadingMoreRef.current = false;
+      refreshingPostsRef.current = false;
       setPostResults([]);
       setPostPage(1);
       setPostHasMore(false);
       setPostError(null);
       setSearchingPosts(false);
+      setLoadingMorePosts(false);
+      setRefreshingPosts(false);
       return;
     }
-    const timer = setTimeout(() => {
+    postSearchTimerRef.current = setTimeout(() => {
+      postSearchTimerRef.current = null;
       executePostSearch(trimmed, 1, false, postSort, false);
     }, 340);
-    return () => clearTimeout(timer);
+    return () => {
+      if (postSearchTimerRef.current) {
+        clearTimeout(postSearchTimerRef.current);
+        postSearchTimerRef.current = null;
+      }
+    };
   }, [trimmed, directTid, postSort, executePostSearch]);
+
+  const dislikedTidSet = useMemo(() => new Set(dislikedTids), [dislikedTids]);
+  const blockedBarSet = useMemo(
+    () => new Set(blockedBars.map((b) => b.trim().toLowerCase()).filter(Boolean)),
+    [blockedBars]
+  );
+  const blockedAuthorSet = useMemo(() => new Set(blockedAuthors), [blockedAuthors]);
 
   const visiblePostResults = useMemo(
     () =>
       postResults.filter(
         (t) =>
-          !dislikedTids.includes(t.tid) &&
-          !(t.forumName && blockedBars.includes(t.forumName)) &&
-          !(t.authorName && blockedAuthors.includes(t.authorName)) &&
+          !dislikedTidSet.has(t.tid) &&
+          !(t.forumName && blockedBarSet.has(t.forumName.trim().toLowerCase())) &&
+          !(t.authorName && blockedAuthorSet.has(t.authorName)) &&
           !matchesBlockedKeyword(t.title, blockedKeywords) &&
           !matchesBlockedKeyword(t.abstractText || '', blockedKeywords) &&
           !matchesBlockedKeyword(t.forumName || '', blockedKeywords)
       ),
-    [postResults, dislikedTids, blockedBars, blockedAuthors, blockedKeywords]
+    [postResults, dislikedTidSet, blockedBarSet, blockedAuthorSet, blockedKeywords]
   );
+
+  const listBottomPadding = 98 + insets.bottom;
 
   const openBar = useCallback(
     (kw: string) => {
@@ -244,6 +301,10 @@ export default function BarsDirectoryScreen() {
 
   const handleSubmit = useCallback(() => {
     if (!trimmed) return;
+    if (postSearchTimerRef.current) {
+      clearTimeout(postSearchTimerRef.current);
+      postSearchTimerRef.current = null;
+    }
     Keyboard.dismiss();
     if (directTid) {
       router.push({ pathname: '/thread/[tid]', params: { tid: directTid } });
@@ -259,18 +320,13 @@ export default function BarsDirectoryScreen() {
       postListRef.current?.scrollToOffset({ offset: 0, animated: true });
       resetScroll();
       if (nextSort === postSort) {
-        if (!trimmed || refreshingPosts) return;
-        setRefreshingPosts(true);
-        try {
-          await executePostSearch(trimmed, 1, false, nextSort, true);
-        } finally {
-          setRefreshingPosts(false);
-        }
+        if (!trimmed || refreshingPostsRef.current) return;
+        await executePostSearch(trimmed, 1, false, nextSort, true);
         return;
       }
       setPostSort(nextSort);
     },
-    [postSort, trimmed, refreshingPosts, executePostSearch, resetScroll]
+    [postSort, trimmed, executePostSearch, resetScroll]
   );
 
   const handleSignAll = async () => {
@@ -282,11 +338,17 @@ export default function BarsDirectoryScreen() {
       return;
     }
     const summary = await runSignAllBars(false);
+    if (!mountedRef.current) return;
     if (summary) {
-      Alert.alert(
-        '全吧签到完成',
-        `本次处理 ${summary.total} 个贴吧：\n• 新签到：${summary.signed} 个\n• 今日已签：${summary.alreadySigned} 个${summary.failed > 0 ? `\n• 失败/跳过：${summary.failed} 个` : ''}`
-      );
+      const lines = [
+        `本次处理 ${summary.total} 个贴吧：`,
+        `• 新签到：${summary.signed} 个`,
+        `• 今日已签：${summary.alreadySigned} 个`,
+        ...(summary.skippedAlready ? [`• 自动跳过已签：${summary.skippedAlready} 个`] : []),
+        ...(summary.failed > 0 ? [`• 失败/跳过：${summary.failed} 个`] : []),
+        ...(summary.stoppedReason ? [`\n保护提示：${summary.stoppedReason}`] : []),
+      ];
+      Alert.alert('全吧签到完成', lines.join('\n'));
     }
   };
 
@@ -500,10 +562,12 @@ export default function BarsDirectoryScreen() {
             ]}
           >
             {signingAll ? (
-              <ActivityIndicator size="small" color={signedToday ? palette.accent : '#FFFFFF'} />
+              <ActivityIndicator size="small" color={signedToday ? palette.accent : palette.accentText} />
             ) : (
               <Text
                 {...ANDROID_SAFE_TEXT_PROPS}
+                numberOfLines={1}
+                ellipsizeMode="tail"
                 style={[
                   styles.signBtnText,
                   { color: signedToday ? palette.textSecondary : palette.accentText },
@@ -611,7 +675,12 @@ export default function BarsDirectoryScreen() {
       {signProgressText && !trimmed ? (
         <View style={[styles.progressBar, { backgroundColor: palette.accentSoft }]}>
           <ActivityIndicator size="small" color={palette.accent} />
-          <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.progressText, { color: palette.accent }]}>
+          <Text
+            {...ANDROID_SAFE_TEXT_PROPS}
+            numberOfLines={1}
+            ellipsizeMode="tail"
+            style={[styles.progressText, { color: palette.accent }]}
+          >
             {signProgressText}
           </Text>
         </View>
@@ -620,7 +689,7 @@ export default function BarsDirectoryScreen() {
       {/* Direct Thread ID Mode */}
       {trimmed && directTid ? (
         <ScrollView
-          contentContainerStyle={styles.scrollContent}
+          contentContainerStyle={[styles.scrollContent, { paddingBottom: listBottomPadding }]}
           keyboardShouldPersistTaps="handled"
           showsVerticalScrollIndicator={false}
         >
@@ -658,7 +727,7 @@ export default function BarsDirectoryScreen() {
           keyboardShouldPersistTaps="handled"
           keyboardDismissMode="on-drag"
           showsVerticalScrollIndicator={false}
-          contentContainerStyle={styles.postListContent}
+          contentContainerStyle={[styles.postListContent, { paddingBottom: listBottomPadding }]}
           onScroll={handleTabBarScroll}
           scrollEventThrottle={16}
           ListHeaderComponent={renderPostsHeader}
@@ -673,10 +742,8 @@ export default function BarsDirectoryScreen() {
           refreshControl={
             <RefreshControl
               refreshing={refreshingPosts}
-              onRefresh={async () => {
-                setRefreshingPosts(true);
-                await executePostSearch(trimmed, 1, false, postSort, true);
-                setRefreshingPosts(false);
+              onRefresh={() => {
+                executePostSearch(trimmed, 1, false, postSort, true);
               }}
               colors={[palette.accent]}
               progressBackgroundColor={palette.surface}
@@ -685,7 +752,7 @@ export default function BarsDirectoryScreen() {
           }
           onEndReachedThreshold={0.35}
           onEndReached={() => {
-            if (postHasMore && !searchingPosts && !loadingMorePosts) {
+            if (postHasMore && !searchingPosts && !loadingMorePosts && !refreshingPosts) {
               executePostSearch(trimmed, postPage + 1, true, postSort, false);
             }
           }}
@@ -701,7 +768,7 @@ export default function BarsDirectoryScreen() {
                 <ActivityIndicator size="small" color={palette.accent} />
                 <Text
                   {...ANDROID_SAFE_TEXT_PROPS}
-                  style={{ color: palette.textSecondary, fontSize: 13.5 }}
+                  style={{ color: palette.textSecondary, fontSize: 13.5, flexShrink: 1 }}
                 >
                   正在全站搜索「{trimmed}」的帖子…
                 </Text>
@@ -718,7 +785,7 @@ export default function BarsDirectoryScreen() {
                 <Ionicons name="alert-circle-outline" size={20} color={palette.accent} />
                 <Text
                   {...ANDROID_SAFE_TEXT_PROPS}
-                  style={{ color: palette.textSecondary, fontSize: 13, textAlign: 'center' }}
+                  style={{ color: palette.textSecondary, fontSize: 13, textAlign: 'center', flexShrink: 1 }}
                 >
                   {postError}（点击重试）
                 </Text>
@@ -734,7 +801,7 @@ export default function BarsDirectoryScreen() {
                 <Ionicons name="search-outline" size={22} color={palette.textMuted} />
                 <Text
                   {...ANDROID_SAFE_TEXT_PROPS}
-                  style={{ color: palette.textSecondary, fontSize: 13.5 }}
+                  style={{ color: palette.textSecondary, fontSize: 13.5, flexShrink: 1 }}
                 >
                   没有搜到与「{trimmed}」相关的纯图文帖子
                 </Text>
@@ -757,7 +824,7 @@ export default function BarsDirectoryScreen() {
       ) : (
         /* Bar Search Tab OR Default Directory Mode */
         <ScrollView
-          contentContainerStyle={styles.scrollContent}
+          contentContainerStyle={[styles.scrollContent, { paddingBottom: listBottomPadding }]}
           keyboardShouldPersistTaps="handled"
           showsVerticalScrollIndicator={false}
           onScroll={handleTabBarScroll}
@@ -767,9 +834,15 @@ export default function BarsDirectoryScreen() {
               <RefreshControl
                 refreshing={refreshing}
                 onRefresh={async () => {
+                  const reqId = ++followedRefreshReqIdRef.current;
                   setRefreshing(true);
-                  await refreshFollowedBars();
-                  setRefreshing(false);
+                  try {
+                    await refreshFollowedBars();
+                  } finally {
+                    if (mountedRef.current && reqId === followedRefreshReqIdRef.current) {
+                      setRefreshing(false);
+                    }
+                  }
                 }}
                 colors={[palette.accent]}
                 progressBackgroundColor={palette.surface}
@@ -791,7 +864,7 @@ export default function BarsDirectoryScreen() {
                   ]}
                 >
                   <ActivityIndicator size="small" color={palette.accent} />
-                  <Text style={{ color: palette.textSecondary, fontSize: 13 }}>正在搜索匹配贴吧…</Text>
+                  <Text style={{ color: palette.textSecondary, fontSize: 13, flexShrink: 1 }}>正在搜索匹配贴吧…</Text>
                 </View>
               ) : searchResults.length > 0 ? (
                 searchResults.map((bar, idx) => (
@@ -848,7 +921,7 @@ export default function BarsDirectoryScreen() {
                   <Ionicons name="newspaper-outline" size={18} color={palette.accent} />
                   <Text
                     {...ANDROID_SAFE_TEXT_PROPS}
-                    style={{ color: palette.textSecondary, fontSize: 13 }}
+                    style={{ color: palette.textSecondary, fontSize: 13, flexShrink: 1 }}
                   >
                     没有找到同名贴吧，去查看全站「
                     <Text style={{ color: palette.accent, fontWeight: '700' }}>{trimmed}</Text>
@@ -1034,35 +1107,36 @@ export default function BarsDirectoryScreen() {
                       {group.title}
                     </Text>
                   </View>
-                  <View style={styles.chipWrap}>
+                  <View style={styles.presetGrid}>
                     {group.bars.map((b) => (
-                      <Pressable
-                        key={b.name}
-                        onPress={() => openBar(b.name)}
-                        style={({ pressed }) => [
-                          styles.presetCard,
-                          getCardShadow(palette, 'sm'),
-                          {
-                            backgroundColor: pressed ? palette.surfaceAlt : palette.card,
-                            borderColor: palette.glassBorder,
-                          },
-                        ]}
-                      >
-                        <Text
-                          {...ANDROID_SAFE_TEXT_PROPS}
-                          style={[styles.presetName, { color: palette.text }]}
-                          numberOfLines={1}
+                      <View key={b.name} style={styles.presetSlot}>
+                        <Pressable
+                          onPress={() => openBar(b.name)}
+                          style={({ pressed }) => [
+                            styles.presetCard,
+                            getCardShadow(palette, 'sm'),
+                            {
+                              backgroundColor: pressed ? palette.surfaceAlt : palette.card,
+                              borderColor: palette.glassBorder,
+                            },
+                          ]}
                         >
-                          {b.name}吧
-                        </Text>
-                        <Text
-                          {...ANDROID_SAFE_TEXT_PROPS}
-                          style={[styles.presetDesc, { color: palette.textMuted }]}
-                          numberOfLines={1}
-                        >
-                          {b.desc}
-                        </Text>
-                      </Pressable>
+                          <Text
+                            {...ANDROID_SAFE_TEXT_PROPS}
+                            style={[styles.presetName, { color: palette.text }]}
+                            numberOfLines={1}
+                          >
+                            {b.name}吧
+                          </Text>
+                          <Text
+                            {...ANDROID_SAFE_TEXT_PROPS}
+                            style={[styles.presetDesc, { color: palette.textMuted }]}
+                            numberOfLines={1}
+                          >
+                            {b.desc}
+                          </Text>
+                        </Pressable>
+                      </View>
                     ))}
                   </View>
                 </View>
@@ -1095,6 +1169,7 @@ const styles = StyleSheet.create({
   },
   searchPill: {
     flex: 1,
+    minWidth: 0,
     flexDirection: 'row',
     alignItems: 'center',
     height: 38,
@@ -1121,6 +1196,8 @@ const styles = StyleSheet.create({
     fontWeight: '700',
   },
   signBtn: {
+    maxWidth: '100%',
+    flexShrink: 0,
     height: 34,
     paddingHorizontal: 11,
     borderRadius: 17,
@@ -1131,15 +1208,18 @@ const styles = StyleSheet.create({
   signBtnText: {
     fontSize: 12,
     fontWeight: '700',
+    flexShrink: 1,
   },
   searchToolbar: {
     flexDirection: 'row',
+    flexWrap: 'wrap',
     alignItems: 'center',
     justifyContent: 'space-between',
     paddingHorizontal: 12,
     paddingBottom: 9,
     borderBottomWidth: StyleSheet.hairlineWidth,
-    gap: 8,
+    rowGap: 8,
+    columnGap: 8,
   },
   modeSwitchTrack: {
     flexDirection: 'row',
@@ -1147,6 +1227,7 @@ const styles = StyleSheet.create({
     borderRadius: 15,
     padding: 3,
     gap: 2,
+    flexShrink: 0,
   },
   modeSwitchBtn: {
     paddingHorizontal: 12,
@@ -1165,8 +1246,10 @@ const styles = StyleSheet.create({
   },
   sortRow: {
     flexDirection: 'row',
+    flexWrap: 'wrap',
     alignItems: 'center',
     gap: 6,
+    flexShrink: 1,
   },
   sortChip: {
     paddingHorizontal: 10,
@@ -1179,6 +1262,7 @@ const styles = StyleSheet.create({
     fontWeight: '700',
   },
   progressBar: {
+    maxWidth: '100%',
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
@@ -1189,6 +1273,7 @@ const styles = StyleSheet.create({
   progressText: {
     fontSize: 12,
     fontWeight: '700',
+    flexShrink: 1,
   },
   scrollContent: {
     paddingHorizontal: 10,
@@ -1281,6 +1366,7 @@ const styles = StyleSheet.create({
     fontSize: 12.5,
   },
   statusCard: {
+    maxWidth: '100%',
     marginHorizontal: 12,
     marginTop: 8,
     paddingHorizontal: 16,
@@ -1293,6 +1379,7 @@ const styles = StyleSheet.create({
     gap: 9,
   },
   statusCardNoMargin: {
+    maxWidth: '100%',
     paddingHorizontal: 16,
     paddingVertical: 18,
     borderRadius: 16,
@@ -1423,14 +1510,17 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     alignItems: 'center',
   },
-  chipWrap: {
+  presetGrid: {
     flexDirection: 'row',
     flexWrap: 'wrap',
-    gap: 8,
-    paddingHorizontal: 2,
+    marginHorizontal: -2,
+  },
+  presetSlot: {
+    width: '50%',
+    padding: 4,
   },
   presetCard: {
-    width: '48.6%',
+    width: '100%',
     borderRadius: 14,
     borderWidth: 1,
     paddingHorizontal: 12,

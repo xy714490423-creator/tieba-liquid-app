@@ -17,11 +17,14 @@ import {
 import {
   canRequestPackageInstalls,
   cancelApkDownloadNative,
+  deleteCachedApkNative,
   downloadApkNative,
+  exportApkToPublicDownloadsNative,
   installApkNative,
   isNativeUpdaterAvailable,
   openUnknownSourcesSettings,
   subscribeApkDownloadProgress,
+  verifyApkArchiveNative,
   type ApkDownloadProgress,
 } from '../../modules/tieba-cookie-bridge';
 import { ANDROID_SAFE_TEXT_PROPS } from '../constants/textSafety';
@@ -31,6 +34,7 @@ import {
   buildAcceleratedUrl,
   checkForAppUpdate,
   formatBytes,
+  isValidSha256Hex,
   normalizeMirrorPrefix,
   UPDATE_DOWNLOAD_ROUTES,
   type UpdateCheckResult,
@@ -45,8 +49,8 @@ interface UpdateModalProps {
 }
 
 export function getLocalAppVersionInfo(): { version: string; versionCode: number } {
-  const version = String(Constants.expoConfig?.version || '1.1.2');
-  const versionCode = Number(Constants.expoConfig?.android?.versionCode || 13) || 13;
+  const version = String(Constants.expoConfig?.version || '1.3.0');
+  const versionCode = Number(Constants.expoConfig?.android?.versionCode || 18) || 18;
   return { version, versionCode };
 }
 
@@ -65,22 +69,58 @@ export function UpdateModal({ visible, onClose, onChecked }: UpdateModalProps) {
   const [progress, setProgress] = useState<ApkDownloadProgress | null>(null);
   const [downloadedPath, setDownloadedPath] = useState<string | null>(null);
   const [verifiedSha, setVerifiedSha] = useState(false);
+  const [signatureMismatch, setSignatureMismatch] = useState(false);
+  const [signatureMismatchReason, setSignatureMismatchReason] = useState<string | null>(null);
+  const [exportingApk, setExportingApk] = useState(false);
+  const [exportedFileName, setExportedFileName] = useState<string | null>(null);
   const [downloadError, setDownloadError] = useState<string | null>(null);
 
-  // Use ref + open edge-trigger so parent re-renders NEVER cause re-check flash loops
+  // Refs for lifecycle safety, stale-request cancellation, and single-flight download protection
   const onCheckedRef = useRef(onChecked);
   onCheckedRef.current = onChecked;
   const wasVisibleRef = useRef(false);
+  const mountedRef = useRef(true);
+  const checkReqIdRef = useRef(0);
+  const downloadingRef = useRef(false);
+  const progressUnsubRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      progressUnsubRef.current?.();
+      progressUnsubRef.current = null;
+      if (downloadingRef.current) {
+        downloadingRef.current = false;
+        cancelApkDownloadNative().catch(() => undefined);
+      }
+    };
+  }, []);
+
+  const resetDownloadArtifacts = useCallback(() => {
+    setDownloadedPath(null);
+    setVerifiedSha(false);
+    setSignatureMismatch(false);
+    setSignatureMismatchReason(null);
+    setExportedFileName(null);
+    setDownloadError(null);
+    setProgress(null);
+  }, []);
 
   const runCheck = useCallback(
     async (mirrorOverride?: string) => {
+      const reqId = ++checkReqIdRef.current;
       setChecking(true);
       setCheckError(null);
+      if (!downloadingRef.current) {
+        resetDownloadArtifacts();
+      }
       try {
         const savedMirror =
           mirrorOverride !== undefined
             ? mirrorOverride
             : await tiebaStorage.loadCustomUpdateMirror();
+        if (!mountedRef.current || reqId !== checkReqIdRef.current) return;
         if (mirrorOverride === undefined) {
           setCustomMirror(savedMirror);
         }
@@ -89,47 +129,61 @@ export function UpdateModal({ visible, onClose, onChecked }: UpdateModalProps) {
           currentVersionCode,
           customMirror: savedMirror,
         });
+        if (!mountedRef.current || reqId !== checkReqIdRef.current) return;
         setCheckResult(res);
         onCheckedRef.current?.(res);
       } catch (err) {
+        if (!mountedRef.current || reqId !== checkReqIdRef.current) return;
         setCheckError(err instanceof Error ? err.message : '检查更新失败');
       } finally {
-        setChecking(false);
+        if (mountedRef.current && reqId === checkReqIdRef.current) {
+          setChecking(false);
+        }
       }
     },
-    [currentVersion, currentVersionCode]
+    [currentVersion, currentVersionCode, resetDownloadArtifacts]
   );
 
   useEffect(() => {
     const opening = visible && !wasVisibleRef.current;
     wasVisibleRef.current = visible;
     if (!opening) return;
-    setDownloadError(null);
+    if (!downloadingRef.current) {
+      resetDownloadArtifacts();
+    }
     runCheck();
-  }, [visible, runCheck]);
-
-  useEffect(() => {
-    if (!downloading) return;
-    return subscribeApkDownloadProgress((p) => {
-      setProgress(p);
-    });
-  }, [downloading]);
+  }, [visible, resetDownloadArtifacts, runCheck]);
 
   const handleSaveCustomMirror = async () => {
     const clean = customMirror.trim();
-    await tiebaStorage.saveCustomUpdateMirror(clean);
-    if (clean) {
+    if (!clean) {
+      await tiebaStorage.saveCustomUpdateMirror('');
+      if (mountedRef.current) {
+        setCustomMirror('');
+      }
+      Alert.alert('已保存', '已清空自定义镜像');
+      return;
+    }
+    const normalized = normalizeMirrorPrefix(clean);
+    if (!normalized) {
+      Alert.alert('镜像地址无效', '自定义加速镜像仅支持公开的 https:// 地址，请检查后重试。');
+      return;
+    }
+    await tiebaStorage.saveCustomUpdateMirror(normalized);
+    if (mountedRef.current) {
+      setCustomMirror(normalized);
       setSelectedRoute('custom');
     }
-    Alert.alert('已保存', clean ? `自定义镜像前缀：${normalizeMirrorPrefix(clean)}` : '已清空自定义镜像');
+    Alert.alert('已保存', `自定义镜像前缀：${normalized}`);
   };
 
   const triggerInstall = async (filePath: string) => {
     const allowed = await canRequestPackageInstalls();
+    if (!mountedRef.current) return;
     if (!allowed) {
       Alert.alert(
         '需要允许安装应用',
-        '安装包已下载并校验通过！请先在系统设置中允许「百度贴吧纯净版」安装未知应用，返回后再点击「立即安装」即可原位覆盖升级。',
+        '安装包已下载并通过校验！请先在系统设置中允许「百度贴吧纯净版」安装未知应用，返回后再点击「立即安装」即可原位覆盖升级。',
         [
           { text: '取消', style: 'cancel' },
           {
@@ -143,53 +197,155 @@ export function UpdateModal({ visible, onClose, onChecked }: UpdateModalProps) {
       return;
     }
     const ok = await installApkNative(filePath);
+    if (!mountedRef.current) return;
     if (!ok) {
       Alert.alert('拉起安装器失败', '可以尝试点击下方「浏览器下载」手动安装。');
     }
   };
 
+  const handleExportToDownloads = async () => {
+    if (!downloadedPath || !checkResult?.latest || exportingApk) return;
+    setExportingApk(true);
+    try {
+      const exported = await exportApkToPublicDownloadsNative(
+        downloadedPath,
+        checkResult.latest.apkName
+      );
+      if (!mountedRef.current) return;
+      setExportedFileName(exported.displayName);
+      Alert.alert(
+        '已保存到手机下载目录',
+        `文件已保存至 Download/${exported.displayName}。\n\n接下来请卸载当前旧签名版本，然后打开系统「文件管理」→「Download」目录点击该 APK 完成安装，后续版本即可永久支持应用内覆盖升级。`
+      );
+    } catch (err) {
+      if (!mountedRef.current) return;
+      Alert.alert(
+        '保存失败',
+        err instanceof Error
+          ? `${err.message}，您也可以点击「浏览器下载」直接保存安装包。`
+          : '无法写入手机下载目录，请改用「浏览器下载」。'
+      );
+    } finally {
+      if (mountedRef.current) {
+        setExportingApk(false);
+      }
+    }
+  };
+
   const handleDownloadAndInstall = async () => {
-    if (!checkResult?.latest) return;
-    if (selectedRoute === 'custom' && !customMirror.trim()) {
-      Alert.alert('请填写自定义镜像', '请在下方输入自定义 GitHub 加速前缀，或切换其它内置线路。');
+    if (!checkResult?.latest || downloadingRef.current) return;
+
+    const latest = checkResult.latest;
+    if (!isValidSha256Hex(latest.sha256)) {
+      setDownloadError(
+        '更新清单缺少有效的 64 位 SHA-256 校验值，出于安全原因已拦截应用内下载，请稍后重新检测。'
+      );
       return;
     }
 
-    const latest = checkResult.latest;
+    if (selectedRoute === 'custom') {
+      const normalized = normalizeMirrorPrefix(customMirror);
+      if (!normalized) {
+        Alert.alert(
+          '请填写有效的 HTTPS 自定义镜像',
+          '自定义加速镜像仅支持公开的 https:// 前缀，或切换其它内置线路。'
+        );
+        return;
+      }
+    }
+
     const targetUrl = buildAcceleratedUrl(latest.githubUrl, selectedRoute, customMirror);
+    if (!targetUrl) {
+      setDownloadError('下载地址校验未通过，请切换线路或重新检测更新。');
+      return;
+    }
 
     if (!isNativeUpdaterAvailable) {
       await WebBrowser.openBrowserAsync(targetUrl).catch(() => undefined);
       return;
     }
 
+    downloadingRef.current = true;
     setDownloading(true);
     setDownloadError(null);
     setDownloadedPath(null);
     setVerifiedSha(false);
+    setSignatureMismatch(false);
+    setSignatureMismatchReason(null);
+    setExportedFileName(null);
     setProgress({ received: 0, total: latest.apkSize || 0, percent: 0 });
+
+    // Subscribe BEFORE starting native download so early progress events are never missed
+    progressUnsubRef.current?.();
+    const unsubProgress = subscribeApkDownloadProgress((p) => {
+      if (mountedRef.current) {
+        setProgress(p);
+      }
+    });
+    progressUnsubRef.current = unsubProgress;
 
     try {
       const res = await downloadApkNative(targetUrl, latest.apkName);
-      if (latest.sha256 && res.sha256.toUpperCase() !== latest.sha256.toUpperCase()) {
+      if (!mountedRef.current) return;
+
+      const downloadedSha = (res.sha256 || '').trim().toUpperCase();
+      const expectedSha = latest.sha256.trim().toUpperCase();
+      if (!isValidSha256Hex(downloadedSha) || downloadedSha !== expectedSha) {
+        await deleteCachedApkNative(res.filePath).catch(() => undefined);
+        if (!mountedRef.current) return;
         setDownloadError(
-          '安装包 SHA-256 校验未通过（可能该加速节点缓存异常），已拦截安装，请切换另一条线路重试。'
+          '安装包 SHA-256 校验未通过（可能该加速节点缓存异常或文件已损坏），已自动删除损坏包并拦截安装，请切换另一条线路重试。'
+        );
+        setRoutesExpanded(true);
+        return;
+      }
+
+      const verifyRes = await verifyApkArchiveNative(res.filePath);
+      if (!mountedRef.current) return;
+
+      if (!verifyRes.packageMatches) {
+        await deleteCachedApkNative(res.filePath).catch(() => undefined);
+        if (!mountedRef.current) return;
+        setDownloadError(
+          verifyRes.reason || '安装包应用标识与当前应用不匹配，已自动删除并拦截安装。'
+        );
+        setRoutesExpanded(true);
+        return;
+      }
+
+      setVerifiedSha(true);
+      setDownloadedPath(res.filePath);
+
+      if (!verifyRes.signatureMatches) {
+        setSignatureMismatch(true);
+        setSignatureMismatchReason(
+          verifyRes.reason ||
+            '新版本已启用正式 Release 签名，与当前旧版签名不一致，Android 系统无法直接覆盖安装。'
         );
         return;
       }
-      setVerifiedSha(Boolean(latest.sha256));
-      setDownloadedPath(res.filePath);
+
       await triggerInstall(res.filePath);
     } catch (err) {
+      if (!mountedRef.current) return;
       const msg = err instanceof Error ? err.message : '下载失败';
       if (msg.includes('DOWNLOAD_CANCELLED')) {
         setDownloadError('已取消下载');
+      } else if (msg.includes('DOWNLOAD_IN_PROGRESS')) {
+        setDownloadError('已有下载任务正在进行，请稍候');
       } else {
         setDownloadError(`当前线路下载失败（${msg}），建议切换下方加速线路重试`);
         setRoutesExpanded(true);
       }
     } finally {
-      setDownloading(false);
+      unsubProgress();
+      if (progressUnsubRef.current === unsubProgress) {
+        progressUnsubRef.current = null;
+      }
+      downloadingRef.current = false;
+      if (mountedRef.current) {
+        setDownloading(false);
+      }
     }
   };
 
@@ -199,7 +355,9 @@ export function UpdateModal({ visible, onClose, onChecked }: UpdateModalProps) {
 
   const handleOpenInBrowser = () => {
     if (!checkResult?.latest) return;
-    const url = buildAcceleratedUrl(checkResult.latest.githubUrl, selectedRoute, customMirror);
+    const url =
+      buildAcceleratedUrl(checkResult.latest.githubUrl, selectedRoute, customMirror) ||
+      checkResult.latest.githubUrl;
     WebBrowser.openBrowserAsync(url).catch(() => undefined);
   };
 
@@ -240,7 +398,7 @@ export function UpdateModal({ visible, onClose, onChecked }: UpdateModalProps) {
                 <View style={[styles.iconBadge, { backgroundColor: palette.accentSoft }]}>
                   <Ionicons name="cloud-download-outline" size={18} color={palette.accent} />
                 </View>
-                <View>
+                <View style={styles.headerTextWrap}>
                   <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.title, { color: palette.text }]}>
                     应用在线更新
                   </Text>
@@ -337,7 +495,9 @@ export function UpdateModal({ visible, onClose, onChecked }: UpdateModalProps) {
 
                   <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.sourceText, { color: palette.textMuted }]}>
                     检测来源：{checkResult.sourceLabel}
-                    {checkResult.latest.sha256 ? ' · 支持 SHA-256 防篡改校验' : ''}
+                    {isValidSha256Hex(checkResult.latest.sha256)
+                      ? ' · 强制 SHA-256 与签名校验'
+                      : ' · 缺少 SHA-256 校验值'}
                   </Text>
 
                   {checkResult.latest.notes ? (
@@ -414,6 +574,7 @@ export function UpdateModal({ visible, onClose, onChecked }: UpdateModalProps) {
                           >
                             <Text
                               {...ANDROID_SAFE_TEXT_PROPS}
+                              numberOfLines={1}
                               style={[
                                 styles.routeTitle,
                                 { color: active ? palette.accent : palette.text },
@@ -438,7 +599,7 @@ export function UpdateModal({ visible, onClose, onChecked }: UpdateModalProps) {
                         <TextInput
                           value={customMirror}
                           onChangeText={setCustomMirror}
-                          placeholder="例如 https://gh-proxy.org/"
+                          placeholder="仅支持 https:// 例如 https://gh-proxy.org/"
                           placeholderTextColor={palette.textMuted}
                           autoCapitalize="none"
                           autoCorrect={false}
@@ -501,7 +662,36 @@ export function UpdateModal({ visible, onClose, onChecked }: UpdateModalProps) {
                 </Text>
               ) : null}
 
-              {downloadedPath && !downloading ? (
+              {downloadedPath && !downloading && signatureMismatch ? (
+                <View
+                  style={[
+                    styles.signatureGuideCard,
+                    { backgroundColor: palette.goldSoft, borderColor: palette.gold },
+                  ]}
+                >
+                  <View style={styles.signatureGuideHeader}>
+                    <Ionicons name="key-outline" size={16} color={palette.gold} />
+                    <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.signatureGuideTitle, { color: palette.text }]}>
+                      检测到签名变更（需换签安装）
+                    </Text>
+                  </View>
+                  <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.signatureGuideBody, { color: palette.textSecondary }]}>
+                    {signatureMismatchReason}
+                  </Text>
+                  <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.signatureGuideSteps, { color: palette.text }]}>
+                    1. 点击下方「保存到手机下载目录」（已通过 SHA-256 完整性校验）{'\n'}
+                    2. 卸载当前旧版应用（重新安装后登录账号即可）{'\n'}
+                    3. 打开文件管理 → Download 目录安装新版，后续版本永久支持原位覆盖更新
+                  </Text>
+                  {exportedFileName ? (
+                    <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.exportedHint, { color: palette.success }]}>
+                      ✓ 已保存至 Download/{exportedFileName}
+                    </Text>
+                  ) : null}
+                </View>
+              ) : null}
+
+              {downloadedPath && !downloading && !signatureMismatch ? (
                 <View
                   style={[
                     styles.readyBanner,
@@ -510,7 +700,9 @@ export function UpdateModal({ visible, onClose, onChecked }: UpdateModalProps) {
                 >
                   <Ionicons name="shield-checkmark" size={16} color={palette.success} />
                   <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.readyText, { color: palette.success }]}>
-                    {verifiedSha ? '安装包 SHA-256 校验通过，可安全覆盖安装' : '安装包已就绪，点击下方按钮安装'}
+                    {verifiedSha
+                      ? '安装包 SHA-256 与签名校验均已通过，可安全原位覆盖安装'
+                      : '安装包已就绪，点击下方按钮安装'}
                   </Text>
                 </View>
               ) : null}
@@ -529,6 +721,38 @@ export function UpdateModal({ visible, onClose, onChecked }: UpdateModalProps) {
                     取消下载
                   </Text>
                 </Pressable>
+              ) : downloadedPath && signatureMismatch ? (
+                <View style={styles.mismatchBtnGroup}>
+                  <Pressable
+                    disabled={exportingApk}
+                    onPress={handleExportToDownloads}
+                    style={[
+                      styles.primaryBtn,
+                      { backgroundColor: palette.accent, opacity: exportingApk ? 0.7 : 1 },
+                    ]}
+                  >
+                    {exportingApk ? (
+                      <ActivityIndicator size="small" color={palette.accentText} />
+                    ) : (
+                      <Ionicons name="folder-open-outline" size={17} color={palette.accentText} />
+                    )}
+                    <Text style={{ color: palette.accentText, fontWeight: '800', fontSize: 14 }}>
+                      {exportedFileName ? '再次保存到手机下载目录' : '保存到手机下载目录'}
+                    </Text>
+                  </Pressable>
+                  <Pressable
+                    onPress={handleOpenInBrowser}
+                    style={[
+                      styles.secondaryOutlineBtn,
+                      { backgroundColor: palette.surfaceAlt, borderColor: palette.glassBorder },
+                    ]}
+                  >
+                    <Ionicons name="open-outline" size={15} color={palette.text} />
+                    <Text style={{ color: palette.text, fontWeight: '700', fontSize: 13 }}>
+                      浏览器下载兜底
+                    </Text>
+                  </Pressable>
+                </View>
               ) : downloadedPath ? (
                 <Pressable
                   onPress={() => triggerInstall(downloadedPath)}
@@ -618,6 +842,9 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 10,
+    flex: 1,
+  },
+  headerTextWrap: {
     flex: 1,
   },
   iconBadge: {
@@ -737,17 +964,15 @@ const styles = StyleSheet.create({
     marginTop: 12,
     gap: 8,
   },
-  sectionLabel: {
-    fontSize: 12,
-    fontWeight: '700',
-  },
   routeGrid: {
     flexDirection: 'row',
     flexWrap: 'wrap',
     gap: 8,
   },
   routeChip: {
-    width: '48.2%',
+    flexBasis: '46%',
+    flexGrow: 1,
+    minWidth: 112,
     borderRadius: 12,
     borderWidth: 1,
     paddingHorizontal: 10,
@@ -817,6 +1042,35 @@ const styles = StyleSheet.create({
     fontSize: 12,
     lineHeight: 17,
   },
+  signatureGuideCard: {
+    marginTop: 10,
+    borderRadius: 12,
+    borderWidth: 1,
+    padding: 11,
+    gap: 6,
+  },
+  signatureGuideHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  signatureGuideTitle: {
+    fontSize: 13,
+    fontWeight: '800',
+  },
+  signatureGuideBody: {
+    fontSize: 12,
+    lineHeight: 17.5,
+  },
+  signatureGuideSteps: {
+    fontSize: 12,
+    lineHeight: 18.5,
+    fontWeight: '600',
+  },
+  exportedHint: {
+    fontSize: 12,
+    fontWeight: '700',
+  },
   readyBanner: {
     marginTop: 10,
     flexDirection: 'row',
@@ -836,6 +1090,9 @@ const styles = StyleSheet.create({
     gap: 8,
     paddingTop: 2,
   },
+  mismatchBtnGroup: {
+    gap: 8,
+  },
   primaryBtn: {
     height: 44,
     borderRadius: 14,
@@ -843,6 +1100,15 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
     gap: 7,
+  },
+  secondaryOutlineBtn: {
+    height: 38,
+    borderRadius: 12,
+    borderWidth: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
   },
   secondaryRow: {
     flexDirection: 'row',

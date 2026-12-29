@@ -4,6 +4,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
+  BackHandler,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -11,6 +12,7 @@ import {
   TextInput,
   View,
 } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import {
   WebView,
   type WebViewMessageEvent,
@@ -24,22 +26,38 @@ import { useApp } from '@/context/AppContext';
 import { tiebaApi } from '@/services/tiebaApi';
 import { parseBaiduCookie } from '@/services/tiebaHelpers';
 import {
+  clearNativeCookies,
   getNativeCookies,
   setNativeCookie,
 } from '../../modules/tieba-cookie-bridge';
 
 const COOKIE_SNIFFER_JS = `
   (function() {
+    var proto = (window.location && window.location.protocol || '').toLowerCase();
+    var host = (window.location && window.location.hostname || '').toLowerCase().replace(/\\.$/, '');
+    if (proto !== 'https:' || (host !== 'baidu.com' && host.slice(-10) !== '.baidu.com')) {
+      return;
+    }
+    var timerId = null;
+    var sent = false;
     function sendCookies() {
+      if (sent) return;
       try {
         var c = document.cookie || '';
         if (c.indexOf('BDUSS=') !== -1) {
+          sent = true;
+          if (timerId !== null) {
+            clearInterval(timerId);
+            timerId = null;
+          }
           window.ReactNativeWebView && window.ReactNativeWebView.postMessage(JSON.stringify({ type: 'cookie', cookie: c }));
         }
       } catch (e) {}
     }
     sendCookies();
-    setInterval(sendCookies, 1500);
+    if (!sent) {
+      timerId = setInterval(sendCookies, 1500);
+    }
   })();
   true;
 `;
@@ -50,48 +68,177 @@ const BAIDU_COOKIE_URLS = [
   'https://wappass.baidu.com',
 ];
 
+const MAX_RENDER_CRASH_RETRIES = 3;
+
+function isAllowedBaiduLoginHost(hostname: string): boolean {
+  const h = hostname.toLowerCase().replace(/\.$/, '');
+  if (!h || h.startsWith('.') || h.includes('..')) return false;
+  if (h === 'downpack.baidu.com') return false;
+  return (
+    h === 'baidu.com' ||
+    h.endsWith('.baidu.com') ||
+    h === 'bdstatic.com' ||
+    h.endsWith('.bdstatic.com') ||
+    h === 'bdimg.com' ||
+    h.endsWith('.bdimg.com')
+  );
+}
+
+function isAllowedBaiduLoginUrl(raw?: string): boolean {
+  if (!raw) return false;
+  const trimmed = raw.trim();
+  if (!trimmed || /[\u0000-\u001f\u007f\\]/.test(trimmed)) return false;
+  if (/downpack\.baidu\.com|pkg-tieba|baidutieba.*\.apk/i.test(trimmed)) return false;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:') return false;
+    if (parsed.username || parsed.password) return false;
+    return isAllowedBaiduLoginHost(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
+
+function isBaiduHttpsOrigin(raw?: string): boolean {
+  if (!raw) return false;
+  const trimmed = raw.trim();
+  if (!trimmed || /[\u0000-\u001f\u007f\\]/.test(trimmed)) return false;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:') return false;
+    if (parsed.username || parsed.password) return false;
+    const h = parsed.hostname.toLowerCase().replace(/\.$/, '');
+    return h === 'baidu.com' || h.endsWith('.baidu.com');
+  } catch {
+    return false;
+  }
+}
+
 export default function LoginScreen() {
   const router = useRouter();
-  const { palette, setSession } = useApp();
+  const insets = useSafeAreaInsets();
+  const { palette, session, setSession } = useApp();
   const [mode, setMode] = useState<'webview' | 'manual'>('webview');
   const [cookieInput, setCookieInput] = useState('');
   const [verifying, setVerifying] = useState(false);
   const [extractingNative, setExtractingNative] = useState(false);
+  const [cookieReady, setCookieReady] = useState(Boolean(session));
+  const [webViewKey, setWebViewKey] = useState(0);
+  const [renderCrashFailed, setRenderCrashFailed] = useState(false);
+
+  const mountedRef = useRef(true);
   const handledRef = useRef(false);
   const verifyingRef = useRef(false);
+  const failedBdussSetRef = useRef<Set<string>>(new Set());
+  const webViewRef = useRef<WebView<{}>>(null);
+  const canGoBackRef = useRef(false);
+  const renderCrashCountRef = useRef(0);
+  const initialLoggedInRef = useRef(Boolean(session));
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  // When entering login page while logged out, clear stale/expired native WebView cookies first
+  useEffect(() => {
+    if (initialLoggedInRef.current) {
+      setCookieReady(true);
+      return;
+    }
+    let active = true;
+    clearNativeCookies()
+      .catch(() => undefined)
+      .finally(() => {
+        if (active && mountedRef.current) {
+          setCookieReady(true);
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (mode !== 'webview') {
+      canGoBackRef.current = false;
+      return;
+    }
+    const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+      if (canGoBackRef.current && webViewRef.current) {
+        webViewRef.current.goBack();
+        return true;
+      }
+      return false;
+    });
+    return () => sub.remove();
+  }, [mode]);
 
   const finalizeLogin = useCallback(
     async (bduss: string, stoken?: string, syncBackToWebView = false) => {
-      if (verifyingRef.current) return;
+      if (verifyingRef.current || !mountedRef.current) return;
+
+      // Re-validate tokens via hardened parseBaiduCookie (guards charset, CRLF/cookie injection)
+      const validated = parseBaiduCookie(
+        stoken ? `BDUSS=${bduss}; STOKEN=${stoken}` : `BDUSS=${bduss}`
+      );
+      if (!validated?.bduss) {
+        handledRef.current = false;
+        if (mountedRef.current) {
+          Alert.alert('登录凭证无效', 'Cookie 包含非法字符或格式不正确，请重新获取有效 BDUSS。');
+        }
+        return;
+      }
+
+      const safeBduss = validated.bduss;
+      const safeStoken = validated.stoken;
+
       verifyingRef.current = true;
-      setVerifying(true);
+      handledRef.current = true;
+      if (mountedRef.current) setVerifying(true);
       try {
-        const verified = await tiebaApi.verifyLogin(bduss, stoken);
+        const verified = await tiebaApi.verifyLogin(safeBduss, safeStoken);
+        if (!mountedRef.current) return;
+
         if (syncBackToWebView) {
           await setNativeCookie(
             'https://baidu.com',
-            `BDUSS=${bduss}; Domain=.baidu.com; Path=/`
+            `BDUSS=${safeBduss}; Domain=.baidu.com; Path=/; Secure; HttpOnly`
           ).catch(() => undefined);
-          if (stoken) {
+          if (safeStoken) {
             await setNativeCookie(
               'https://tieba.baidu.com',
-              `STOKEN=${stoken}; Domain=.tieba.baidu.com; Path=/`
+              `STOKEN=${safeStoken}; Domain=.tieba.baidu.com; Path=/; Secure; HttpOnly`
             ).catch(() => undefined);
           }
         }
+        if (!mountedRef.current) return;
+
         await setSession(verified);
+        if (!mountedRef.current) return;
+
         Alert.alert('登录成功', `欢迎回来，${verified.username || '贴吧吧友'}！`, [
-          { text: '开始逛吧', onPress: () => router.back() },
+          {
+            text: '开始逛吧',
+            onPress: () => {
+              if (mountedRef.current) router.back();
+            },
+          },
         ]);
       } catch (err) {
+        failedBdussSetRef.current.add(safeBduss);
         handledRef.current = false;
-        Alert.alert(
-          '登录校验失败',
-          err instanceof Error ? err.message : '请检查 BDUSS 是否有效'
-        );
+        if (mountedRef.current) {
+          Alert.alert(
+            '登录校验失败',
+            err instanceof Error ? err.message : '请检查 BDUSS 是否有效'
+          );
+        }
       } finally {
         verifyingRef.current = false;
-        setVerifying(false);
+        if (mountedRef.current) setVerifying(false);
       }
     },
     [router, setSession]
@@ -99,26 +246,37 @@ export default function LoginScreen() {
 
   const probeNativeCookies = useCallback(
     async (showMissAlert = false) => {
-      if (handledRef.current || verifyingRef.current) return false;
+      if (handledRef.current || verifyingRef.current || !mountedRef.current) return false;
       try {
         const rawList = await Promise.all(
           BAIDU_COOKIE_URLS.map((u) => getNativeCookies(u))
         );
+        if (!mountedRef.current || handledRef.current || verifyingRef.current) return false;
+
         const combined = rawList.filter(Boolean).join('; ');
         const parsed = parseBaiduCookie(combined);
         if (parsed?.bduss) {
+          if (failedBdussSetRef.current.has(parsed.bduss)) {
+            if (showMissAlert && mountedRef.current) {
+              Alert.alert(
+                '登录态已失效',
+                '检测到的网页 Cookie 已验证失效，请在页面中重新登录百度账号，或切到右侧手动粘贴新的 BDUSS。'
+              );
+            }
+            return false;
+          }
           handledRef.current = true;
           await finalizeLogin(parsed.bduss, parsed.stoken, false);
           return true;
         }
-        if (showMissAlert) {
+        if (showMissAlert && mountedRef.current) {
           Alert.alert(
             '尚未检测到登录态',
             '请先在下方百度官方页面完成登录并等待页面跳转进贴吧，然后再点「立即提取」。'
           );
         }
       } catch {
-        if (showMissAlert) {
+        if (showMissAlert && mountedRef.current) {
           Alert.alert('读取失败', '暂时无法读取网页凭证，请重试或切到右侧手动导入。');
         }
       }
@@ -129,53 +287,70 @@ export default function LoginScreen() {
 
   // Continuously check Android native WebView CookieManager (reads HttpOnly BDUSS & STOKEN!)
   useEffect(() => {
-    if (mode !== 'webview') return;
+    if (mode !== 'webview' || !cookieReady) return;
     const timer = setInterval(() => {
-      if (!handledRef.current && !verifyingRef.current) {
+      if (mountedRef.current && !handledRef.current && !verifyingRef.current) {
         probeNativeCookies(false).catch(() => undefined);
       }
     }, 1400);
     return () => clearInterval(timer);
-  }, [mode, probeNativeCookies]);
+  }, [mode, cookieReady, probeNativeCookies]);
 
-  const handleWebMessage = (event: WebViewMessageEvent) => {
-    if (handledRef.current) return;
-    try {
-      const msg = JSON.parse(event.nativeEvent.data);
-      if (msg?.type === 'cookie' && typeof msg.cookie === 'string') {
-        const parsed = parseBaiduCookie(msg.cookie);
-        if (parsed?.bduss) {
-          handledRef.current = true;
-          finalizeLogin(parsed.bduss, parsed.stoken, false);
+  const handleWebMessage = useCallback(
+    (event: WebViewMessageEvent) => {
+      if (handledRef.current || verifyingRef.current || !mountedRef.current) return;
+      // Strict origin check prevents Login CSRF from any non-Baidu page
+      if (!isBaiduHttpsOrigin(event.nativeEvent.url)) return;
+      try {
+        const msg = JSON.parse(event.nativeEvent.data);
+        if (msg?.type === 'cookie' && typeof msg.cookie === 'string') {
+          const parsed = parseBaiduCookie(msg.cookie);
+          if (parsed?.bduss && !failedBdussSetRef.current.has(parsed.bduss)) {
+            handledRef.current = true;
+            finalizeLogin(parsed.bduss, parsed.stoken, false);
+          }
         }
+      } catch {
+        // ignore non-JSON messages
       }
-    } catch {
-      // ignore non-JSON messages
-    }
-  };
+    },
+    [finalizeLogin]
+  );
 
-  const handleNavChange = (nav: WebViewNavigation) => {
-    if (handledRef.current || verifyingRef.current) return;
-    if (
-      nav.url &&
-      (nav.url.includes('tieba.baidu.com') ||
-        nav.url.includes('m.baidu.com') ||
-        nav.url.includes('passport.baidu.com'))
-    ) {
-      probeNativeCookies(false).catch(() => undefined);
-    }
-  };
+  const handleShouldStartLoad = useCallback((req: { url: string }) => {
+    return isAllowedBaiduLoginUrl(req.url);
+  }, []);
+
+  const handleNavChange = useCallback(
+    (nav: WebViewNavigation) => {
+      canGoBackRef.current = Boolean(nav.canGoBack);
+      if (handledRef.current || verifyingRef.current || !mountedRef.current) return;
+      if (isBaiduHttpsOrigin(nav.url)) {
+        probeNativeCookies(false).catch(() => undefined);
+      }
+    },
+    [probeNativeCookies]
+  );
 
   const handleManualExtractPress = async () => {
+    if (extractingNative || verifyingRef.current || handledRef.current) return;
     setExtractingNative(true);
     try {
       await probeNativeCookies(true);
     } finally {
-      setExtractingNative(false);
+      if (mountedRef.current) setExtractingNative(false);
     }
   };
 
+  const handleManualRemount = useCallback(() => {
+    renderCrashCountRef.current = 0;
+    canGoBackRef.current = false;
+    setRenderCrashFailed(false);
+    setWebViewKey((k) => k + 1);
+  }, []);
+
   const handleManualSubmit = () => {
+    if (verifyingRef.current || handledRef.current) return;
     const parsed = parseBaiduCookie(cookieInput);
     if (!parsed?.bduss) {
       Alert.alert(
@@ -184,11 +359,13 @@ export default function LoginScreen() {
       );
       return;
     }
+    // Explicit manual submit clears prior blacklist entry so user can deliberately retry
+    failedBdussSetRef.current.delete(parsed.bduss);
     finalizeLogin(parsed.bduss, parsed.stoken, true);
   };
 
   return (
-    <View style={styles.container}>
+    <View style={[styles.container, { paddingBottom: insets.bottom }]}>
       <GlacierBackdrop />
 
       <View
@@ -198,7 +375,10 @@ export default function LoginScreen() {
         ]}
       >
         <Pressable
-          onPress={() => setMode('webview')}
+          onPress={() => {
+            canGoBackRef.current = false;
+            setMode('webview');
+          }}
           style={[
             styles.modeBtn,
             { backgroundColor: mode === 'webview' ? palette.accent : palette.surfaceAlt },
@@ -215,7 +395,10 @@ export default function LoginScreen() {
           </Text>
         </Pressable>
         <Pressable
-          onPress={() => setMode('manual')}
+          onPress={() => {
+            canGoBackRef.current = false;
+            setMode('manual');
+          }}
           style={[
             styles.modeBtn,
             { backgroundColor: mode === 'manual' ? palette.accent : palette.surfaceAlt },
@@ -253,7 +436,7 @@ export default function LoginScreen() {
               登录成功后自动读取系统 HttpOnly 凭证并跳转，无需手动复制 BDUSS。
             </Text>
             <Pressable
-              disabled={extractingNative || verifying}
+              disabled={extractingNative || verifying || !cookieReady}
               onPress={handleManualExtractPress}
               style={[
                 styles.extractBtn,
@@ -265,25 +448,106 @@ export default function LoginScreen() {
               </Text>
             </Pressable>
           </View>
-          <WebView
-            source={{
-              uri: 'https://wappass.baidu.com/passport/?login&u=https%3A%2F%2Ftieba.baidu.com%2Findex%2Ftbwise%2Fmine',
-            }}
-            injectedJavaScript={COOKIE_SNIFFER_JS}
-            onMessage={handleWebMessage}
-            onNavigationStateChange={handleNavChange}
-            onLoadEnd={() => {
-              probeNativeCookies(false).catch(() => undefined);
-            }}
-            sharedCookiesEnabled
-            thirdPartyCookiesEnabled
-            javaScriptEnabled
-            domStorageEnabled
-            style={{ flex: 1 }}
-          />
+          {cookieReady ? (
+            renderCrashFailed ? (
+              <View style={styles.crashWrap}>
+                <View
+                  style={[
+                    styles.crashCard,
+                    getCardShadow(palette, 'sm'),
+                    { backgroundColor: palette.card, borderColor: palette.glassBorder },
+                  ]}
+                >
+                  <Ionicons name="warning-outline" size={32} color={palette.danger} />
+                  <Text
+                    {...ANDROID_SAFE_TEXT_PROPS}
+                    style={{
+                      color: palette.text,
+                      fontSize: 14.5,
+                      fontWeight: '700',
+                      textAlign: 'center',
+                    }}
+                  >
+                    登录网页渲染进程多次异常退出
+                  </Text>
+                  <Text
+                    {...ANDROID_SAFE_TEXT_PROPS}
+                    style={{
+                      color: palette.textSecondary,
+                      fontSize: 12.5,
+                      lineHeight: 18,
+                      textAlign: 'center',
+                    }}
+                  >
+                    已暂停自动重建，请点击下方手动重试，或切到右侧「粘贴 BDUSS / Cookie」完成登录。
+                  </Text>
+                  <Pressable
+                    onPress={handleManualRemount}
+                    style={[styles.retryWebBtn, { backgroundColor: palette.accent }]}
+                  >
+                    <Text style={{ color: palette.accentText, fontSize: 13, fontWeight: '700' }}>
+                      手动重试加载
+                    </Text>
+                  </Pressable>
+                </View>
+              </View>
+            ) : (
+              <WebView
+                key={webViewKey}
+                ref={webViewRef}
+                source={{
+                  uri: 'https://wappass.baidu.com/passport/?login&u=https%3A%2F%2Ftieba.baidu.com%2Findex%2Ftbwise%2Fmine',
+                }}
+                originWhitelist={['*']}
+                setSupportMultipleWindows={false}
+                onShouldStartLoadWithRequest={handleShouldStartLoad}
+                injectedJavaScript={COOKIE_SNIFFER_JS}
+                onMessage={handleWebMessage}
+                onNavigationStateChange={handleNavChange}
+                onLoadEnd={() => {
+                  if (mountedRef.current) {
+                    probeNativeCookies(false).catch(() => undefined);
+                  }
+                }}
+                onRenderProcessGone={() => {
+                  if (!mountedRef.current) return;
+                  canGoBackRef.current = false;
+                  const nextCount = renderCrashCountRef.current + 1;
+                  renderCrashCountRef.current = nextCount;
+                  if (nextCount <= MAX_RENDER_CRASH_RETRIES) {
+                    setWebViewKey((k) => k + 1);
+                  } else {
+                    setRenderCrashFailed(true);
+                  }
+                }}
+                sharedCookiesEnabled
+                thirdPartyCookiesEnabled={false}
+                javaScriptEnabled
+                domStorageEnabled
+                allowFileAccess={false}
+                allowFileAccessFromFileURLs={false}
+                allowUniversalAccessFromFileURLs={false}
+                mixedContentMode="never"
+                style={{ flex: 1 }}
+              />
+            )
+          ) : (
+            <View style={styles.cookiePrepBox}>
+              <ActivityIndicator size="large" color={palette.accent} />
+              <Text style={{ color: palette.textSecondary, fontSize: 13 }}>
+                正在准备安全登录环境…
+              </Text>
+            </View>
+          )}
         </View>
       ) : (
-        <ScrollView contentContainerStyle={styles.manualWrap} keyboardShouldPersistTaps="handled">
+        <ScrollView
+          contentContainerStyle={[
+            styles.manualWrap,
+            { paddingBottom: Math.max(24, insets.bottom + 16) },
+          ]}
+          keyboardShouldPersistTaps="handled"
+        >
           <View
             style={[
               styles.manualCard,
@@ -371,6 +635,33 @@ const styles = StyleSheet.create({
     paddingVertical: 5,
     borderRadius: 12,
     borderWidth: StyleSheet.hairlineWidth,
+  },
+  cookiePrepBox: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 10,
+  },
+  crashWrap: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    padding: 24,
+  },
+  crashCard: {
+    width: '100%',
+    maxWidth: 340,
+    borderRadius: 20,
+    borderWidth: 1,
+    padding: 20,
+    alignItems: 'center',
+    gap: 10,
+  },
+  retryWebBtn: {
+    marginTop: 4,
+    paddingHorizontal: 20,
+    paddingVertical: 10,
+    borderRadius: 16,
   },
   manualWrap: {
     padding: 14,

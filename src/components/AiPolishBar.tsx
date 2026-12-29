@@ -1,6 +1,6 @@
 import { Ionicons } from '@expo/vector-icons';
 import { useRouter } from 'expo-router';
-import React, { useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -13,8 +13,10 @@ import {
 
 import { ANDROID_SAFE_TEXT_PROPS } from '@/constants/textSafety';
 import { useApp } from '@/context/AppContext';
-import { polishReplyWithAi, type AiPolishStyle } from '@/services/aiAssistant';
+import { AiRequestError, polishReplyWithAi, type AiPolishStyle } from '@/services/aiAssistant';
 import { useAiConfig } from '@/services/aiStorage';
+
+const DEFAULT_HINT = '点上方风格胶囊一键润色草稿（发送前仍可自由修改）';
 
 const POLISH_ITEMS: Array<{ key: AiPolishStyle; label: string }> = [
   { key: 'concise', label: '更精简' },
@@ -44,9 +46,56 @@ export function AiPolishBar({
 
   const [busyStyle, setBusyStyle] = useState<AiPolishStyle | null>(null);
   const [originalDraft, setOriginalDraft] = useState<string | null>(null);
-  const [hintText, setHintText] = useState<string>(
-    '点上方风格胶囊一键润色草稿（发送前仍可自由修改）'
-  );
+  const [hintText, setHintText] = useState<string>(DEFAULT_HINT);
+
+  const mountedRef = useRef(true);
+  const busyRef = useRef(false);
+  const requestIdRef = useRef(0);
+  const abortControllerRef = useRef<AbortController | null>(null);
+  const latestDraftRef = useRef(draft);
+  const lastAppliedOutputRef = useRef<string | null>(null);
+  const originalDraftRef = useRef<string | null>(null);
+
+  latestDraftRef.current = draft;
+
+  const abortInFlight = useCallback(() => {
+    requestIdRef.current += 1;
+    busyRef.current = false;
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
+      abortControllerRef.current = null;
+    }
+    if (mountedRef.current) {
+      setBusyStyle(null);
+    }
+  }, []);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      busyRef.current = false;
+      requestIdRef.current += 1;
+      abortControllerRef.current?.abort();
+      abortControllerRef.current = null;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!config.enabled) {
+      abortInFlight();
+      setHintText(DEFAULT_HINT);
+    }
+  }, [abortInFlight, config.enabled]);
+
+  useEffect(() => {
+    if (lastAppliedOutputRef.current !== null && draft !== lastAppliedOutputRef.current) {
+      lastAppliedOutputRef.current = null;
+      originalDraftRef.current = null;
+      setOriginalDraft(null);
+      setHintText(DEFAULT_HINT);
+    }
+  }, [draft]);
 
   if (!config.enabled) return null;
 
@@ -59,8 +108,9 @@ export function AiPolishBar({
   };
 
   const handlePolish = async (style: AiPolishStyle) => {
-    if (busyStyle) return;
-    const clean = draft.trim();
+    if (busyRef.current) return;
+    const draftAtSend = latestDraftRef.current;
+    const clean = draftAtSend.trim();
     if (!clean) {
       Alert.alert('还没有草稿', '请先在输入框里写几句话，再点 AI 润色。');
       return;
@@ -73,34 +123,86 @@ export function AiPolishBar({
       return;
     }
 
-    const baseDraft = originalDraft ?? draft;
-    if (originalDraft === null) {
-      setOriginalDraft(draft);
-    }
+    abortInFlight();
+    busyRef.current = true;
+    const reqId = requestIdRef.current;
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+
+    const hadOriginalBeforeSend = originalDraftRef.current !== null;
+    const baseDraft = originalDraftRef.current ?? draftAtSend;
+    const endpointSnapshot = { ...runtime };
+    const styleLabel = POLISH_ITEMS.find((p) => p.key === style)?.label || '润色';
 
     setBusyStyle(style);
+    setHintText(`正在按「${styleLabel}」改写（${endpointSnapshot.provider.shortName}）…`);
     try {
       const res = await polishReplyWithAi({
-        endpoint: runtime,
+        endpoint: endpointSnapshot,
         community: 'tieba',
         style,
         draft: baseDraft,
         threadTitle,
         quotePreview,
+        signal: controller.signal,
       });
+      if (!mountedRef.current || requestIdRef.current !== reqId || controller.signal.aborted) {
+        return;
+      }
+
+      if (latestDraftRef.current !== draftAtSend) {
+        if (!hadOriginalBeforeSend) {
+          originalDraftRef.current = null;
+          setOriginalDraft(null);
+        }
+        setHintText('检测到你在润色期间修改了草稿，已保留最新输入。');
+        return;
+      }
+
+      if (!hadOriginalBeforeSend) {
+        originalDraftRef.current = baseDraft;
+        setOriginalDraft(baseDraft);
+      }
+      lastAppliedOutputRef.current = res.text;
       onApplyDraft(res.text);
-      const label = POLISH_ITEMS.find((p) => p.key === style)?.label || '润色';
-      setHintText(`已按「${label}」改写（${runtime.provider.shortName} · ${(res.latencyMs / 1000).toFixed(1)}s）`);
+      setHintText(
+        `已按「${styleLabel}」改写（${endpointSnapshot.provider.shortName} · ${(res.latencyMs / 1000).toFixed(1)}s）`
+      );
     } catch (err) {
-      Alert.alert('AI 润色失败', err instanceof Error ? err.message : '请稍后重试');
+      if (!mountedRef.current || requestIdRef.current !== reqId || controller.signal.aborted) {
+        return;
+      }
+      if (!hadOriginalBeforeSend) {
+        originalDraftRef.current = null;
+        setOriginalDraft(null);
+      }
+      if (err instanceof AiRequestError && err.isAborted) {
+        setHintText(DEFAULT_HINT);
+        return;
+      }
+      const errMsg = err instanceof Error ? err.message : '请稍后重试';
+      setHintText(`AI 润色失败：${errMsg}`);
+      Alert.alert('AI 润色失败', errMsg);
     } finally {
-      setBusyStyle(null);
+      if (abortControllerRef.current === controller) {
+        abortControllerRef.current = null;
+      }
+      if (requestIdRef.current === reqId) {
+        busyRef.current = false;
+        if (mountedRef.current) {
+          setBusyStyle(null);
+        }
+      }
     }
   };
 
   const handleRestore = () => {
-    if (originalDraft !== null) {
-      onApplyDraft(originalDraft);
+    const saved = originalDraftRef.current ?? originalDraft;
+    if (saved !== null) {
+      abortInFlight();
+      lastAppliedOutputRef.current = null;
+      originalDraftRef.current = null;
+      onApplyDraft(saved);
       setOriginalDraft(null);
       setHintText('已还原为原始草稿。');
     }
@@ -175,7 +277,7 @@ export function AiPolishBar({
         })}
       </ScrollView>
 
-      {!compact || originalDraft !== null ? (
+      {!compact || originalDraft !== null || hintText !== DEFAULT_HINT ? (
         <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.hint, { color: palette.textMuted }]}>
           {hintText}
         </Text>

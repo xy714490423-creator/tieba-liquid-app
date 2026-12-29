@@ -1,6 +1,6 @@
 import { Ionicons } from '@expo/vector-icons';
 import { Stack } from 'expo-router';
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   Pressable,
   ScrollView,
@@ -9,6 +9,7 @@ import {
   TextInput,
   View,
 } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { GlacierBackdrop } from '@/components/GlacierBackdrop';
 import { ANDROID_SAFE_TEXT_PROPS } from '@/constants/textSafety';
@@ -28,6 +29,7 @@ const SUGGESTED_KEYWORDS = [
 ];
 
 export default function KeywordsScreen() {
+  const insets = useSafeAreaInsets();
   const {
     palette,
     blockedKeywords,
@@ -41,10 +43,21 @@ export default function KeywordsScreen() {
     clearDislikedTids,
   } = useApp();
   const [input, setInput] = useState('');
+  const [duplicateHint, setDuplicateHint] = useState<string | null>(null);
+
+  const blockedKeywordLowerSet = useMemo(
+    () => new Set(blockedKeywords.map((k) => k.trim().toLowerCase()).filter(Boolean)),
+    [blockedKeywords]
+  );
 
   const handleAdd = async () => {
     const clean = input.trim();
     if (!clean) return;
+    if (blockedKeywordLowerSet.has(clean.toLowerCase())) {
+      setDuplicateHint(`「${clean}」已在屏蔽词列表中（不区分大小写）`);
+      return;
+    }
+    setDuplicateHint(null);
     await addBlockedKeyword(clean);
     setInput('');
   };
@@ -72,7 +85,11 @@ export default function KeywordsScreen() {
           <Ionicons name="shield-outline" size={16} color={palette.textMuted} />
           <TextInput
             value={input}
-            onChangeText={setInput}
+            onChangeText={(text) => {
+              setInput(text);
+              if (duplicateHint) setDuplicateHint(null);
+            }}
+            maxLength={50}
             placeholder="输入想屏蔽的词（如：引战、推广、某主播…）"
             placeholderTextColor={palette.textMuted}
             returnKeyType="done"
@@ -80,7 +97,13 @@ export default function KeywordsScreen() {
             style={[styles.input, { color: palette.text }]}
           />
           {input ? (
-            <Pressable onPress={() => setInput('')} hitSlop={8}>
+            <Pressable
+              onPress={() => {
+                setInput('');
+                setDuplicateHint(null);
+              }}
+              hitSlop={8}
+            >
               <Ionicons name="close-circle" size={17} color={palette.textMuted} />
             </Pressable>
           ) : null}
@@ -93,8 +116,28 @@ export default function KeywordsScreen() {
         </Pressable>
       </View>
 
+      {duplicateHint ? (
+        <View
+          style={[
+            styles.dupHintBar,
+            { backgroundColor: palette.goldSoft, borderBottomColor: palette.divider },
+          ]}
+        >
+          <Ionicons name="information-circle-outline" size={15} color={palette.gold} />
+          <Text
+            {...ANDROID_SAFE_TEXT_PROPS}
+            style={{ flex: 1, fontSize: 12, fontWeight: '600', color: palette.gold }}
+          >
+            {duplicateHint}
+          </Text>
+        </View>
+      ) : null}
+
       <ScrollView
-        contentContainerStyle={styles.scrollContent}
+        contentContainerStyle={[
+          styles.scrollContent,
+          { paddingBottom: Math.max(32, insets.bottom + 24) },
+        ]}
         keyboardShouldPersistTaps="handled"
       >
         {/* Blocked Bars */}
@@ -132,7 +175,12 @@ export default function KeywordsScreen() {
                     { backgroundColor: palette.badgeTopSoft, borderColor: palette.badgeTop },
                   ]}
                 >
-                  <Text style={{ fontSize: 13, fontWeight: '600', color: palette.badgeTop }}>
+                  <Text
+                    {...ANDROID_SAFE_TEXT_PROPS}
+                    numberOfLines={1}
+                    ellipsizeMode="tail"
+                    style={[styles.activeChipText, { color: palette.badgeTop }]}
+                  >
                     {bar}吧
                   </Text>
                   <Ionicons name="close" size={14} color={palette.badgeTop} />
@@ -170,7 +218,12 @@ export default function KeywordsScreen() {
                     { backgroundColor: palette.goldSoft, borderColor: palette.gold },
                   ]}
                 >
-                  <Text style={{ fontSize: 13, fontWeight: '600', color: palette.gold }}>
+                  <Text
+                    {...ANDROID_SAFE_TEXT_PROPS}
+                    numberOfLines={1}
+                    ellipsizeMode="tail"
+                    style={[styles.activeChipText, { color: palette.gold }]}
+                  >
                     {author}
                   </Text>
                   <Ionicons name="close" size={14} color={palette.gold} />
@@ -218,7 +271,12 @@ export default function KeywordsScreen() {
                     { backgroundColor: palette.dangerSoft, borderColor: palette.danger },
                   ]}
                 >
-                  <Text style={{ fontSize: 13, fontWeight: '600', color: palette.danger }}>
+                  <Text
+                    {...ANDROID_SAFE_TEXT_PROPS}
+                    numberOfLines={1}
+                    ellipsizeMode="tail"
+                    style={[styles.activeChipText, { color: palette.danger }]}
+                  >
                     {kw}
                   </Text>
                   <Ionicons name="close" size={14} color={palette.danger} />
@@ -243,12 +301,15 @@ export default function KeywordsScreen() {
           </Text>
           <View style={styles.chipGrid}>
             {SUGGESTED_KEYWORDS.map((kw) => {
-              const added = blockedKeywords.includes(kw);
+              const added = blockedKeywordLowerSet.has(kw.toLowerCase());
               return (
                 <Pressable
                   key={kw}
                   disabled={added}
-                  onPress={() => addBlockedKeyword(kw)}
+                  onPress={() => {
+                    setDuplicateHint(null);
+                    addBlockedKeyword(kw);
+                  }}
                   style={[
                     styles.presetChip,
                     {
@@ -337,6 +398,14 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
+  dupHintBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 14,
+    paddingVertical: 7,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
   scrollContent: {
     padding: 14,
     paddingBottom: 32,
@@ -359,6 +428,7 @@ const styles = StyleSheet.create({
     gap: 8,
   },
   activeChip: {
+    maxWidth: '100%',
     flexDirection: 'row',
     alignItems: 'center',
     gap: 5,
@@ -367,7 +437,13 @@ const styles = StyleSheet.create({
     borderRadius: 16,
     borderWidth: StyleSheet.hairlineWidth,
   },
+  activeChipText: {
+    fontSize: 13,
+    fontWeight: '600',
+    flexShrink: 1,
+  },
   presetChip: {
+    maxWidth: '100%',
     flexDirection: 'row',
     alignItems: 'center',
     gap: 4,

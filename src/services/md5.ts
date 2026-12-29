@@ -6,12 +6,23 @@ function utf8Bytes(str: string): Uint8Array {
   const bytes: number[] = [];
   for (let i = 0; i < str.length; i++) {
     let c = str.charCodeAt(i);
-    if (c >= 0xd800 && c <= 0xdbff && i + 1 < str.length) {
-      const next = str.charCodeAt(i + 1);
-      if (next >= 0xdc00 && next <= 0xdfff) {
-        c = ((c - 0xd800) << 10) + (next - 0xdc00) + 0x10000;
-        i++;
+    if (c >= 0xd800 && c <= 0xdbff) {
+      if (i + 1 < str.length) {
+        const next = str.charCodeAt(i + 1);
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          c = ((c - 0xd800) << 10) + (next - 0xdc00) + 0x10000;
+          i++;
+        } else {
+          // Lone high surrogate -> standard UTF-8 replacement character U+FFFD (EF BF BD)
+          c = 0xfffd;
+        }
+      } else {
+        // Trailing lone high surrogate -> U+FFFD
+        c = 0xfffd;
       }
+    } else if (c >= 0xdc00 && c <= 0xdfff) {
+      // Lone low surrogate -> U+FFFD
+      c = 0xfffd;
     }
     if (c < 0x80) {
       bytes.push(c);
@@ -115,6 +126,7 @@ export function md5Hex(input: string): string {
 
 export function signTiebaParams(params: Record<string, string>): string {
   const joined = Object.keys(params)
+    .filter((k) => k !== 'sign')
     .sort()
     .map((k) => `${k}=${params[k]}`)
     .join('');

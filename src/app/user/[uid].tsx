@@ -1,7 +1,7 @@
 import { Ionicons } from '@expo/vector-icons';
 import { Image as ExpoImage } from 'expo-image';
 import { Stack, useLocalSearchParams, useRouter } from 'expo-router';
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -26,6 +26,57 @@ import { copyTextNative } from '../../../modules/tieba-cookie-bridge';
 
 type UserTab = 'threads' | 'replies';
 
+function safeDecodeParam(raw?: string | string[]): string {
+  const val = Array.isArray(raw) ? raw[0] : raw;
+  if (!val) return '';
+  try {
+    return decodeURIComponent(val);
+  } catch {
+    return val;
+  }
+}
+
+function buildFallbackProfile(
+  uid: string,
+  name: string,
+  avatar: string
+): TiebaUserProfile | null {
+  if (!uid) return null;
+  return {
+    uid,
+    username: '',
+    nickname: name || `吧友 ${uid.slice(-4)}`,
+    avatar: avatar || undefined,
+    postNum: 0,
+    threadNum: 0,
+    concernNum: 0,
+    fansNum: 0,
+    totalAgreeNum: 0,
+    hasConcerned: false,
+  };
+}
+
+function getUserPostStableKey(item: TiebaUserPostItem): string {
+  const kind = item.isThread ? 't' : 'r';
+  if (item.pid) {
+    return `${kind}:${item.tid}:p:${item.pid}`;
+  }
+  const snippet = (item.contentText || item.title || '').slice(0, 48);
+  return `${kind}:${item.tid}:ts:${item.createTime}:${snippet}`;
+}
+
+function dedupeUserPosts(list: TiebaUserPostItem[]): TiebaUserPostItem[] {
+  const seen = new Set<string>();
+  const out: TiebaUserPostItem[] = [];
+  for (const item of list) {
+    const key = getUserPostStableKey(item);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(item);
+  }
+  return out;
+}
+
 export default function TiebaUserProfileScreen() {
   const params = useLocalSearchParams<{
     uid: string;
@@ -42,27 +93,18 @@ export default function TiebaUserProfileScreen() {
     removeBlockedAuthor,
   } = useApp();
 
-  const uid = (params.uid || '').trim();
+  const uid = safeDecodeParam(params.uid).trim();
+  const initialName = safeDecodeParam(params.name).trim();
+  const initialAvatar = safeDecodeParam(params.avatar).trim();
   const isMe = Boolean(session?.uid && String(session.uid) === uid);
 
-  const [profile, setProfile] = useState<TiebaUserProfile | null>(
-    uid
-      ? {
-          uid,
-          username: '',
-          nickname: params.name ? decodeURIComponent(params.name) : `吧友 ${uid.slice(-4)}`,
-          avatar: params.avatar ? decodeURIComponent(params.avatar) : undefined,
-          postNum: 0,
-          threadNum: 0,
-          concernNum: 0,
-          fansNum: 0,
-          totalAgreeNum: 0,
-          hasConcerned: false,
-        }
-      : null
+  const [profile, setProfile] = useState<TiebaUserProfile | null>(() =>
+    buildFallbackProfile(uid, initialName, initialAvatar)
   );
-  const [profileLoading, setProfileLoading] = useState(true);
-  const [profileError, setProfileError] = useState<string | null>(null);
+  const [profileLoading, setProfileLoading] = useState(Boolean(uid && uid !== '0'));
+  const [profileError, setProfileError] = useState<string | null>(
+    uid && uid !== '0' ? null : '无法识别该用户 ID'
+  );
 
   const [activeTab, setActiveTab] = useState<UserTab>('threads');
   const [items, setItems] = useState<TiebaUserPostItem[]>([]);
@@ -76,22 +118,88 @@ export default function TiebaUserProfileScreen() {
   const [viewerUrl, setViewerUrl] = useState<string | null>(null);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
 
+  const mountedRef = useRef(true);
+  const uidRef = useRef(uid);
+  uidRef.current = uid;
+  const activeTabRef = useRef<UserTab>(activeTab);
+  activeTabRef.current = activeTab;
+  const itemsRef = useRef<TiebaUserPostItem[]>(items);
+  itemsRef.current = items;
+
+  const uidReqIdRef = useRef(0);
+  const tabReqIdRef = useRef(0);
+  const followBusyRef = useRef(false);
+  const refreshingRef = useRef(false);
+  const loadingMoreRef = useRef(false);
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      uidReqIdRef.current += 1;
+      tabReqIdRef.current += 1;
+      if (toastTimerRef.current !== null) {
+        clearTimeout(toastTimerRef.current);
+        toastTimerRef.current = null;
+      }
+    };
+  }, []);
+
   const showToast = useCallback((msg: string) => {
+    if (!mountedRef.current) return;
+    if (toastTimerRef.current !== null) {
+      clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = null;
+    }
     setToastMsg(msg);
-    setTimeout(() => {
-      setToastMsg((cur) => (cur === msg ? null : cur));
+    toastTimerRef.current = setTimeout(() => {
+      toastTimerRef.current = null;
+      if (mountedRef.current) {
+        setToastMsg((cur) => (cur === msg ? null : cur));
+      }
     }, 2200);
   }, []);
 
-  const displayName = profile?.nickname || profile?.username || (uid ? `吧友 ${uid.slice(-4)}` : '用户主页');
+  const displayName =
+    profile?.nickname || profile?.username || (uid ? `吧友 ${uid.slice(-4)}` : '用户主页');
   const isBlocked = Boolean(
     displayName &&
       (blockedAuthors.includes(displayName) ||
         (profile?.username && blockedAuthors.includes(profile.username)))
   );
 
+  // Fully reset state whenever uid changes so stale user A data never bleeds into user B
+  const prevUidRef = useRef(uid);
+  useEffect(() => {
+    if (prevUidRef.current === uid) return;
+    prevUidRef.current = uid;
+    uidReqIdRef.current += 1;
+    tabReqIdRef.current += 1;
+    followBusyRef.current = false;
+    refreshingRef.current = false;
+    loadingMoreRef.current = false;
+    activeTabRef.current = 'threads';
+    itemsRef.current = [];
+    setProfile(buildFallbackProfile(uid, initialName, initialAvatar));
+    setProfileLoading(Boolean(uid && uid !== '0'));
+    setProfileError(uid && uid !== '0' ? null : '无法识别该用户 ID');
+    setActiveTab('threads');
+    setItems([]);
+    setPage(1);
+    setHasMore(false);
+    setListLoading(false);
+    setLoadingMore(false);
+    setListError(null);
+    setRefreshing(false);
+    setFollowBusy(false);
+    setViewerUrl(null);
+  }, [uid, initialName, initialAvatar]);
+
   const loadProfile = useCallback(async () => {
-    if (!uid || uid === '0') {
+    const reqUid = uid;
+    const reqId = ++uidReqIdRef.current;
+    if (!reqUid || reqUid === '0') {
       setProfileLoading(false);
       setProfileError('无法识别该用户 ID');
       return;
@@ -99,49 +207,129 @@ export default function TiebaUserProfileScreen() {
     setProfileLoading(true);
     setProfileError(null);
     try {
-      const res = await tiebaApi.fetchUserProfile(uid, session);
+      const res = await tiebaApi.fetchUserProfile(reqUid, session);
+      if (!mountedRef.current || reqId !== uidReqIdRef.current || uidRef.current !== reqUid) {
+        return;
+      }
       setProfile(res.profile);
-      if (activeTab === 'threads' && res.initialPosts.length > 0 && items.length === 0) {
-        setItems(res.initialPosts);
-        setHasMore(res.initialPosts.length >= 15);
+      if (
+        activeTabRef.current === 'threads' &&
+        res.initialPosts.length > 0 &&
+        itemsRef.current.length === 0
+      ) {
+        const dedupedInitial = dedupeUserPosts(res.initialPosts);
+        setItems((prev) => {
+          if (prev.length > 0 || activeTabRef.current !== 'threads') return prev;
+          itemsRef.current = dedupedInitial;
+          return dedupedInitial;
+        });
+        setHasMore(dedupedInitial.length >= 15);
       }
     } catch (err) {
+      if (!mountedRef.current || reqId !== uidReqIdRef.current || uidRef.current !== reqUid) {
+        return;
+      }
       setProfileError(err instanceof Error ? err.message : '加载用户资料失败');
     } finally {
-      setProfileLoading(false);
+      if (mountedRef.current && reqId === uidReqIdRef.current && uidRef.current === reqUid) {
+        setProfileLoading(false);
+      }
     }
   }, [uid, session]);
 
   const loadPosts = useCallback(
     async (tab: UserTab, targetPage = 1, append = false) => {
-      if (!uid || uid === '0') return;
-      if (!append) setListLoading(true);
-      else setLoadingMore(true);
+      const reqUid = uid;
+      if (!reqUid || reqUid === '0') {
+        setListLoading(false);
+        setLoadingMore(false);
+        setHasMore(false);
+        return;
+      }
+      if (append && loadingMoreRef.current) return;
+
+      const reqId = ++tabReqIdRef.current;
+      if (append) {
+        loadingMoreRef.current = true;
+        setLoadingMore(true);
+      } else {
+        loadingMoreRef.current = false;
+        setLoadingMore(false);
+        setListLoading(true);
+      }
       setListError(null);
+
       try {
         const list = await tiebaApi.fetchUserPosts({
-          uid,
+          uid: reqUid,
           isThread: tab === 'threads',
           page: targetPage,
           session,
         });
+        if (
+          !mountedRef.current ||
+          reqId !== tabReqIdRef.current ||
+          uidRef.current !== reqUid ||
+          activeTabRef.current !== tab
+        ) {
+          return;
+        }
         setPage(targetPage);
-        setHasMore(list.length >= 12);
-        setItems((prev) => {
-          if (!append) return list;
-          const seen = new Set(prev.map((x) => `${x.tid}_${x.pid || ''}`));
-          return [...prev, ...list.filter((x) => !seen.has(`${x.tid}_${x.pid || ''}`))];
-        });
+        if (!append) {
+          const deduped = dedupeUserPosts(list);
+          itemsRef.current = deduped;
+          setItems(deduped);
+          setHasMore(list.length >= 12);
+        } else {
+          const prev = itemsRef.current;
+          const seen = new Set(prev.map(getUserPostStableKey));
+          const uniqueAdded: TiebaUserPostItem[] = [];
+          for (const entry of list) {
+            const k = getUserPostStableKey(entry);
+            if (!seen.has(k)) {
+              seen.add(k);
+              uniqueAdded.push(entry);
+            }
+          }
+          const merged = [...prev, ...uniqueAdded];
+          itemsRef.current = merged;
+          setItems(merged);
+          setHasMore(uniqueAdded.length > 0 && list.length >= 12);
+        }
       } catch (err) {
-        setListError(err instanceof Error ? err.message : '加载动态失败');
-        if (!append) setItems([]);
-        setHasMore(false);
+        if (
+          !mountedRef.current ||
+          reqId !== tabReqIdRef.current ||
+          uidRef.current !== reqUid ||
+          activeTabRef.current !== tab
+        ) {
+          return;
+        }
+        const msg = err instanceof Error ? err.message : '加载动态失败';
+        if (!append) {
+          setListError(msg);
+          itemsRef.current = [];
+          setItems([]);
+          setHasMore(false);
+        } else {
+          showToast(msg);
+        }
       } finally {
-        setListLoading(false);
-        setLoadingMore(false);
+        if (
+          mountedRef.current &&
+          reqId === tabReqIdRef.current &&
+          uidRef.current === reqUid &&
+          activeTabRef.current === tab
+        ) {
+          loadingMoreRef.current = false;
+          setListLoading(false);
+          setLoadingMore(false);
+        } else if (append && reqId === tabReqIdRef.current) {
+          loadingMoreRef.current = false;
+        }
       }
     },
-    [uid, session]
+    [uid, session, showToast]
   );
 
   useEffect(() => {
@@ -149,16 +337,27 @@ export default function TiebaUserProfileScreen() {
   }, [loadProfile]);
 
   useEffect(() => {
+    if (activeTab !== activeTabRef.current) return;
     loadPosts(activeTab, 1, false);
   }, [activeTab, loadPosts]);
 
-  const handleRefresh = async () => {
+  const handleRefresh = useCallback(async () => {
+    if (refreshingRef.current) return;
+    const reqUid = uidRef.current;
+    const curTab = activeTabRef.current;
+    refreshingRef.current = true;
     setRefreshing(true);
-    await Promise.all([loadProfile(), loadPosts(activeTab, 1, false)]);
-    setRefreshing(false);
-  };
+    try {
+      await Promise.allSettled([loadProfile(), loadPosts(curTab, 1, false)]);
+    } finally {
+      if (uidRef.current === reqUid) {
+        refreshingRef.current = false;
+        if (mountedRef.current) setRefreshing(false);
+      }
+    }
+  }, [loadProfile, loadPosts]);
 
-  const handleToggleFollow = async () => {
+  const handleToggleFollow = useCallback(async () => {
     if (!session?.bduss) {
       Alert.alert('请先登录', '关注或取消关注需要登录百度贴吧账号。', [
         { text: '取消', style: 'cancel' },
@@ -166,17 +365,24 @@ export default function TiebaUserProfileScreen() {
       ]);
       return;
     }
-    if (!profile?.portrait || followBusy) return;
+    const targetPortrait = profile?.portrait;
+    if (!targetPortrait || followBusyRef.current) return;
+
+    const reqUid = uidRef.current;
+    const targetName = displayName;
     const nextFollow = !profile.hasConcerned;
+
+    followBusyRef.current = true;
     setFollowBusy(true);
     try {
       await tiebaApi.toggleFollowUser({
         session,
-        portrait: profile.portrait,
+        portrait: targetPortrait,
         follow: nextFollow,
       });
+      if (!mountedRef.current || uidRef.current !== reqUid) return;
       setProfile((prev) =>
-        prev
+        prev && prev.uid === reqUid
           ? {
               ...prev,
               hasConcerned: nextFollow,
@@ -184,16 +390,22 @@ export default function TiebaUserProfileScreen() {
             }
           : prev
       );
-      showToast(nextFollow ? `已关注 ${displayName}` : `已取消关注 ${displayName}`);
+      showToast(nextFollow ? `已关注 ${targetName}` : `已取消关注 ${targetName}`);
     } catch (err) {
-      showToast(err instanceof Error ? err.message : '操作未成功，请稍后重试');
+      if (mountedRef.current && uidRef.current === reqUid) {
+        showToast(err instanceof Error ? err.message : '操作未成功，请稍后重试');
+      }
     } finally {
-      setFollowBusy(false);
+      if (uidRef.current === reqUid) {
+        followBusyRef.current = false;
+        if (mountedRef.current) setFollowBusy(false);
+      }
     }
-  };
+  }, [session, profile?.portrait, profile?.hasConcerned, displayName, router, showToast]);
 
-  const handleToggleBlock = () => {
+  const handleToggleBlock = useCallback(() => {
     if (!displayName) return;
+    const username = profile?.username;
     if (isBlocked) {
       Alert.alert('解除拉黑', `确定将「${displayName}」移出黑名单吗？`, [
         { text: '取消', style: 'cancel' },
@@ -201,8 +413,8 @@ export default function TiebaUserProfileScreen() {
           text: '解除拉黑',
           onPress: async () => {
             await removeBlockedAuthor(displayName);
-            if (profile?.username && profile.username !== displayName) {
-              await removeBlockedAuthor(profile.username);
+            if (username && username !== displayName) {
+              await removeBlockedAuthor(username);
             }
             showToast(`已将「${displayName}」移出黑名单`);
           },
@@ -220,12 +432,29 @@ export default function TiebaUserProfileScreen() {
           style: 'destructive',
           onPress: async () => {
             await addBlockedAuthor(displayName);
+            if (username && username !== displayName) {
+              await addBlockedAuthor(username);
+            }
             showToast(`已拉黑「${displayName}」`);
           },
         },
       ]
     );
-  };
+  }, [displayName, profile?.username, isBlocked, addBlockedAuthor, removeBlockedAuthor, showToast]);
+
+  const handleSelectTab = useCallback((nextTab: UserTab) => {
+    if (activeTabRef.current === nextTab) return;
+    tabReqIdRef.current += 1;
+    loadingMoreRef.current = false;
+    activeTabRef.current = nextTab;
+    itemsRef.current = [];
+    setItems([]);
+    setPage(1);
+    setHasMore(false);
+    setListError(null);
+    setLoadingMore(false);
+    setActiveTab(nextTab);
+  }, []);
 
   const headerComponent = useMemo(
     () => (
@@ -303,7 +532,15 @@ export default function TiebaUserProfileScreen() {
                       const ok = await copyTextNative(uid);
                       showToast(ok ? `已复制 UID: ${uid}` : `UID: ${uid}`);
                     }}
-                    style={[styles.metaChip, { backgroundColor: palette.surfaceAlt, flexDirection: 'row', alignItems: 'center', gap: 3 }]}
+                    style={[
+                      styles.metaChip,
+                      {
+                        backgroundColor: palette.surfaceAlt,
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        gap: 3,
+                      },
+                    ]}
                   >
                     <Text style={{ fontSize: 10.5, color: palette.textMuted }}>UID {uid}</Text>
                     <Ionicons name="copy-outline" size={10.5} color={palette.textMuted} />
@@ -440,13 +677,8 @@ export default function TiebaUserProfileScreen() {
             return (
               <Pressable
                 key={t.key}
-                onPress={() => {
-                  if (activeTab !== t.key) setActiveTab(t.key);
-                }}
-                style={[
-                  styles.tabItem,
-                  active ? { backgroundColor: palette.accent } : null,
-                ]}
+                onPress={() => handleSelectTab(t.key)}
+                style={[styles.tabItem, active ? { backgroundColor: palette.accent } : null]}
               >
                 <Text
                   {...ANDROID_SAFE_TEXT_PROPS}
@@ -476,6 +708,9 @@ export default function TiebaUserProfileScreen() {
       isBlocked,
       activeTab,
       showToast,
+      handleToggleFollow,
+      handleToggleBlock,
+      handleSelectTab,
     ]
   );
 
@@ -486,8 +721,12 @@ export default function TiebaUserProfileScreen() {
         options={{
           title: isMe ? '我的主页' : displayName,
           headerRight: () => (
-            <Pressable onPress={handleRefresh} hitSlop={8}>
-              <Ionicons name="refresh-outline" size={20} color={palette.text} />
+            <Pressable disabled={refreshing} onPress={handleRefresh} hitSlop={8}>
+              <Ionicons
+                name="refresh-outline"
+                size={20}
+                color={refreshing ? palette.textMuted : palette.text}
+              />
             </Pressable>
           ),
         }}
@@ -495,7 +734,7 @@ export default function TiebaUserProfileScreen() {
 
       <FlatList
         data={items}
-        keyExtractor={(item) => item.id}
+        keyExtractor={getUserPostStableKey}
         contentContainerStyle={[
           styles.listContent,
           { paddingBottom: Math.max(24, insets.bottom + 16) },
@@ -544,7 +783,9 @@ export default function TiebaUserProfileScreen() {
                     {item.forumName}吧
                   </Text>
                 </Pressable>
-              ) : <View />}
+              ) : (
+                <View />
+              )}
               <Text style={{ fontSize: 11.5, color: palette.textMuted }}>
                 {formatTiebaTime(item.createTime)}
               </Text>
@@ -572,7 +813,7 @@ export default function TiebaUserProfileScreen() {
               <View style={styles.thumbRow}>
                 {item.previewImages.slice(0, 3).map((u, idx) => (
                   <ExpoImage
-                    key={`${item.id}_img_${idx}`}
+                    key={`${getUserPostStableKey(item)}_img_${idx}`}
                     source={{ uri: u }}
                     style={[styles.thumbImg, { borderColor: palette.glassBorder }]}
                     contentFit="cover"
@@ -606,7 +847,12 @@ export default function TiebaUserProfileScreen() {
               <Ionicons name="document-text-outline" size={28} color={palette.textMuted} />
               <Text
                 {...ANDROID_SAFE_TEXT_PROPS}
-                style={{ fontSize: 13, color: palette.textSecondary, textAlign: 'center', lineHeight: 20 }}
+                style={{
+                  fontSize: 13,
+                  color: palette.textSecondary,
+                  textAlign: 'center',
+                  lineHeight: 20,
+                }}
               >
                 {listError ||
                   (activeTab === 'replies' && !session

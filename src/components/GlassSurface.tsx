@@ -4,7 +4,7 @@ import { StyleSheet, View, type StyleProp, type ViewStyle } from 'react-native';
 import { getCardShadow } from '@/constants/tiebaTheme';
 import { useApp } from '@/context/AppContext';
 
-export function GlassSurface({
+function GlassSurfaceInner({
   children,
   style,
   contentStyle,
@@ -57,6 +57,8 @@ export function GlassSurface({
     </View>
   );
 }
+
+export const GlassSurface = React.memo(GlassSurfaceInner);
 
 const styles = StyleSheet.create({
   shell: {

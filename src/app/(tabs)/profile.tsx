@@ -3,7 +3,7 @@ import { File, Paths } from 'expo-file-system';
 import { Image as ExpoImage } from 'expo-image';
 import * as ImagePicker from 'expo-image-picker';
 import { useRouter } from 'expo-router';
-import React, { useCallback, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -18,6 +18,7 @@ import {
   UIManager,
   View,
 } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { BUILTIN_WALLPAPERS } from '@/components/GlacierBackdrop';
 import { getLocalAppVersionInfo, UpdateModal } from '@/components/UpdateModal';
@@ -29,12 +30,14 @@ import {
   MAX_CARD_OPACITY,
   MIN_CARD_OPACITY,
   SOLID_WALLPAPER_PRESETS,
+  type WallpaperPresetId,
 } from '@/constants/tiebaTheme';
 import { useApp } from '@/context/AppContext';
 import { useTabBarScroll } from '@/context/TabBarContext';
 import { useAiConfig } from '@/services/aiStorage';
 import { getBjtDayKey } from '@/services/tiebaHelpers';
 import type { UpdateCheckResult } from '@/services/updater';
+import type { TiebaSavedThread } from '@/types/tieba';
 
 if (Platform.OS === 'android' && UIManager.setLayoutAnimationEnabledExperimental) {
   UIManager.setLayoutAnimationEnabledExperimental(true);
@@ -120,7 +123,7 @@ function GlassOpacitySlider({
           pointerEvents="none"
           style={[
             styles.sliderThumb,
-            { left: `${pct}%`, backgroundColor: palette.accent, borderColor: '#FFFFFF' },
+            { left: `${pct}%`, backgroundColor: palette.accent, borderColor: palette.accentText },
           ]}
         />
       </View>
@@ -137,6 +140,7 @@ function GlassOpacitySlider({
 
 export default function ProfileScreen() {
   const router = useRouter();
+  const insets = useSafeAreaInsets();
   const {
     palette,
     session,
@@ -160,6 +164,7 @@ export default function ProfileScreen() {
     cloudBookmarksLoading,
     refreshCloudBookmarks,
     toggleSavedThread,
+    removeLocalSavedThread,
     blockedKeywords,
     blockedBars,
     blockedAuthors,
@@ -168,7 +173,17 @@ export default function ProfileScreen() {
 
   const [themeExpanded, setThemeExpanded] = useState(false);
   const [savedExpanded, setSavedExpanded] = useState(false);
+  const [removingSavedTids, setRemovingSavedTids] = useState<Record<string, boolean>>({});
+  const mountedRef = useRef(true);
+  const removingSavedTidsRef = useRef<Set<string>>(new Set());
   const { config: aiConfig, runtime: aiRuntime } = useAiConfig();
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const signedToday = signSummary?.dayKey === getBjtDayKey();
   const displaySavedThreads = session ? cloudSavedThreads : savedThreads;
@@ -178,9 +193,30 @@ export default function ProfileScreen() {
     setThemeExpanded((v) => !v);
   };
 
+  const cleanupOldCustomWallpaper = useCallback((oldUri?: string | null, keepUri?: string) => {
+    if (!oldUri || oldUri === keepUri) return;
+    if (!oldUri.includes('tieba_custom_wall_')) return;
+    try {
+      const oldFile = new File(oldUri);
+      if (oldFile.exists) oldFile.delete();
+    } catch {
+      // ignore cleanup failures
+    }
+  }, []);
+
+  const handleSelectPresetWallpaper = useCallback(
+    async (id: WallpaperPresetId) => {
+      const prevCustomUri = backgroundPref.kind === 'custom' ? backgroundPref.uri : null;
+      await setBackgroundPref({ kind: 'preset', id });
+      cleanupOldCustomWallpaper(prevCustomUri);
+    },
+    [backgroundPref, cleanupOldCustomWallpaper, setBackgroundPref]
+  );
+
   const handlePickCustomWallpaper = async () => {
     try {
       const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
+      if (!mountedRef.current) return;
       if (!perm.granted) {
         Alert.alert('需要相册权限', '请授予相册访问权限以选择自定义壁纸。');
         return;
@@ -189,17 +225,75 @@ export default function ProfileScreen() {
         mediaTypes: ['images'],
         quality: 0.9,
       });
-      if (res.canceled || !res.assets?.[0]?.uri) return;
+      if (!mountedRef.current || res.canceled || !res.assets?.[0]?.uri) return;
+      const prevCustomUri = backgroundPref.kind === 'custom' ? backgroundPref.uri : null;
       const srcUri = res.assets[0].uri;
       const ext = srcUri.toLowerCase().includes('.png') ? 'png' : 'jpg';
       const destFile = new File(Paths.document, `tieba_custom_wall_${Date.now()}.${ext}`);
       const srcFile = new File(srcUri);
       srcFile.copy(destFile);
       await setBackgroundPref({ kind: 'custom', uri: destFile.uri });
+      cleanupOldCustomWallpaper(prevCustomUri, destFile.uri);
     } catch (err) {
-      Alert.alert('设置壁纸失败', err instanceof Error ? err.message : '请重试');
+      if (mountedRef.current) {
+        Alert.alert('设置壁纸失败', err instanceof Error ? err.message : '请重试');
+      }
     }
   };
+
+  const handleRemoveSavedThread = useCallback(
+    async (item: TiebaSavedThread) => {
+      if (removingSavedTidsRef.current.has(item.tid)) return;
+      removingSavedTidsRef.current.add(item.tid);
+      setRemovingSavedTids((prev) => ({ ...prev, [item.tid]: true }));
+      try {
+        const res = await toggleSavedThread(item);
+        if (mountedRef.current && res?.error) {
+          Alert.alert('收藏操作提示', res.error);
+        }
+      } catch (err) {
+        if (mountedRef.current) {
+          Alert.alert('操作失败', err instanceof Error ? err.message : '删除收藏失败，请重试');
+        }
+      } finally {
+        removingSavedTidsRef.current.delete(item.tid);
+        if (mountedRef.current) {
+          setRemovingSavedTids((prev) => {
+            const next = { ...prev };
+            delete next[item.tid];
+            return next;
+          });
+        }
+      }
+    },
+    [toggleSavedThread]
+  );
+
+  const handleRemoveLocalSavedThread = useCallback(
+    async (tid: string) => {
+      const key = `local:${tid}`;
+      if (removingSavedTidsRef.current.has(key)) return;
+      removingSavedTidsRef.current.add(key);
+      setRemovingSavedTids((prev) => ({ ...prev, [key]: true }));
+      try {
+        await removeLocalSavedThread(tid);
+      } catch (err) {
+        if (mountedRef.current) {
+          Alert.alert('操作失败', err instanceof Error ? err.message : '移除本地暂存失败，请重试');
+        }
+      } finally {
+        removingSavedTidsRef.current.delete(key);
+        if (mountedRef.current) {
+          setRemovingSavedTids((prev) => {
+            const next = { ...prev };
+            delete next[key];
+            return next;
+          });
+        }
+      }
+    },
+    [removeLocalSavedThread]
+  );
 
   const currentWallpaperLabel =
     backgroundPref.kind === 'custom'
@@ -215,7 +309,7 @@ export default function ProfileScreen() {
 
   return (
     <ScrollView
-      contentContainerStyle={styles.scrollContent}
+      contentContainerStyle={[styles.scrollContent, { paddingBottom: 100 + insets.bottom }]}
       showsVerticalScrollIndicator={false}
       onScroll={handleTabBarScroll}
       scrollEventThrottle={16}
@@ -244,7 +338,14 @@ export default function ProfileScreen() {
               }
             }}
             style={({ pressed }) => [
-              { flex: 1, flexDirection: 'row', alignItems: 'center', gap: 12, opacity: pressed ? 0.72 : 1 },
+              {
+                flex: 1,
+                minWidth: 0,
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: 12,
+                opacity: pressed ? 0.72 : 1,
+              },
             ]}
           >
             {session?.avatar ? (
@@ -255,15 +356,25 @@ export default function ProfileScreen() {
               </View>
             )}
             <View style={styles.accountInfo}>
-              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
-                <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.accountName, { color: palette.text }]} numberOfLines={1}>
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4, maxWidth: '100%' }}>
+                <Text
+                  {...ANDROID_SAFE_TEXT_PROPS}
+                  style={[styles.accountName, { color: palette.text }]}
+                  numberOfLines={1}
+                  ellipsizeMode="tail"
+                >
                   {session ? session.username || '已登录百度账号' : '未登录百度贴吧'}
                 </Text>
                 {session?.uid ? (
                   <Ionicons name="chevron-forward" size={16} color={palette.textMuted} />
                 ) : null}
               </View>
-              <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.accountSub, { color: palette.textMuted }]} numberOfLines={1}>
+              <Text
+                {...ANDROID_SAFE_TEXT_PROPS}
+                style={[styles.accountSub, { color: palette.textMuted }]}
+                numberOfLines={1}
+                ellipsizeMode="tail"
+              >
                 {session
                   ? `纯净看帖模式 · UID ${session.uid || '已验证'}`
                   : '登录可同步关注的吧、全吧自动签到与回复提醒'}
@@ -288,7 +399,7 @@ export default function ProfileScreen() {
               onPress={() => router.push('/login')}
               style={[styles.primaryBtn, { backgroundColor: palette.accent }]}
             >
-              <Text style={{ fontSize: 12.5, fontWeight: '700', color: '#FFFFFF' }}>登录</Text>
+              <Text style={{ fontSize: 12.5, fontWeight: '700', color: palette.accentText }}>登录</Text>
             </Pressable>
           )}
         </View>
@@ -317,6 +428,7 @@ export default function ProfileScreen() {
           <Pressable
             onPress={async () => {
               const s = await runSignAllBars(false);
+              if (!mountedRef.current) return;
               if (s) {
                 const detailLine = s.stoppedReason
                   ? `\n\n保护提示：${s.stoppedReason}`
@@ -338,7 +450,12 @@ export default function ProfileScreen() {
             ) : (
               <Ionicons name="checkmark-circle-outline" size={16} color={palette.accent} />
             )}
-            <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.signWideText, { color: palette.accent }]}>
+            <Text
+              {...ANDROID_SAFE_TEXT_PROPS}
+              numberOfLines={1}
+              ellipsizeMode="tail"
+              style={[styles.signWideText, { color: palette.accent }]}
+            >
               {signingAll
                 ? signProgressText || '正在拟人安全签到…'
                 : signedToday
@@ -444,7 +561,7 @@ export default function ProfileScreen() {
                 return (
                   <Pressable
                     key={wp.id}
-                    onPress={() => setBackgroundPref({ kind: 'preset', id: wp.id })}
+                    onPress={() => handleSelectPresetWallpaper(wp.id)}
                     style={styles.wallItem}
                   >
                     <View
@@ -459,7 +576,7 @@ export default function ProfileScreen() {
                       <ExpoImage source={wp.source} style={styles.wallThumb} contentFit="cover" />
                       {selected ? (
                         <View style={[styles.checkDot, { backgroundColor: palette.accent }]}>
-                          <Ionicons name="checkmark" size={11} color="#FFFFFF" />
+                          <Ionicons name="checkmark" size={11} color={palette.accentText} />
                         </View>
                       ) : null}
                     </View>
@@ -485,7 +602,7 @@ export default function ProfileScreen() {
                 return (
                   <Pressable
                     key={solid.id}
-                    onPress={() => setBackgroundPref({ kind: 'preset', id: solid.id })}
+                    onPress={() => handleSelectPresetWallpaper(solid.id)}
                     style={[
                       styles.solidChip,
                       {
@@ -644,8 +761,19 @@ export default function ProfileScreen() {
                       {s.isCloud ? ' · 云端' : ' · 本地'}
                     </Text>
                   </View>
-                  <Pressable onPress={() => toggleSavedThread(s)} hitSlop={8}>
-                    <Ionicons name="trash-outline" size={16} color={palette.danger} />
+                  <Pressable
+                    disabled={Boolean(removingSavedTids[s.tid])}
+                    onPress={(e) => {
+                      e.stopPropagation();
+                      handleRemoveSavedThread(s);
+                    }}
+                    hitSlop={8}
+                  >
+                    {removingSavedTids[s.tid] ? (
+                      <ActivityIndicator size="small" color={palette.danger} />
+                    ) : (
+                      <Ionicons name="trash-outline" size={16} color={palette.danger} />
+                    )}
                   </Pressable>
                 </Pressable>
               ))
@@ -675,6 +803,20 @@ export default function ProfileScreen() {
                         {s.forumName}吧 · 本地保存
                       </Text>
                     </View>
+                    <Pressable
+                      disabled={Boolean(removingSavedTids[`local:${s.tid}`])}
+                      onPress={(e) => {
+                        e.stopPropagation();
+                        handleRemoveLocalSavedThread(s.tid);
+                      }}
+                      hitSlop={8}
+                    >
+                      {removingSavedTids[`local:${s.tid}`] ? (
+                        <ActivityIndicator size="small" color={palette.danger} />
+                      ) : (
+                        <Ionicons name="trash-outline" size={16} color={palette.danger} />
+                      )}
+                    </Pressable>
                   </Pressable>
                 ))}
               </View>
@@ -732,6 +874,7 @@ export default function ProfileScreen() {
                   style={{
                     fontSize: 12.5,
                     fontWeight: '700',
+                    textAlign: 'center',
                     color: active ? palette.accentText : palette.textSecondary,
                   }}
                 >
@@ -929,11 +1072,14 @@ const styles = StyleSheet.create({
   },
   accountInfo: {
     flex: 1,
+    minWidth: 0,
     gap: 3,
   },
   accountName: {
     fontSize: 16,
     fontWeight: '700',
+    flexShrink: 1,
+    maxWidth: '100%',
   },
   accountSub: {
     fontSize: 12,
@@ -964,16 +1110,19 @@ const styles = StyleSheet.create({
     fontSize: 11.5,
   },
   signWideBtn: {
+    maxWidth: '100%',
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
     gap: 6,
+    paddingHorizontal: 12,
     paddingVertical: 10,
     borderRadius: 14,
   },
   signWideText: {
     fontSize: 13,
     fontWeight: '700',
+    flexShrink: 1,
   },
   collapseHeader: {
     flexDirection: 'row',
@@ -1194,7 +1343,8 @@ const styles = StyleSheet.create({
   },
   landingChip: {
     flex: 1,
-    height: 36,
+    minHeight: 36,
+    paddingVertical: 6,
     borderRadius: 12,
     borderWidth: 1,
     alignItems: 'center',

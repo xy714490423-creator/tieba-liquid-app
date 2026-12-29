@@ -1,6 +1,6 @@
 import { Ionicons } from '@expo/vector-icons';
 import { Image as ExpoImage } from 'expo-image';
-import { Stack, useLocalSearchParams, useRouter } from 'expo-router';
+import { Stack, useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
 import * as WebBrowser from 'expo-web-browser';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
@@ -10,6 +10,8 @@ import {
   Dimensions,
   FlatList,
   Modal,
+  PermissionsAndroid,
+  Platform,
   Pressable,
   Share,
   StyleSheet,
@@ -26,6 +28,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import {
   copyTextNative,
+  resolveRedirectUrlNative,
   saveImageToGalleryNative,
 } from '../../../modules/tieba-cookie-bridge';
 import { AiThreadChatModal, type AiChatFocusFloor } from '@/components/AiThreadChatModal';
@@ -40,10 +43,11 @@ import { ImageViewerModal } from '@/components/ImageViewerModal';
 import { PageDialModal } from '@/components/PageDialModal';
 import {
   ReplySheetModal,
+  type ReplyPendingImage,
   type ReplySheetTarget,
 } from '@/components/ReplySheetModal';
 import { ANDROID_SAFE_TEXT_PROPS } from '@/constants/textSafety';
-import { getCardShadow } from '@/constants/tiebaTheme';
+import { getCardShadow, type TiebaPalette } from '@/constants/tiebaTheme';
 import { useApp } from '@/context/AppContext';
 import {
   summarizeThreadWithAi,
@@ -55,7 +59,9 @@ import { tiebaApi } from '@/services/tiebaApi';
 import {
   buildTiebaReportUrl,
   evaluateVerticalPull,
+  extractTiebaShortRedirectUrl,
   formatTiebaTime,
+  isSafeHttpUrl,
   isThreadScrollAtBottom,
   parseTiebaInternalLink,
   resolveSwipePageTarget,
@@ -69,7 +75,96 @@ import type {
   TiebaThreadDetail,
 } from '@/types/tieba';
 
-function SegmentContent({
+type TiebaSortMode = 'hot' | 'asc' | 'desc';
+
+const FLOORS_PER_PAGE = 25;
+const MAX_SCROLL_TO_INDEX_RETRIES = 3;
+const EMPTY_LONG_SUB_MAP: Record<string, boolean> = {};
+
+async function ensureLegacyGalleryWritePermission(): Promise<boolean> {
+  if (Platform.OS !== 'android') return true;
+  const apiLevel =
+    typeof Platform.Version === 'number' ? Platform.Version : Number(Platform.Version);
+  if (!Number.isFinite(apiLevel) || apiLevel >= 29) return true;
+  try {
+    const already = await PermissionsAndroid.check(
+      PermissionsAndroid.PERMISSIONS.WRITE_EXTERNAL_STORAGE
+    );
+    if (already) return true;
+    const res = await PermissionsAndroid.request(
+      PermissionsAndroid.PERMISSIONS.WRITE_EXTERNAL_STORAGE,
+      {
+        title: '需要存储权限',
+        message: 'Android 9 及以下设备保存图片到相册需要写入存储权限。',
+        buttonPositive: '允许',
+        buttonNegative: '拒绝',
+      }
+    );
+    return res === PermissionsAndroid.RESULTS.GRANTED;
+  } catch {
+    return false;
+  }
+}
+
+const SORT_OPTIONS: Array<{ key: TiebaSortMode; label: string }> = [
+  { key: 'hot', label: '热门' },
+  { key: 'asc', label: '正序' },
+  { key: 'desc', label: '倒序' },
+];
+
+interface InlineSubFloorState {
+  posts: TiebaSubPost[];
+  page: number;
+  totalPage: number;
+  loading: boolean;
+  exhausted?: boolean;
+}
+
+function safeDecodeParam(raw?: string | string[]): string {
+  const val = Array.isArray(raw) ? raw[0] : raw;
+  if (!val) return '';
+  try {
+    return decodeURIComponent(val);
+  } catch {
+    return val;
+  }
+}
+
+function getSubPostPlainText(sp: TiebaSubPost): string {
+  return sp.content
+    .map((s) => {
+      if (s.type === 'emoji') return `[${s.emojiLabel || '表情'}]`;
+      if (s.type === 'image') return '[图片]';
+      return s.text || '';
+    })
+    .join('');
+}
+
+function isLongSubPost(sp: TiebaSubPost): boolean {
+  const hasImage = sp.content.some((s) => s.type === 'image');
+  if (hasImage) return false;
+  const txt = getSubPostPlainText(sp);
+  if (txt.length > 110) return true;
+  const lineBreaks = (txt.match(/\n/g) || []).length;
+  return lineBreaks >= 4;
+}
+
+function sleepAbortable(ms: number, signal: AbortSignal): Promise<boolean> {
+  if (signal.aborted) return Promise.resolve(false);
+  return new Promise<boolean>((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve(false);
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve(true);
+    }, ms);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+const SegmentContent = React.memo(function SegmentContent({
   segments,
   onImagePress,
   onImageLongPress,
@@ -278,41 +373,419 @@ function SegmentContent({
       })}
     </View>
   );
+});
+
+interface ThreadFloorCardProps {
+  item: TiebaPostFloor;
+  palette: TiebaPalette;
+  threadTitle: string;
+  lzAuthorId: string;
+  blockedAuthorSet: Set<string>;
+  inlineState?: InlineSubFloorState;
+  expandedLongSubMap: Record<string, boolean>;
+  onOpenUserProfile: (uid: string, name?: string, avatar?: string) => void;
+  onCopyAuthorId: (authorName: string) => void;
+  onImagePress: (url: string) => void;
+  onLinkPress: (url: string) => void;
+  onOpenCompose: (opts: ReplySheetTarget) => void;
+  onOpenFloorActionSheet: (floor: TiebaPostFloor, explicitImageUrl?: string) => void;
+  onOpenSubPostActionSheet: (
+    floor: TiebaPostFloor,
+    sp: TiebaSubPost,
+    explicitImageUrl?: string
+  ) => void;
+  onToggleLongSub: (spid: string, expanded: boolean) => void;
+  onExpandInlineSubFloor: (floor: TiebaPostFloor, nextPage: number) => void;
+  onCollapseInlineSubFloor: (pid: string) => void;
+  onOpenSubFloorModal: (floor: TiebaPostFloor, targetPage?: number) => void;
 }
 
-type TiebaSortMode = 'hot' | 'asc' | 'desc';
+const ThreadFloorCard = React.memo(function ThreadFloorCard({
+  item,
+  palette,
+  threadTitle,
+  lzAuthorId,
+  blockedAuthorSet,
+  inlineState,
+  expandedLongSubMap,
+  onOpenUserProfile,
+  onCopyAuthorId,
+  onImagePress,
+  onLinkPress,
+  onOpenCompose,
+  onOpenFloorActionSheet,
+  onOpenSubPostActionSheet,
+  onToggleLongSub,
+  onExpandInlineSubFloor,
+  onCollapseInlineSubFloor,
+  onOpenSubFloorModal,
+}: ThreadFloorCardProps) {
+  const isInlineExpanded = Boolean(inlineState && inlineState.page > 0);
+  const rawDisplayedSubs = inlineState ? inlineState.posts : item.subPosts.slice(0, 4);
+  const displayedSubs =
+    blockedAuthorSet.size > 0
+      ? rawDisplayedSubs.filter((sp) => !blockedAuthorSet.has(sp.authorName))
+      : rawDisplayedSubs;
 
-const SORT_OPTIONS: Array<{ key: TiebaSortMode; label: string }> = [
-  { key: 'hot', label: '热门' },
-  { key: 'asc', label: '正序' },
-  { key: 'desc', label: '倒序' },
-];
+  const remainingCount = Math.max(0, item.subPostCount - rawDisplayedSubs.length);
+  const canInitialExpand =
+    !isInlineExpanded &&
+    item.subPostCount > 0 &&
+    (remainingCount > 0 || displayedSubs.length === 0);
+  const hasMorePages = Boolean(
+    inlineState && !inlineState.exhausted && inlineState.page < inlineState.totalPage
+  );
 
-interface InlineSubFloorState {
-  posts: TiebaSubPost[];
-  page: number;
-  totalPage: number;
-  loading: boolean;
-}
+  const buildReplyTarget = (): ReplySheetTarget => {
+    const snippet = item.content
+      .filter((s) => s.type === 'text')
+      .map((s) => s.text || '')
+      .join('')
+      .slice(0, 80);
+    return {
+      mode: item.floor === 1 ? 'reply' : 'subreply',
+      quotePid: item.floor === 1 ? undefined : item.pid,
+      replyToAuthor: item.authorName,
+      quotePreview:
+        snippet ||
+        (item.floor === 1
+          ? threadTitle || '主楼'
+          : item.floor > 1
+            ? `${item.floor}楼回复`
+            : '热评回复'),
+      floor: item.floor,
+    };
+  };
 
-function getSubPostPlainText(sp: TiebaSubPost): string {
-  return sp.content
-    .map((s) => {
-      if (s.type === 'emoji') return `[${s.emojiLabel || '表情'}]`;
-      if (s.type === 'image') return '[图片]';
-      return s.text || '';
-    })
-    .join('');
-}
+  return (
+    <View
+      style={[
+        styles.floorCard,
+        getCardShadow(palette, 'sm'),
+        { backgroundColor: palette.card, borderColor: palette.glassBorder },
+      ]}
+    >
+      <View style={styles.floorHeader}>
+        <Pressable
+          onPress={() => onOpenUserProfile(item.authorId, item.authorName, item.authorAvatar)}
+          onLongPress={() => onCopyAuthorId(item.authorName)}
+          style={({ pressed }) => [
+            {
+              flexDirection: 'row',
+              alignItems: 'center',
+              gap: 10,
+              flex: 1,
+              opacity: pressed ? 0.78 : 1,
+            },
+          ]}
+        >
+          {item.authorAvatar ? (
+            <ExpoImage source={{ uri: item.authorAvatar }} style={styles.avatar} contentFit="cover" />
+          ) : (
+            <View style={[styles.avatarFallback, { backgroundColor: palette.surfaceAlt }]}>
+              <Text style={{ color: palette.textSecondary, fontWeight: '700' }}>
+                {item.authorName.slice(0, 1)}
+              </Text>
+            </View>
+          )}
 
-function isLongSubPost(sp: TiebaSubPost): boolean {
-  const hasImage = sp.content.some((s) => s.type === 'image');
-  if (hasImage) return false;
-  const txt = getSubPostPlainText(sp);
-  if (txt.length > 110) return true;
-  const lineBreaks = (txt.match(/\n/g) || []).length;
-  return lineBreaks >= 4;
-}
+          <View style={{ flex: 1, gap: 2 }}>
+            <View style={styles.authorLine}>
+              <Text
+                {...ANDROID_SAFE_TEXT_PROPS}
+                style={[styles.authorName, { color: palette.text }]}
+                numberOfLines={1}
+              >
+                {item.authorName}
+              </Text>
+              {item.isLz ? (
+                <View style={[styles.lzBadge, { backgroundColor: palette.accent }]}>
+                  <Text style={styles.lzBadgeText}>楼主</Text>
+                </View>
+              ) : null}
+              {item.authorLevel ? (
+                <View style={[styles.lvBadge, { backgroundColor: palette.cyanSoft }]}>
+                  <Text style={{ fontSize: 10, fontWeight: '700', color: palette.cyan }}>
+                    Lv.{item.authorLevel}
+                  </Text>
+                </View>
+              ) : null}
+            </View>
+            <Text style={{ fontSize: 11, color: palette.textMuted }}>
+              {formatTiebaTime(item.time)}
+              {item.agreeNum > 0 ? ` · 👍 ${item.agreeNum}` : ''}
+            </Text>
+          </View>
+        </Pressable>
+
+        <View
+          style={[
+            styles.floorPill,
+            {
+              backgroundColor: item.floor === 0 ? palette.accentSoft : palette.surfaceAlt,
+            },
+          ]}
+        >
+          <Text
+            style={{
+              fontSize: 11,
+              fontWeight: '700',
+              color: item.floor === 0 ? palette.accent : palette.textSecondary,
+            }}
+          >
+            {item.floor === 1 ? '主楼' : item.floor > 1 ? `${item.floor}楼` : '热评'}
+          </Text>
+        </View>
+      </View>
+
+      <View style={styles.floorBody}>
+        <SegmentContent
+          segments={item.content}
+          onImagePress={onImagePress}
+          onImageLongPress={(imgUrl) => onOpenFloorActionSheet(item, imgUrl)}
+          onLinkPress={onLinkPress}
+          onTextPress={() => onOpenCompose(buildReplyTarget())}
+          onTextLongPress={() => onOpenFloorActionSheet(item)}
+        />
+      </View>
+
+      {/* Tree-Nested Floor-in-Floor Replies */}
+      {item.subPostCount > 0 ? (
+        <View style={[styles.nestedSubWrap, { borderLeftColor: palette.divider }]}>
+          {displayedSubs.map((sp) => {
+            const isLong = isLongSubPost(sp);
+            const isTextExpanded = Boolean(expandedLongSubMap[sp.spid]);
+            const isSubLz = Boolean(lzAuthorId && sp.authorId === lzAuthorId);
+            const plainFull = getSubPostPlainText(sp);
+            const plainSnippet = plainFull.slice(0, 80);
+            const replyToThisSub = () =>
+              onOpenCompose({
+                mode: 'subreply',
+                quotePid: item.pid,
+                replySpid: sp.spid,
+                replyToAuthor: sp.authorName,
+                quotePreview: plainSnippet || `${sp.authorName}的回复`,
+                floor: item.floor,
+              });
+            const openSubActions = () => onOpenSubPostActionSheet(item, sp);
+
+            return (
+              <Pressable
+                key={sp.spid}
+                onPress={replyToThisSub}
+                onLongPress={openSubActions}
+                style={({ pressed }) => [
+                  styles.nestedSubRow,
+                  pressed ? { backgroundColor: palette.surfaceAlt, borderRadius: 10 } : null,
+                ]}
+              >
+                <Pressable
+                  onPress={(e) => {
+                    e.stopPropagation();
+                    onOpenUserProfile(sp.authorId, sp.authorName, sp.authorAvatar);
+                  }}
+                  hitSlop={4}
+                >
+                  {sp.authorAvatar ? (
+                    <ExpoImage
+                      source={{ uri: sp.authorAvatar }}
+                      style={styles.nestedSubAvatar}
+                      contentFit="cover"
+                    />
+                  ) : (
+                    <View
+                      style={[
+                        styles.nestedSubAvatarFallback,
+                        { backgroundColor: palette.surfaceAlt },
+                      ]}
+                    >
+                      <Text
+                        style={{
+                          fontSize: 10,
+                          fontWeight: '700',
+                          color: palette.textSecondary,
+                        }}
+                      >
+                        {sp.authorName.slice(0, 1)}
+                      </Text>
+                    </View>
+                  )}
+                </Pressable>
+
+                <View style={styles.nestedSubBody}>
+                  <View style={styles.nestedSubHeader}>
+                    <Pressable
+                      onPress={(e) => {
+                        e.stopPropagation();
+                        onOpenUserProfile(sp.authorId, sp.authorName, sp.authorAvatar);
+                      }}
+                      hitSlop={4}
+                      style={{ flexShrink: 1 }}
+                    >
+                      <Text
+                        {...ANDROID_SAFE_TEXT_PROPS}
+                        style={[styles.nestedSubAuthor, { color: palette.textSecondary }]}
+                        numberOfLines={1}
+                      >
+                        {sp.authorName}
+                      </Text>
+                    </Pressable>
+                    {isSubLz ? (
+                      <View style={[styles.subLzBadge, { backgroundColor: palette.accent }]}>
+                        <Text style={styles.subLzBadgeText}>楼主</Text>
+                      </View>
+                    ) : null}
+                    {sp.authorLevel ? (
+                      <View style={[styles.subLvBadge, { backgroundColor: palette.cyanSoft }]}>
+                        <Text style={{ fontSize: 9, fontWeight: '700', color: palette.cyan }}>
+                          Lv.{sp.authorLevel}
+                        </Text>
+                      </View>
+                    ) : null}
+                  </View>
+
+                  {isLong && !isTextExpanded ? (
+                    <View>
+                      <Text
+                        {...ANDROID_SAFE_TEXT_PROPS}
+                        numberOfLines={4}
+                        style={[styles.subPostText, { color: palette.text }]}
+                      >
+                        {plainFull}
+                      </Text>
+                      <Pressable
+                        onPress={() => onToggleLongSub(sp.spid, true)}
+                        hitSlop={6}
+                        style={{ alignSelf: 'flex-start', marginTop: 2 }}
+                      >
+                        <Text style={{ fontSize: 12, fontWeight: '700', color: palette.accent }}>
+                          展开全文
+                        </Text>
+                      </Pressable>
+                    </View>
+                  ) : (
+                    <View>
+                      <SegmentContent
+                        segments={sp.content}
+                        onImagePress={onImagePress}
+                        onImageLongPress={(imgUrl) => onOpenSubPostActionSheet(item, sp, imgUrl)}
+                        onLinkPress={onLinkPress}
+                        onTextPress={replyToThisSub}
+                        onTextLongPress={openSubActions}
+                        compact
+                      />
+                      {isLong && isTextExpanded ? (
+                        <Pressable
+                          onPress={() => onToggleLongSub(sp.spid, false)}
+                          hitSlop={6}
+                          style={{ alignSelf: 'flex-start', marginTop: 2 }}
+                        >
+                          <Text
+                            style={{ fontSize: 11.5, fontWeight: '600', color: palette.textMuted }}
+                          >
+                            收起全文
+                          </Text>
+                        </Pressable>
+                      ) : null}
+                    </View>
+                  )}
+
+                  <View style={styles.nestedSubMetaRow}>
+                    <Text style={{ fontSize: 11, color: palette.textMuted }}>
+                      {formatTiebaTime(sp.time)}
+                    </Text>
+                    <Pressable onPress={replyToThisSub} hitSlop={8}>
+                      <Text
+                        style={{ fontSize: 11.5, fontWeight: '700', color: palette.textSecondary }}
+                      >
+                        回复
+                      </Text>
+                    </Pressable>
+                  </View>
+                </View>
+              </Pressable>
+            );
+          })}
+
+          {inlineState?.loading ? (
+            <View style={styles.nestedExpandRow}>
+              <ActivityIndicator size="small" color={palette.accent} />
+              <Text style={{ fontSize: 12, color: palette.textMuted }}>正在展开回复…</Text>
+            </View>
+          ) : canInitialExpand ? (
+            <Pressable
+              onPress={() => onExpandInlineSubFloor(item, 1)}
+              hitSlop={6}
+              style={styles.nestedExpandRow}
+            >
+              <Text
+                {...ANDROID_SAFE_TEXT_PROPS}
+                style={[styles.nestedExpandText, { color: palette.accent }]}
+              >
+                {displayedSubs.length === 0
+                  ? `查看 ${item.subPostCount} 条回复`
+                  : `展开 ${remainingCount} 条回复`}
+              </Text>
+              <Ionicons name="chevron-down" size={14} color={palette.accent} />
+            </Pressable>
+          ) : isInlineExpanded ? (
+            <View style={styles.nestedExpandedActions}>
+              {hasMorePages ? (
+                <Pressable
+                  onPress={() => onExpandInlineSubFloor(item, (inlineState?.page || 1) + 1)}
+                  hitSlop={6}
+                  style={styles.nestedExpandRow}
+                >
+                  <Text
+                    {...ANDROID_SAFE_TEXT_PROPS}
+                    style={[styles.nestedExpandText, { color: palette.accent }]}
+                  >
+                    展开更多回复{remainingCount > 0 ? ` (剩 ${remainingCount} 条)` : ''}
+                  </Text>
+                  <Ionicons name="chevron-down" size={14} color={palette.accent} />
+                </Pressable>
+              ) : null}
+              {item.subPostCount > 15 ? (
+                <Pressable
+                  onPress={() => onOpenSubFloorModal(item, 1)}
+                  hitSlop={6}
+                  style={styles.nestedExpandRow}
+                >
+                  <Text style={{ fontSize: 12, fontWeight: '600', color: palette.textSecondary }}>
+                    全部楼中楼
+                  </Text>
+                </Pressable>
+              ) : null}
+              <Pressable
+                onPress={() => onCollapseInlineSubFloor(item.pid)}
+                hitSlop={6}
+                style={styles.nestedExpandRow}
+              >
+                <Text style={{ fontSize: 12, fontWeight: '600', color: palette.textMuted }}>
+                  收起
+                </Text>
+                <Ionicons name="chevron-up" size={13} color={palette.textMuted} />
+              </Pressable>
+            </View>
+          ) : null}
+        </View>
+      ) : null}
+
+      {/* Floor Bottom Action Row */}
+      <View style={styles.floorActionRow}>
+        <Pressable
+          onPress={() => onOpenCompose(buildReplyTarget())}
+          style={[styles.floorReplyBtn, { backgroundColor: palette.accentSoft }]}
+        >
+          <Ionicons name="chatbubble-ellipses-outline" size={13} color={palette.accent} />
+          <Text style={{ fontSize: 11.5, fontWeight: '700', color: palette.accent }}>
+            回复 {item.floor === 1 ? '楼主' : item.floor > 1 ? `${item.floor}楼` : '热评'}
+          </Text>
+        </Pressable>
+      </View>
+    </View>
+  );
+});
 
 export default function ThreadDetailScreen() {
   const params = useLocalSearchParams<{ tid: string; page?: string; title?: string; kw?: string }>();
@@ -331,24 +804,24 @@ export default function ThreadDetailScreen() {
     addFavoriteSticker,
   } = useApp();
 
-  const tid = params.tid || '';
-  const initialPage = Math.max(1, Number(params.page || 1) || 1);
+  const tid = safeDecodeParam(params.tid).trim();
+  const paramTitle = safeDecodeParam(params.title);
+  const paramKw = safeDecodeParam(params.kw);
+  const initialPage = Math.max(1, Number(safeDecodeParam(params.page) || 1) || 1);
 
   const [detail, setDetail] = useState<TiebaThreadDetail | null>(null);
   const [page, setPage] = useState(initialPage);
   const [lzOnly, setLzOnly] = useState(false);
   const [sortMode, setSortMode] = useState<TiebaSortMode>('hot');
-  const skipNextSortReloadRef = useRef(false);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(Boolean(tid));
   const [refreshing, setRefreshing] = useState(false);
-  const refreshingRef = useRef(false);
-  refreshingRef.current = refreshing;
-  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(tid ? null : '帖子 ID 无效，无法加载');
   const [viewerUrl, setViewerUrl] = useState<string | null>(null);
   const [dialVisible, setDialVisible] = useState(false);
   const [pagingSheetVisible, setPagingSheetVisible] = useState(false);
   const [replySheetTarget, setReplySheetTarget] = useState<ReplySheetTarget | null>(null);
   const [actionTarget, setActionTarget] = useState<FloorActionTarget | null>(null);
+  const [toastMsg, setToastMsg] = useState<string | null>(null);
 
   // AI Assistant state
   const { config: aiConfig, runtime: aiRuntime } = useAiConfig();
@@ -366,9 +839,6 @@ export default function ThreadDetailScreen() {
     fromPage: number;
     jumpedFloor: number;
   } | null>(null);
-  const aiFetchAbortRef = useRef<{ aborted: boolean }>({ aborted: false });
-  const floorToPageMapRef = useRef<Map<number, number>>(new Map());
-  const pendingJumpFloorRef = useRef<number | null>(null);
 
   // In-place tree-nested sub-floor expansion state + long sub-post text toggle
   const [inlineSubMap, setInlineSubMap] = useState<Record<string, InlineSubFloorState>>({});
@@ -381,19 +851,78 @@ export default function ThreadDetailScreen() {
   const [subTotalPage, setSubTotalPage] = useState(1);
   const [subLoading, setSubLoading] = useState(false);
 
-  const listRef = useRef<React.ComponentRef<typeof GHFlatList<TiebaPostFloor>>>(null);
-  const swipeOffsetAnim = useRef(new Animated.Value(0)).current;
-  const verticalOffsetAnim = useRef(new Animated.Value(0)).current;
-  const swipeStartXRef = useRef(0);
+  // Auto-hiding floating pagination & reply HUD + synced full-width sticky sort bar
+  const [hudVisible, setHudVisible] = useState(true);
+  const [stickySortVisible, setStickySortVisible] = useState(false);
   const [swipeHint, setSwipeHint] = useState<{
     direction: 'next' | 'prev';
     ready: boolean;
     atBoundary: boolean;
   } | null>(null);
-  const swipeHintRef = useRef<typeof swipeHint>(null);
   const [verticalHint, setVerticalHint] = useState<
     (VerticalPullEvaluation & { edge: 'top' | 'bottom' }) | null
   >(null);
+
+  // Foundational refs declared upfront (zero TDZ hazard)
+  const mountedRef = useRef(true);
+  const activeTidRef = useRef(tid);
+  activeTidRef.current = tid;
+  const detailRef = useRef(detail);
+  detailRef.current = detail;
+  const pageRef = useRef(page);
+  pageRef.current = page;
+  const lzOnlyRef = useRef(lzOnly);
+  lzOnlyRef.current = lzOnly;
+  const sortModeRef = useRef<TiebaSortMode>(sortMode);
+  sortModeRef.current = sortMode;
+  const loadingRef = useRef(loading);
+  loadingRef.current = loading;
+  const refreshingRef = useRef(refreshing);
+  refreshingRef.current = refreshing;
+  const prevPageLandingRef = useRef(prevPageLanding);
+  prevPageLandingRef.current = prevPageLanding;
+  const inlineSubMapRef = useRef(inlineSubMap);
+  inlineSubMapRef.current = inlineSubMap;
+  const blockedAuthorsRef = useRef(blockedAuthors);
+  blockedAuthorsRef.current = blockedAuthors;
+  const opAuthorNameRef = useRef('');
+
+  const requestIdRef = useRef(0);
+  const confirmedViewRef = useRef<{
+    page: number;
+    lzOnly: boolean;
+    sortMode: TiebaSortMode;
+  }>({
+    page: initialPage,
+    lzOnly: false,
+    sortMode: 'hot',
+  });
+  const pageAbortRef = useRef<AbortController | null>(null);
+  const aiFetchAbortRef = useRef<{ aborted: boolean }>({ aborted: false });
+  const aiAbortControllerRef = useRef<AbortController | null>(null);
+  const floorToPageMapRef = useRef<Map<number, number>>(new Map());
+  const pendingRefreshOnFocusRef = useRef(false);
+  const pendingSubReplyPidRef = useRef<string | null>(null);
+  const savingRef = useRef(false);
+
+  const subModalReqIdRef = useRef(0);
+  const subModalPidRef = useRef<string | null>(null);
+  const inlineSubLoadingSetRef = useRef<Set<string>>(new Set());
+  const subFloorReqIdMapRef = useRef<Map<string, number>>(new Map());
+  const inlineEpochRef = useRef(0);
+
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const scrollTimersRef = useRef<Set<ReturnType<typeof setTimeout>>>(new Set());
+  const linkTimersRef = useRef<Set<ReturnType<typeof setTimeout>>>(new Set());
+  const scrollRetryCountRef = useRef(0);
+  const visiblePostsLenRef = useRef(0);
+
+  const listRef = useRef<React.ComponentRef<typeof GHFlatList<TiebaPostFloor>>>(null);
+  const subListRef = useRef<React.ComponentRef<typeof FlatList<TiebaSubPost>> | null>(null);
+  const swipeOffsetAnim = useRef(new Animated.Value(0)).current;
+  const verticalOffsetAnim = useRef(new Animated.Value(0)).current;
+  const swipeStartXRef = useRef(0);
+  const swipeHintRef = useRef<typeof swipeHint>(null);
   const verticalHintRef = useRef<typeof verticalHint>(null);
   const scrollMetricsRef = useRef({ y: 0, layoutH: 0, contentH: 0 });
   const pendingScrollToBottomUntilRef = useRef<number>(0);
@@ -409,93 +938,293 @@ export default function ThreadDetailScreen() {
     lastEval: null,
   });
 
+  const hudVisibleRef = useRef(true);
+  const hudAnim = useRef(new Animated.Value(1)).current;
+  const stickySortVisibleRef = useRef(false);
+  const stickySortAnim = useRef(new Animated.Value(0)).current;
+  const inlineSortTopRef = useRef(82);
+  const lastScrollYRef = useRef(0);
+
   const saved = isThreadSaved(tid);
-  const detailRef = useRef(detail);
-  detailRef.current = detail;
-  const prevPageLandingRef = useRef(prevPageLanding);
-  prevPageLandingRef.current = prevPageLanding;
+
+  const clearAllScrollTimers = useCallback(() => {
+    for (const timer of scrollTimersRef.current) {
+      clearTimeout(timer);
+    }
+    scrollTimersRef.current.clear();
+  }, []);
+
+  const scheduleTimer = useCallback((fn: () => void, ms: number) => {
+    const timer = setTimeout(() => {
+      scrollTimersRef.current.delete(timer);
+      if (mountedRef.current) fn();
+    }, ms);
+    scrollTimersRef.current.add(timer);
+    return timer;
+  }, []);
+
+  const showToast = useCallback((msg: string) => {
+    if (!mountedRef.current) return;
+    if (toastTimerRef.current !== null) {
+      clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = null;
+    }
+    setToastMsg(msg);
+    toastTimerRef.current = setTimeout(() => {
+      toastTimerRef.current = null;
+      if (mountedRef.current) {
+        setToastMsg((cur) => (cur === msg ? null : cur));
+      }
+    }, 2200);
+  }, []);
+
+  const setHudShown = useCallback(
+    (visible: boolean) => {
+      if (hudVisibleRef.current === visible) return;
+      hudVisibleRef.current = visible;
+      setHudVisible(visible);
+      Animated.timing(hudAnim, {
+        toValue: visible ? 1 : 0,
+        duration: 180,
+        useNativeDriver: true,
+      }).start();
+    },
+    [hudAnim]
+  );
+
+  const setStickySortShown = useCallback(
+    (visible: boolean) => {
+      if (stickySortVisibleRef.current === visible) return;
+      stickySortVisibleRef.current = visible;
+      setStickySortVisible(visible);
+      Animated.timing(stickySortAnim, {
+        toValue: visible ? 1 : 0,
+        duration: 180,
+        useNativeDriver: true,
+      }).start();
+    },
+    [stickySortAnim]
+  );
+
+  const safeScrollToIndex = useCallback((index: number, animated = true): boolean => {
+    if (!mountedRef.current) return false;
+    const len = visiblePostsLenRef.current;
+    if (!Number.isInteger(index) || index < 0 || index >= len) return false;
+    try {
+      listRef.current?.scrollToIndex({ index, animated, viewPosition: 0.12 });
+      return true;
+    } catch {
+      return false;
+    }
+  }, []);
+
+  const closeSubModal = useCallback(() => {
+    subModalReqIdRef.current += 1;
+    subModalPidRef.current = null;
+    setSubModalFloor(null);
+    setSubLoading(false);
+  }, []);
+
+  const resolveOpAuthorName = useCallback((d: TiebaThreadDetail | null): string => {
+    if (d) {
+      const opPost = d.posts.find(
+        (p) => p.floor === 1 || p.isLz || (d.lzAuthorId && p.authorId === d.lzAuthorId)
+      );
+      if (opPost?.authorName) {
+        opAuthorNameRef.current = opPost.authorName;
+        return opPost.authorName;
+      }
+    }
+    return opAuthorNameRef.current || d?.posts[0]?.authorName || '楼主';
+  }, []);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      requestIdRef.current += 1;
+      subModalReqIdRef.current += 1;
+      inlineEpochRef.current += 1;
+      inlineSubLoadingSetRef.current.clear();
+      subFloorReqIdMapRef.current.clear();
+      pageAbortRef.current?.abort();
+      pageAbortRef.current = null;
+      aiFetchAbortRef.current.aborted = true;
+      aiAbortControllerRef.current?.abort();
+      aiAbortControllerRef.current = null;
+      if (toastTimerRef.current !== null) {
+        clearTimeout(toastTimerRef.current);
+        toastTimerRef.current = null;
+      }
+      clearAllScrollTimers();
+      for (const timer of linkTimersRef.current) {
+        clearTimeout(timer);
+      }
+      linkTimersRef.current.clear();
+    };
+  }, [clearAllScrollTimers]);
 
   const loadPage = useCallback(
     async (
       targetPage: number,
       isRefresh = false,
       scrollToBottom = false,
-      sortOverride?: 'asc' | 'desc' | 'hot'
+      opts?: {
+        sortOverride?: TiebaSortMode;
+        lzOnlyOverride?: boolean;
+        jumpToFloor?: number;
+        rollbackOnFail?: {
+          page: number;
+          lzOnly: boolean;
+          sortMode: TiebaSortMode;
+        };
+      }
     ): Promise<TiebaThreadDetail | null> => {
-      if (!tid) return null;
-      if (!isRefresh) setLoading(true);
+      clearAllScrollTimers();
+      pendingScrollToBottomUntilRef.current = 0;
+
+      const reqTid = activeTidRef.current;
+      if (!reqTid) {
+        setLoading(false);
+        loadingRef.current = false;
+        setErrorMsg('帖子 ID 无效，无法加载');
+        return null;
+      }
+
+      const reqId = ++requestIdRef.current;
+      pageAbortRef.current?.abort();
+      const controller = new AbortController();
+      pageAbortRef.current = controller;
+
+      if (!isRefresh) {
+        setLoading(true);
+        loadingRef.current = true;
+      }
       setErrorMsg(null);
-      const effectiveSort = sortOverride ?? sortMode;
+
+      const effectiveSort = opts?.sortOverride ?? sortModeRef.current;
+      const effectiveLz = opts?.lzOnlyOverride ?? lzOnlyRef.current;
+      const jumpFloor =
+        typeof opts?.jumpToFloor === 'number' && Number.isFinite(opts.jumpToFloor)
+          ? opts.jumpToFloor
+          : null;
+
       try {
         const res = await tiebaApi.fetchThreadDetail({
-          tid,
+          tid: reqTid,
           page: targetPage,
-          lzOnly,
+          lzOnly: effectiveLz,
           sortMode: effectiveSort,
           session,
+          signal: controller.signal,
         });
+
+        if (
+          !mountedRef.current ||
+          reqId !== requestIdRef.current ||
+          controller.signal.aborted ||
+          activeTidRef.current !== reqTid
+        ) {
+          return null;
+        }
+
+        const opAuthorName = resolveOpAuthorName(res);
         setDetail(res);
+        detailRef.current = res;
         setPage(res.currentPage);
-        if (effectiveSort === 'asc') {
+        pageRef.current = res.currentPage;
+
+        if (effectiveSort === 'asc' && !effectiveLz) {
           for (const fl of res.posts) {
             if (fl.floor > 0) {
               floorToPageMapRef.current.set(fl.floor, res.currentPage);
             }
           }
         }
-        setInlineSubMap({});
-        setExpandedLongSubMap({});
-        // If this thread does not support official hot sort (Baidu fell back to 正序 on page 1),
-        // sync the sort bar cleanly to 正序 so page 2+ never requests r=2 and returns empty.
-        if (effectiveSort === 'hot' && res.supportsHotSort === false) {
-          skipNextSortReloadRef.current = true;
+
+        if (!isRefresh) {
+          inlineEpochRef.current += 1;
+          inlineSubLoadingSetRef.current.clear();
+          subFloorReqIdMapRef.current.clear();
+          setInlineSubMap({});
+          setExpandedLongSubMap({});
+        }
+
+        // Sync sort bar to 正序 if server fell back from hot sort
+        const resolvedSortMode: TiebaSortMode =
+          effectiveSort === 'hot' && res.supportsHotSort === false ? 'asc' : effectiveSort;
+        if (resolvedSortMode !== effectiveSort) {
+          sortModeRef.current = 'asc';
           setSortMode('asc');
         }
+        confirmedViewRef.current = {
+          page: res.currentPage,
+          lzOnly: effectiveLz,
+          sortMode: resolvedSortMode,
+        };
+
         recordHistory({
           tid: res.tid,
-          title: res.title || params.title || `帖子 #${tid}`,
-          forumName: res.forumName || params.kw || '',
-          authorName: res.posts[0]?.authorName || '楼主',
+          title: res.title || paramTitle || `帖子 #${reqTid}`,
+          forumName: res.forumName || paramKw || '',
+          authorName: opAuthorName,
           replyNum: res.replyNum,
           lastReadPage: res.currentPage,
           visitedAt: Date.now(),
         }).catch(() => undefined);
 
-        const pendingFloor = pendingJumpFloorRef.current;
-        if (pendingFloor !== null) {
-          pendingJumpFloorRef.current = null;
+        if (jumpFloor !== null) {
           pendingScrollToBottomUntilRef.current = 0;
-          const visibleAfterLoad =
-            blockedAuthors.length > 0
-              ? res.posts.filter((p) => !blockedAuthors.includes(p.authorName))
-              : res.posts;
-          const jumpIdx = visibleAfterLoad.findIndex((p) => p.floor === pendingFloor);
+          const curBlocked = new Set(blockedAuthorsRef.current);
+          const dedupedVisible: TiebaPostFloor[] = [];
+          const seenPids = new Set<string>();
+          for (const p of res.posts) {
+            if (curBlocked.has(p.authorName)) continue;
+            if (p.pid && seenPids.has(p.pid)) continue;
+            if (p.pid) seenPids.add(p.pid);
+            dedupedVisible.push(p);
+          }
+          visiblePostsLenRef.current = dedupedVisible.length;
+          const jumpIdx = dedupedVisible.findIndex((p) => p.floor === jumpFloor);
           if (jumpIdx >= 0) {
-            setTimeout(() => {
-              listRef.current?.scrollToIndex({ index: jumpIdx, animated: true, viewPosition: 0.12 });
+            scrollRetryCountRef.current = 0;
+            scheduleTimer(() => {
+              safeScrollToIndex(jumpIdx, true);
             }, 280);
             showToast(
-              pendingFloor <= 1
+              jumpFloor <= 1
                 ? '已定位到主楼'
-                : `已跳转到第 ${res.currentPage} 页 #${pendingFloor}`
+                : `已跳转到第 ${res.currentPage} 页 #${jumpFloor}`
             );
           } else {
-            showToast(`#${pendingFloor} 可能已被删除或折叠`);
+            showToast(`#${jumpFloor} 可能已被删除或折叠`);
           }
         } else if (scrollToBottom) {
           pendingScrollToBottomUntilRef.current = Date.now() + 950;
           setHudShown(true);
           requestAnimationFrame(() => {
-            listRef.current?.scrollToEnd({ animated: false });
-          });
-          setTimeout(() => {
-            if (Date.now() <= pendingScrollToBottomUntilRef.current) {
+            try {
               listRef.current?.scrollToEnd({ animated: false });
+            } catch {
+              // ignore
+            }
+          });
+          scheduleTimer(() => {
+            if (Date.now() <= pendingScrollToBottomUntilRef.current) {
+              try {
+                listRef.current?.scrollToEnd({ animated: false });
+              } catch {
+                // ignore
+              }
             }
           }, 260);
         } else if (!isRefresh) {
           pendingScrollToBottomUntilRef.current = 0;
-          listRef.current?.scrollToOffset({ offset: 0, animated: false });
+          try {
+            listRef.current?.scrollToOffset({ offset: 0, animated: false });
+          } catch {
+            // ignore
+          }
           lastScrollYRef.current = 0;
           scrollMetricsRef.current.y = 0;
           setHudShown(true);
@@ -506,46 +1235,192 @@ export default function ThreadDetailScreen() {
         }
         return res;
       } catch (err) {
-        if (!isRefresh) {
-          setErrorMsg(err instanceof Error ? err.message : '加载帖子失败');
+        if (
+          !mountedRef.current ||
+          reqId !== requestIdRef.current ||
+          controller.signal.aborted ||
+          activeTidRef.current !== reqTid
+        ) {
+          return null;
+        }
+
+        if (opts?.rollbackOnFail) {
+          const rb = opts.rollbackOnFail;
+          lzOnlyRef.current = rb.lzOnly;
+          sortModeRef.current = rb.sortMode;
+          pageRef.current = rb.page;
+          setLzOnly(rb.lzOnly);
+          setSortMode(rb.sortMode);
+          setPage(rb.page);
+        }
+
+        const msg = err instanceof Error ? err.message : isRefresh ? '刷新回复失败' : '加载帖子失败';
+        if (!detailRef.current) {
+          setErrorMsg(msg);
         } else {
-          showToast(err instanceof Error ? err.message : '刷新回复失败');
+          showToast(msg);
         }
         return null;
       } finally {
-        if (!isRefresh) setLoading(false);
+        if (
+          mountedRef.current &&
+          reqId === requestIdRef.current &&
+          activeTidRef.current === reqTid
+        ) {
+          setLoading(false);
+          loadingRef.current = false;
+          if (refreshingRef.current) {
+            refreshingRef.current = false;
+            setRefreshing(false);
+          }
+          if (pageAbortRef.current === controller) {
+            pageAbortRef.current = null;
+          }
+        }
       }
     },
-    [tid, lzOnly, sortMode, session, recordHistory, params.title, params.kw, blockedAuthors]
+    [
+      clearAllScrollTimers,
+      session,
+      resolveOpAuthorName,
+      recordHistory,
+      paramTitle,
+      paramKw,
+      scheduleTimer,
+      safeScrollToIndex,
+      showToast,
+      setHudShown,
+      setStickySortShown,
+    ]
   );
 
-  const didInitRef = useRef(false);
+  // Full reset + initial load whenever `tid` changes, with complete cleanup on unmount/change
   useEffect(() => {
-    if (!didInitRef.current) {
-      didInitRef.current = true;
-      loadPage(initialPage, false);
-      return;
+    activeTidRef.current = tid;
+    requestIdRef.current += 1;
+    subModalReqIdRef.current += 1;
+    inlineEpochRef.current += 1;
+    inlineSubLoadingSetRef.current.clear();
+    subFloorReqIdMapRef.current.clear();
+    pageAbortRef.current?.abort();
+    pageAbortRef.current = null;
+    aiFetchAbortRef.current.aborted = true;
+    aiAbortControllerRef.current?.abort();
+    aiAbortControllerRef.current = null;
+    clearAllScrollTimers();
+
+    opAuthorNameRef.current = '';
+    floorToPageMapRef.current.clear();
+    pendingSubReplyPidRef.current = null;
+    pendingScrollToBottomUntilRef.current = 0;
+    scrollRetryCountRef.current = 0;
+    lastScrollYRef.current = 0;
+    scrollMetricsRef.current = { y: 0, layoutH: 0, contentH: 0 };
+
+    detailRef.current = null;
+    pageRef.current = initialPage;
+    lzOnlyRef.current = false;
+    sortModeRef.current = 'hot';
+    confirmedViewRef.current = { page: initialPage, lzOnly: false, sortMode: 'hot' };
+    refreshingRef.current = false;
+    subModalPidRef.current = null;
+
+    setDetail(null);
+    setPage(initialPage);
+    setLzOnly(false);
+    setSortMode('hot');
+    setRefreshing(false);
+    setInlineSubMap({});
+    setExpandedLongSubMap({});
+    setSubModalFloor(null);
+    setSubPosts([]);
+    setSubPage(1);
+    setSubTotalPage(1);
+    setSubLoading(false);
+    setViewerUrl(null);
+    setDialVisible(false);
+    setReplySheetTarget(null);
+    setActionTarget(null);
+    setAiCollectedFloors(null);
+    setAiSummaryData(null);
+    setAiSummaryVisible(false);
+    setAiSummaryError(null);
+    setAiSummaryStatus(null);
+    setAiSummaryLoading(false);
+    setAiChatVisible(false);
+    setAiChatFocusFloor(null);
+    setAiReturnState(null);
+    setHudShown(true);
+    setStickySortShown(false);
+
+    if (!tid) {
+      setLoading(false);
+      loadingRef.current = false;
+      setErrorMsg('帖子 ID 无效，无法加载');
+    } else {
+      setErrorMsg(null);
+      loadPage(initialPage, false, false, { sortOverride: 'hot', lzOnlyOverride: false });
     }
-    if (skipNextSortReloadRef.current) {
-      skipNextSortReloadRef.current = false;
-      return;
-    }
-    loadPage(1, false);
-  }, [lzOnly, sortMode]);
+
+    return () => {
+      pageAbortRef.current?.abort();
+      aiFetchAbortRef.current.aborted = true;
+      aiAbortControllerRef.current?.abort();
+      clearAllScrollTimers();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tid]);
+
+  const handleChangeLzOnly = useCallback(
+    (nextLzOnly: boolean) => {
+      if (lzOnlyRef.current === nextLzOnly) return;
+      const rollback = { ...confirmedViewRef.current };
+      const targetSort = sortModeRef.current;
+      lzOnlyRef.current = nextLzOnly;
+      pageRef.current = 1;
+      setLzOnly(nextLzOnly);
+      setPage(1);
+      loadPage(1, false, false, {
+        lzOnlyOverride: nextLzOnly,
+        sortOverride: targetSort,
+        rollbackOnFail: rollback,
+      });
+    },
+    [loadPage]
+  );
+
+  const handleChangeSortMode = useCallback(
+    (nextSort: TiebaSortMode) => {
+      if (sortModeRef.current === nextSort) return;
+      const rollback = { ...confirmedViewRef.current };
+      const targetLz = lzOnlyRef.current;
+      sortModeRef.current = nextSort;
+      pageRef.current = 1;
+      setSortMode(nextSort);
+      setPage(1);
+      loadPage(1, false, false, {
+        sortOverride: nextSort,
+        lzOnlyOverride: targetLz,
+        rollbackOnFail: rollback,
+      });
+    },
+    [loadPage]
+  );
 
   const goPage = useCallback(
     (nextPage: number, opts?: { scrollToBottom?: boolean }) => {
-      const total = Math.max(1, detail?.totalPage || 1);
-      const clamped = Math.max(1, Math.min(total, nextPage));
+      if (loadingRef.current || refreshingRef.current) return;
+      const total = Math.max(1, detailRef.current?.totalPage || 1);
+      const clamped = Math.max(1, Math.min(total, Math.floor(nextPage) || 1));
       loadPage(clamped, false, Boolean(opts?.scrollToBottom));
     },
-    [detail?.totalPage, loadPage]
+    [loadPage]
   );
 
   const refreshLastPage = useCallback(async () => {
-    if (refreshingRef.current) return;
+    if (refreshingRef.current || loadingRef.current) return;
     const prevDetail = detailRef.current;
-    const curPage = prevDetail?.currentPage || page;
+    const curPage = prevDetail?.currentPage || pageRef.current;
     const prevCount = prevDetail?.posts.length || 0;
     const prevTotal = prevDetail?.totalPage || 1;
     const prevLastPid =
@@ -553,10 +1428,11 @@ export default function ThreadDetailScreen() {
         ? prevDetail.posts[prevDetail.posts.length - 1].pid
         : '';
 
+    refreshingRef.current = true;
     setRefreshing(true);
     try {
       const res = await loadPage(curPage, true, false);
-      if (!res) return;
+      if (!res || !mountedRef.current) return;
       if (res.totalPage > prevTotal) {
         showToast(`已刷新 · 发现第 ${res.totalPage} 页，继续上拉可翻页`);
       } else if (res.posts.length > prevCount) {
@@ -570,9 +1446,10 @@ export default function ThreadDetailScreen() {
         showToast('已是最新回复');
       }
     } finally {
-      setRefreshing(false);
+      refreshingRef.current = false;
+      if (mountedRef.current) setRefreshing(false);
     }
-  }, [loadPage, page]);
+  }, [loadPage, showToast]);
 
   const pagerRef = useRef({
     page,
@@ -627,6 +1504,7 @@ export default function ThreadDetailScreen() {
         swipeStartXRef.current = e.absoluteX;
       },
       onUpdate: (e: { translationX: number }) => {
+        if (pagerRef.current.loading || refreshingRef.current) return;
         const screenW = Dimensions.get('window').width;
         if (swipeStartXRef.current < 18 || swipeStartXRef.current > screenW - 18) return;
         const dx = e.translationX;
@@ -637,7 +1515,12 @@ export default function ThreadDetailScreen() {
         const atBoundary = direction === 'next' ? cur >= total : cur <= 1;
         const ready = !atBoundary && Math.abs(dx) >= 56;
         const prev = swipeHintRef.current;
-        if (!prev || prev.direction !== direction || prev.ready !== ready || prev.atBoundary !== atBoundary) {
+        if (
+          !prev ||
+          prev.direction !== direction ||
+          prev.ready !== ready ||
+          prev.atBoundary !== atBoundary
+        ) {
           const next = { direction, ready, atBoundary };
           swipeHintRef.current = next;
           setSwipeHint(next);
@@ -649,7 +1532,7 @@ export default function ThreadDetailScreen() {
         const screenW = Dimensions.get('window').width;
         if (swipeStartXRef.current < 18 || swipeStartXRef.current > screenW - 18) return;
         const { page: cur, totalPage: total, loading: busy, goPage: nav } = pagerRef.current;
-        if (busy) return;
+        if (busy || refreshingRef.current) return;
         const target = resolveSwipePageTarget(e.translationX, e.velocityX / 1000, cur, total);
         if (target !== null) nav(target);
       },
@@ -767,47 +1650,6 @@ export default function ThreadDetailScreen() {
   const verticalPullGesture = usePanGesture(verticalPullConfig);
   const combinedGesture = useSimultaneousGestures(swipeGesture, verticalPullGesture);
 
-  const subListRef = useRef<React.ComponentRef<typeof FlatList<TiebaSubPost>> | null>(null);
-  const [toastMsg, setToastMsg] = useState<string | null>(null);
-
-  // Auto-hiding floating pagination & reply HUD + synced full-width sticky sort bar
-  const [hudVisible, setHudVisible] = useState(true);
-  const hudVisibleRef = useRef(true);
-  const hudAnim = useRef(new Animated.Value(1)).current;
-  const [stickySortVisible, setStickySortVisible] = useState(false);
-  const stickySortVisibleRef = useRef(false);
-  const stickySortAnim = useRef(new Animated.Value(0)).current;
-  const inlineSortTopRef = useRef(82);
-  const lastScrollYRef = useRef(0);
-
-  const setHudShown = useCallback(
-    (visible: boolean) => {
-      if (hudVisibleRef.current === visible) return;
-      hudVisibleRef.current = visible;
-      setHudVisible(visible);
-      Animated.timing(hudAnim, {
-        toValue: visible ? 1 : 0,
-        duration: 180,
-        useNativeDriver: true,
-      }).start();
-    },
-    [hudAnim]
-  );
-
-  const setStickySortShown = useCallback(
-    (visible: boolean) => {
-      if (stickySortVisibleRef.current === visible) return;
-      stickySortVisibleRef.current = visible;
-      setStickySortVisible(visible);
-      Animated.timing(stickySortAnim, {
-        toValue: visible ? 1 : 0,
-        duration: 180,
-        useNativeDriver: true,
-      }).start();
-    },
-    [stickySortAnim]
-  );
-
   const handleListScroll = useCallback(
     (e: {
       nativeEvent: {
@@ -881,7 +1723,11 @@ export default function ThreadDetailScreen() {
       scrollMetricsRef.current.contentH = contentH;
       const layoutH = scrollMetricsRef.current.layoutH;
       if (Date.now() <= pendingScrollToBottomUntilRef.current) {
-        listRef.current?.scrollToEnd({ animated: false });
+        try {
+          listRef.current?.scrollToEnd({ animated: false });
+        } catch {
+          // ignore
+        }
         if (layoutH > 0) {
           scrollMetricsRef.current.y = Math.max(0, contentH - layoutH);
         }
@@ -897,7 +1743,7 @@ export default function ThreadDetailScreen() {
 
   const navigateInternalLink = useCallback(
     (internal: NonNullable<ReturnType<typeof parseTiebaInternalLink>>) => {
-      setSubModalFloor(null);
+      closeSubModal();
       if (internal.kind === 'thread') {
         router.push({
           pathname: '/thread/[tid]',
@@ -920,65 +1766,87 @@ export default function ThreadDetailScreen() {
         params: { id: internal.topicId, name: internal.topicName },
       });
     },
-    [router]
+    [closeSubModal, router]
   );
 
+  // Safe link press: strict protocol allowlist + native SSRF-hardened Baidu short-link resolver (zero arbitrary fetch/OOM)
   const handleLinkPress = useCallback(
     async (rawUrl: string) => {
-      const direct = parseTiebaInternalLink(rawUrl);
+      const cleanUrl = (rawUrl || '').trim();
+      if (!cleanUrl) return;
+
+      const direct = parseTiebaInternalLink(cleanUrl);
       if (direct) {
         navigateInternalLink(direct);
         return;
       }
 
-      // Resolve Baidu safecheck / Tieba redirect wrappers (e.g. jump2.bdimg.com/safecheck/index?url=...)
-      if (/jump2\.bdimg\.com|tieba\.baidu\.com\/mo\/q\/checkurl|tb\.cn/i.test(rawUrl)) {
+      if (!isSafeHttpUrl(cleanUrl)) {
+        showToast('不支持打开该链接协议');
+        return;
+      }
+
+      const shortUrl = extractTiebaShortRedirectUrl(cleanUrl);
+      if (shortUrl) {
+        const reqTid = activeTidRef.current;
+        let timer: ReturnType<typeof setTimeout> | null = null;
         try {
-          const controller = new AbortController();
-          const timer = setTimeout(() => controller.abort(), 3500);
-          const res = await fetch(rawUrl, {
-            method: 'GET',
-            redirect: 'follow',
-            signal: controller.signal,
-            headers: { 'User-Agent': 'Mozilla/5.0' },
-          });
-          clearTimeout(timer);
-          const resolvedFromUrl = parseTiebaInternalLink(res.url);
-          if (resolvedFromUrl) {
-            navigateInternalLink(resolvedFromUrl);
-            return;
-          }
-          const html = await res.text();
-          const embeddedMatch = html.match(
-            /https?:\/\/(?:tieba|c\.tieba|tiebac)\.baidu\.com\/(?:p\/\d{6,14}[^"'<\s]*|f\?[^"'<\s]*kw=[^"'<\s]+)/i
-          );
-          if (embeddedMatch?.[0]) {
-            const resolvedFromBody = parseTiebaInternalLink(embeddedMatch[0]);
-            if (resolvedFromBody) {
-              navigateInternalLink(resolvedFromBody);
+          const resolvedUrl = await Promise.race<string>([
+            resolveRedirectUrlNative(shortUrl),
+            new Promise<string>((resolve) => {
+              timer = setTimeout(() => {
+                if (timer !== null) {
+                  linkTimersRef.current.delete(timer);
+                  timer = null;
+                }
+                resolve(shortUrl);
+              }, 3500);
+              linkTimersRef.current.add(timer);
+            }),
+          ]);
+          if (!mountedRef.current || activeTidRef.current !== reqTid) return;
+          if (resolvedUrl && resolvedUrl !== shortUrl) {
+            const resolvedInternal = parseTiebaInternalLink(resolvedUrl);
+            if (resolvedInternal) {
+              navigateInternalLink(resolvedInternal);
               return;
             }
           }
         } catch {
-          // Fall back cleanly to browser
+          if (!mountedRef.current || activeTidRef.current !== reqTid) return;
+          // Fall back cleanly to system browser
+        } finally {
+          if (timer !== null) {
+            clearTimeout(timer);
+            linkTimersRef.current.delete(timer);
+            timer = null;
+          }
         }
+        if (!mountedRef.current || activeTidRef.current !== reqTid) return;
       }
 
-      WebBrowser.openBrowserAsync(rawUrl).catch(() => undefined);
+      if (!mountedRef.current) return;
+      if (!/^https?:\/\//i.test(cleanUrl) || !isSafeHttpUrl(cleanUrl)) {
+        return;
+      }
+      WebBrowser.openBrowserAsync(cleanUrl).catch(() => undefined);
     },
-    [navigateInternalLink]
+    [navigateInternalLink, showToast]
   );
 
-  const showToast = useCallback((msg: string) => {
-    setToastMsg(msg);
-    setTimeout(() => {
-      setToastMsg((cur) => (cur === msg ? null : cur));
-    }, 2200);
-  }, []);
-
   const expandInlineSubFloor = useCallback(
-    async (floor: TiebaPostFloor, nextPage = 1) => {
+    async (floor: TiebaPostFloor, nextPage = 1, forceRefresh = false) => {
       const pid = floor.pid;
+      if (!pid) return;
+      if (!forceRefresh && inlineSubLoadingSetRef.current.has(pid)) return;
+
+      const reqTid = activeTidRef.current;
+      const reqPage = pageRef.current;
+      const reqEpoch = inlineEpochRef.current;
+      const reqId = (subFloorReqIdMapRef.current.get(pid) ?? 0) + 1;
+      subFloorReqIdMapRef.current.set(pid, reqId);
+
+      inlineSubLoadingSetRef.current.add(pid);
       setInlineSubMap((prev) => {
         const cur = prev[pid];
         return {
@@ -988,40 +1856,90 @@ export default function ThreadDetailScreen() {
             page: cur?.page || 0,
             totalPage: cur?.totalPage || 1,
             loading: true,
+            exhausted: cur?.exhausted,
           },
         };
       });
+
       try {
         const res = await tiebaApi.fetchSubFloor({
-          tid,
+          tid: reqTid,
           pid,
           page: nextPage,
           session,
         });
+
+        if (
+          !mountedRef.current ||
+          activeTidRef.current !== reqTid ||
+          pageRef.current !== reqPage ||
+          inlineEpochRef.current !== reqEpoch ||
+          subFloorReqIdMapRef.current.get(pid) !== reqId
+        ) {
+          return;
+        }
+
+        if (res.totalCount > 0) {
+          setDetail((prev) => {
+            if (!prev) return prev;
+            const idx = prev.posts.findIndex((p) => p.pid === pid);
+            if (idx < 0) return prev;
+            const nextCount = forceRefresh
+              ? Math.max(prev.posts[idx].subPostCount, res.totalCount)
+              : res.totalCount;
+            if (prev.posts[idx].subPostCount === nextCount) return prev;
+            const nextPosts = [...prev.posts];
+            nextPosts[idx] = { ...nextPosts[idx], subPostCount: nextCount };
+            return { ...prev, posts: nextPosts };
+          });
+        }
+
         setInlineSubMap((prev) => {
-          const prevPosts = nextPage === 1 ? [] : prev[pid]?.posts || [];
+          const existing = prev[pid];
+          const canMergeIntoPrev =
+            nextPage > 1 &&
+            Boolean(existing && existing.page > 0) &&
+            (existing!.page === nextPage - 1 || (forceRefresh && existing!.page === nextPage));
+          const prevPosts = canMergeIntoPrev ? existing!.posts : [];
           const seen = new Set(prevPosts.map((x) => x.spid));
           const merged = [...prevPosts];
+          let addedCount = 0;
           for (const sp of res.subPosts) {
             if (!seen.has(sp.spid)) {
               seen.add(sp.spid);
               merged.push(sp);
+              addedCount += 1;
             }
           }
+          const reachedEnd =
+            res.currentPage >= res.totalPage ||
+            res.subPosts.length === 0 ||
+            (nextPage > 1 && !forceRefresh && addedCount === 0);
+
           return {
             ...prev,
             [pid]: {
               posts: merged,
               page: res.currentPage,
-              totalPage: res.totalPage,
+              totalPage: Math.max(res.currentPage, res.totalPage),
               loading: false,
+              exhausted: reachedEnd,
             },
           };
         });
       } catch (err) {
+        if (
+          !mountedRef.current ||
+          activeTidRef.current !== reqTid ||
+          pageRef.current !== reqPage ||
+          inlineEpochRef.current !== reqEpoch ||
+          subFloorReqIdMapRef.current.get(pid) !== reqId
+        ) {
+          return;
+        }
         setInlineSubMap((prev) => {
           const next = { ...prev };
-          if (nextPage === 1) {
+          if (nextPage === 1 && !prev[pid]?.page) {
             delete next[pid];
           } else if (next[pid]) {
             next[pid] = { ...next[pid], loading: false };
@@ -1029,12 +1947,18 @@ export default function ThreadDetailScreen() {
           return next;
         });
         showToast(err instanceof Error ? err.message : '展开楼中楼失败');
+      } finally {
+        if (subFloorReqIdMapRef.current.get(pid) === reqId) {
+          inlineSubLoadingSetRef.current.delete(pid);
+        }
       }
     },
-    [tid, session, showToast]
+    [session, showToast]
   );
 
   const collapseInlineSubFloor = useCallback((pid: string) => {
+    subFloorReqIdMapRef.current.set(pid, (subFloorReqIdMapRef.current.get(pid) ?? 0) + 1);
+    inlineSubLoadingSetRef.current.delete(pid);
     setInlineSubMap((prev) => {
       const next = { ...prev };
       delete next[pid];
@@ -1042,52 +1966,108 @@ export default function ThreadDetailScreen() {
     });
   }, []);
 
-  const openSubFloor = async (floor: TiebaPostFloor, targetPage = 1) => {
-    const isSameFloor = subModalFloor?.pid === floor.pid;
-    setSubModalFloor(floor);
-    if (!isSameFloor && floor.subPosts.length > 0 && targetPage === 1) {
-      setSubPosts(floor.subPosts);
-    }
-    setSubLoading(true);
+  const handleToggleLongSub = useCallback((spid: string, expanded: boolean) => {
+    setExpandedLongSubMap((prev) => ({
+      ...prev,
+      [spid]: expanded,
+    }));
+  }, []);
+
+  const openSubFloor = useCallback(
+    async (floor: TiebaPostFloor, targetPage = 1) => {
+      const reqTid = activeTidRef.current;
+      const reqId = ++subModalReqIdRef.current;
+      const isSameFloor = subModalPidRef.current === floor.pid;
+
+      subModalPidRef.current = floor.pid;
+      setSubModalFloor(floor);
+
+      if (!isSameFloor) {
+        setSubPage(1);
+        setSubTotalPage(1);
+        setSubPosts(targetPage === 1 && floor.subPosts.length > 0 ? floor.subPosts : []);
+      }
+
+      setSubLoading(true);
+      try {
+        const res = await tiebaApi.fetchSubFloor({
+          tid: reqTid,
+          pid: floor.pid,
+          page: targetPage,
+          session,
+        });
+        if (
+          !mountedRef.current ||
+          reqId !== subModalReqIdRef.current ||
+          activeTidRef.current !== reqTid ||
+          subModalPidRef.current !== floor.pid
+        ) {
+          return;
+        }
+        setSubPosts(res.subPosts);
+        setSubPage(res.currentPage);
+        setSubTotalPage(Math.max(res.currentPage, res.totalPage));
+        requestAnimationFrame(() => {
+          try {
+            subListRef.current?.scrollToOffset({ offset: 0, animated: false });
+          } catch {
+            // ignore
+          }
+        });
+      } catch (err) {
+        if (
+          !mountedRef.current ||
+          reqId !== subModalReqIdRef.current ||
+          activeTidRef.current !== reqTid ||
+          subModalPidRef.current !== floor.pid
+        ) {
+          return;
+        }
+        if (!isSameFloor && floor.subPosts.length > 0 && targetPage === 1) {
+          setSubPosts(floor.subPosts);
+        }
+        showToast(err instanceof Error ? err.message : '加载楼中楼失败');
+      } finally {
+        if (
+          mountedRef.current &&
+          reqId === subModalReqIdRef.current &&
+          activeTidRef.current === reqTid
+        ) {
+          setSubLoading(false);
+        }
+      }
+    },
+    [session, showToast]
+  );
+
+  const handleToggleSave = useCallback(async () => {
+    const curTid = activeTidRef.current;
+    if (!curTid || savingRef.current) return;
+    savingRef.current = true;
     try {
-      const res = await tiebaApi.fetchSubFloor({
-        tid,
-        pid: floor.pid,
-        page: targetPage,
-        session,
+      const curDetail = detailRef.current;
+      const res = await toggleSavedThread({
+        tid: curTid,
+        title: curDetail?.title || paramTitle || `帖子 #${curTid}`,
+        forumName: curDetail?.forumName || paramKw || '',
+        authorName: resolveOpAuthorName(curDetail),
+        lastPostPid: curDetail?.posts[0]?.pid || '0',
+        savedAt: Date.now(),
       });
-      setSubPosts(res.subPosts);
-      setSubPage(res.currentPage);
-      setSubTotalPage(res.totalPage);
-      requestAnimationFrame(() => {
-        subListRef.current?.scrollToOffset({ offset: 0, animated: false });
-      });
-    } catch {
-      if (!isSameFloor) setSubPosts(floor.subPosts);
+      if (!mountedRef.current) return;
+      if (res.syncedCloud) {
+        showToast(res.saved ? '已同步到贴吧云端收藏' : '已取消云端收藏');
+      } else if (res.error) {
+        showToast(res.error);
+      } else {
+        showToast(res.saved ? '已添加到本地收藏' : '已取消收藏');
+      }
     } finally {
-      setSubLoading(false);
+      savingRef.current = false;
     }
-  };
+  }, [paramTitle, paramKw, resolveOpAuthorName, toggleSavedThread, showToast]);
 
-  const handleToggleSave = async () => {
-    const res = await toggleSavedThread({
-      tid,
-      title: detail?.title || params.title || `帖子 #${tid}`,
-      forumName: detail?.forumName || params.kw || '',
-      authorName: detail?.posts[0]?.authorName || '楼主',
-      lastPostPid: detail?.posts[0]?.pid || '0',
-      savedAt: Date.now(),
-    });
-    if (res.syncedCloud) {
-      showToast(res.saved ? '已同步到贴吧云端收藏' : '已取消云端收藏');
-    } else if (res.error) {
-      showToast(res.saved ? '云端暂不可用，已保存到本地收藏' : '已从本地收藏移除');
-    } else {
-      showToast(res.saved ? '已添加到本地收藏' : '已取消收藏');
-    }
-  };
-
-  const resolvedBarName = detail?.forumName || params.kw || '';
+  const resolvedBarName = detail?.forumName || paramKw || '';
 
   const openUserProfile = useCallback(
     (uid: string, name?: string, avatar?: string) => {
@@ -1095,7 +2075,7 @@ export default function ThreadDetailScreen() {
         showToast('无法查看该用户主页');
         return;
       }
-      setSubModalFloor(null);
+      closeSubModal();
       router.push({
         pathname: '/user/[uid]',
         params: {
@@ -1105,113 +2085,148 @@ export default function ThreadDetailScreen() {
         },
       });
     },
-    [router, showToast]
+    [closeSubModal, router, showToast]
   );
 
-  const openFullCompose = (opts: ReplySheetTarget, initialDraft = '') => {
-    setSubModalFloor(null);
-    router.push({
-      pathname: '/compose',
-      params: {
-        mode: opts.mode,
-        kw: resolvedBarName,
-        fid: detail?.forumId || '',
-        tid,
-        threadTitle: detail?.title || params.title || '',
-        quotePid: opts.quotePid || '',
-        replySpid: opts.replySpid || '',
-        replyToAuthor: opts.replyToAuthor || '',
-        quotePreview: opts.quotePreview || '',
-        floor: opts.floor ? String(opts.floor) : '',
-        initialDraft,
-      },
-    });
-  };
+  const openFullCompose = useCallback(
+    (opts: ReplySheetTarget, initialDraft = '', initialImages: ReplyPendingImage[] = []) => {
+      closeSubModal();
+      pendingRefreshOnFocusRef.current = true;
+      pendingSubReplyPidRef.current =
+        opts.mode === 'subreply' && opts.quotePid ? opts.quotePid : null;
+      router.push({
+        pathname: '/compose',
+        params: {
+          mode: opts.mode,
+          kw: detailRef.current?.forumName || paramKw || '',
+          fid: detailRef.current?.forumId || '',
+          tid: activeTidRef.current,
+          threadTitle: detailRef.current?.title || paramTitle || '',
+          quotePid: opts.quotePid || '',
+          replySpid: opts.replySpid || '',
+          replyToAuthor: opts.replyToAuthor || '',
+          quotePreview: opts.quotePreview || '',
+          floor: opts.floor ? String(opts.floor) : '',
+          initialDraft,
+          initialImages: initialImages.length > 0 ? JSON.stringify(initialImages) : '',
+        },
+      });
+    },
+    [closeSubModal, paramKw, paramTitle, router]
+  );
 
-  const openCompose = (opts: ReplySheetTarget) => {
-    if (!session) {
-      Alert.alert('请先登录', '回帖和回复楼中楼需要登录百度贴吧账号。', [
-        { text: '取消', style: 'cancel' },
-        { text: '去登录', onPress: () => router.push('/login') },
-      ]);
-      return;
-    }
-    setSubModalFloor(null);
-    setReplySheetTarget(opts);
-  };
+  // Automatically refresh thread (and any expanded sub-floor targeted by `/compose`) after returning from full-screen `/compose`
+  useFocusEffect(
+    useCallback(() => {
+      if (pendingRefreshOnFocusRef.current) {
+        pendingRefreshOnFocusRef.current = false;
+        const pendingSubPid = pendingSubReplyPidRef.current;
+        pendingSubReplyPidRef.current = null;
+        const focusTid = activeTidRef.current;
+        if (focusTid && detailRef.current && !loadingRef.current) {
+          void (async () => {
+            const refreshedDetail = await loadPage(pageRef.current, true, false);
+            if (!mountedRef.current || activeTidRef.current !== focusTid || !pendingSubPid) return;
+            const latestDetail = refreshedDetail ?? detailRef.current;
+            const targetFloor = latestDetail?.posts.find((p) => p.pid === pendingSubPid);
+            if (!targetFloor) return;
+            const existingInline = inlineSubMapRef.current[pendingSubPid];
+            if (existingInline && existingInline.page > 0) {
+              expandInlineSubFloor(targetFloor, existingInline.page, true);
+            }
+          })();
+        }
+      }
+    }, [expandInlineSubFloor, loadPage])
+  );
+
+  const openCompose = useCallback(
+    (opts: ReplySheetTarget) => {
+      if (!session) {
+        Alert.alert('请先登录', '回帖和回复楼中楼需要登录百度贴吧账号。', [
+          { text: '取消', style: 'cancel' },
+          { text: '去登录', onPress: () => router.push('/login') },
+        ]);
+        return;
+      }
+      closeSubModal();
+      setReplySheetTarget(opts);
+    },
+    [closeSubModal, router, session]
+  );
 
   const blockedAuthorSet = useMemo(() => new Set(blockedAuthors), [blockedAuthors]);
 
   const visiblePosts = useMemo(() => {
     const raw = detail?.posts || [];
-    if (blockedAuthorSet.size === 0) return raw;
-    return raw
-      .filter((p) => !blockedAuthorSet.has(p.authorName))
-      .map((p) => ({
-        ...p,
-        subPosts: p.subPosts.filter((sp) => !blockedAuthorSet.has(sp.authorName)),
-      }));
+    const seen = new Set<string>();
+    const out: TiebaPostFloor[] = [];
+    for (const p of raw) {
+      if (blockedAuthorSet.size > 0 && blockedAuthorSet.has(p.authorName)) continue;
+      if (p.pid && seen.has(p.pid)) continue;
+      if (p.pid) seen.add(p.pid);
+      out.push(
+        blockedAuthorSet.size > 0
+          ? {
+              ...p,
+              subPosts: p.subPosts.filter((sp) => !blockedAuthorSet.has(sp.authorName)),
+            }
+          : p
+      );
+    }
+    return out;
   }, [detail?.posts, blockedAuthorSet]);
+
+  visiblePostsLenRef.current = visiblePosts.length;
 
   const visibleModalSubPosts = useMemo(() => {
     if (blockedAuthorSet.size === 0) return subPosts;
     return subPosts.filter((sp) => !blockedAuthorSet.has(sp.authorName));
   }, [subPosts, blockedAuthorSet]);
 
-  const openFloorActionSheet = (floor: TiebaPostFloor, explicitImageUrl?: string) => {
-    const text = floor.content
-      .map((s) => {
-        if (s.type === 'emoji') return `[${s.emojiLabel || '表情'}]`;
-        if (s.type === 'image') return '';
-        return s.text || '';
-      })
-      .join('')
-      .trim();
-    const firstImg = floor.content.find((s) => s.type === 'image');
-    const imageUrl = explicitImageUrl || firstImg?.originUrl || firstImg?.imageUrl;
-    setActionTarget({
-      kind: 'floor',
-      authorName: floor.authorName,
-      pid: floor.pid,
-      floor: floor.floor,
-      text,
-      imageUrl,
-      isSaved: saved,
-    });
-  };
+  const openFloorActionSheet = useCallback(
+    (floor: TiebaPostFloor, explicitImageUrl?: string) => {
+      const text = floor.content
+        .map((s) => {
+          if (s.type === 'emoji') return `[${s.emojiLabel || '表情'}]`;
+          if (s.type === 'image') return '';
+          return s.text || '';
+        })
+        .join('')
+        .trim();
+      const firstImg = floor.content.find((s) => s.type === 'image');
+      const imageUrl = explicitImageUrl || firstImg?.originUrl || firstImg?.imageUrl;
+      setActionTarget({
+        kind: 'floor',
+        authorName: floor.authorName,
+        pid: floor.pid,
+        floor: floor.floor,
+        text,
+        imageUrl,
+        isSaved: saved,
+      });
+    },
+    [saved]
+  );
 
-  const openSubPostActionSheet = (
-    floor: TiebaPostFloor,
-    sp: TiebaSubPost,
-    explicitImageUrl?: string
-  ) => {
-    const text = getSubPostPlainText(sp).replace(/\[图片\]/g, '').trim();
-    const firstImg = sp.content.find((s) => s.type === 'image');
-    const imageUrl = explicitImageUrl || firstImg?.originUrl || firstImg?.imageUrl;
-    setActionTarget({
-      kind: 'subpost',
-      authorName: sp.authorName,
-      pid: floor.pid,
-      spid: sp.spid,
-      floor: floor.floor,
-      text,
-      imageUrl,
-      isSaved: saved,
-    });
-  };
-
-  useEffect(() => {
-    aiFetchAbortRef.current.aborted = true;
-    setAiCollectedFloors(null);
-    setAiSummaryData(null);
-    setAiSummaryVisible(false);
-    setAiSummaryError(null);
-    setAiSummaryStatus(null);
-    setAiSummaryLoading(false);
-    setAiReturnState(null);
-    floorToPageMapRef.current.clear();
-    pendingJumpFloorRef.current = null;
-  }, [tid]);
+  const openSubPostActionSheet = useCallback(
+    (floor: TiebaPostFloor, sp: TiebaSubPost, explicitImageUrl?: string) => {
+      const text = getSubPostPlainText(sp).replace(/\[图片\]/g, '').trim();
+      const firstImg = sp.content.find((s) => s.type === 'image');
+      const imageUrl = explicitImageUrl || firstImg?.originUrl || firstImg?.imageUrl;
+      setActionTarget({
+        kind: 'subpost',
+        authorName: sp.authorName,
+        pid: floor.pid,
+        spid: sp.spid,
+        floor: floor.floor,
+        text,
+        imageUrl,
+        isSaved: saved,
+      });
+    },
+    [saved]
+  );
 
   useEffect(() => {
     setAiCollectedFloors(null);
@@ -1268,6 +2283,8 @@ export default function ThreadDetailScreen() {
 
   const handleCancelAiSummary = useCallback(() => {
     aiFetchAbortRef.current.aborted = true;
+    aiAbortControllerRef.current?.abort();
+    aiAbortControllerRef.current = null;
     setAiSummaryLoading(false);
     setAiSummaryStatus(null);
     showToast('已取消 AI 读取');
@@ -1285,6 +2302,12 @@ export default function ThreadDetailScreen() {
       const abortToken = { aborted: false };
       aiFetchAbortRef.current.aborted = true;
       aiFetchAbortRef.current = abortToken;
+      aiAbortControllerRef.current?.abort();
+      const abortController = new AbortController();
+      aiAbortControllerRef.current = abortController;
+
+      const reqTid = activeTidRef.current;
+      const reqLzOnly = lzOnlyRef.current;
 
       setAiSummaryVisible(true);
       setAiSummaryLoading(true);
@@ -1292,9 +2315,14 @@ export default function ThreadDetailScreen() {
       setAiSummaryStatus('正在准备读取帖子楼层…');
 
       try {
-        const effectiveCap = aiConfig.floorLimit === 0 ? 500 : Math.min(500, Math.max(20, aiConfig.floorLimit));
+        const effectiveCap =
+          aiConfig.floorLimit === 0 ? 500 : Math.min(500, Math.max(20, aiConfig.floorLimit));
         const threadTotalPages = Math.max(1, detail.totalPage || 1);
-        const maxPagesToScan = Math.min(threadTotalPages, Math.ceil(effectiveCap / 30), 18);
+        const maxPagesToScan = Math.min(
+          threadTotalPages,
+          Math.ceil(effectiveCap / FLOORS_PER_PAGE),
+          20
+        );
 
         let collectedFloors: AiThreadFloorInput[];
 
@@ -1307,7 +2335,7 @@ export default function ThreadDetailScreen() {
           let networkFetches = 0;
 
           for (let p = 1; p <= maxPagesToScan; p++) {
-            if (abortToken.aborted) return;
+            if (abortToken.aborted || abortController.signal.aborted || !mountedRef.current) return;
             setAiSummaryStatus(
               `正在读取第 ${p}/${maxPagesToScan} 页（已收集 ${byFloor.size} 层）…`
             );
@@ -1317,21 +2345,27 @@ export default function ThreadDetailScreen() {
               pageFloors = mapTiebaPostsToAiFloors(detail.posts, p);
             } else {
               if (networkFetches > 0) {
-                await new Promise((resolve) => setTimeout(resolve, 200));
-                if (abortToken.aborted) return;
+                const ok = await sleepAbortable(200, abortController.signal);
+                if (!ok || abortToken.aborted || !mountedRef.current) return;
               }
               networkFetches += 1;
               try {
                 const pageRes = await tiebaApi.fetchThreadDetail({
-                  tid,
+                  tid: reqTid,
                   page: p,
-                  lzOnly,
+                  lzOnly: reqLzOnly,
                   sortMode: 'asc',
                   session,
+                  signal: abortController.signal,
                 });
-                if (abortToken.aborted) return;
+                if (abortToken.aborted || abortController.signal.aborted || !mountedRef.current) {
+                  return;
+                }
                 pageFloors = mapTiebaPostsToAiFloors(pageRes.posts, p);
               } catch {
+                if (abortToken.aborted || abortController.signal.aborted || !mountedRef.current) {
+                  return;
+                }
                 if (byFloor.size > 0) break;
                 throw new Error(`读取第 ${p} 页楼层失败，请稍后重试`);
               }
@@ -1339,7 +2373,9 @@ export default function ThreadDetailScreen() {
 
             for (const fl of pageFloors) {
               if (fl.floor > 0) {
-                floorToPageMapRef.current.set(fl.floor, p);
+                if (!reqLzOnly) {
+                  floorToPageMapRef.current.set(fl.floor, p);
+                }
                 if (!byFloor.has(fl.floor)) {
                   byFloor.set(fl.floor, fl);
                 }
@@ -1353,7 +2389,7 @@ export default function ThreadDetailScreen() {
             .slice(0, effectiveCap);
         }
 
-        if (abortToken.aborted) return;
+        if (abortToken.aborted || abortController.signal.aborted || !mountedRef.current) return;
         if (collectedFloors.length === 0) {
           collectedFloors = aiFloorsInput;
         }
@@ -1375,34 +2411,42 @@ export default function ThreadDetailScreen() {
               maxBytesPerImage: 4_500_000,
               maxTotalBytes: 10_000_000,
               timeoutMs: 10000,
+              signal: abortController.signal,
             }
           );
+          if (abortToken.aborted || abortController.signal.aborted || !mountedRef.current) return;
           if (fetched.images.length > 0) {
             images = fetched.images;
-            imageManifestNote = `【主楼附带配图（共 ${fetched.images.length} 张）】\n${fetched.labels.map((l, i) => `图${i + 1}：${l}`).join('\n')}`;
+            imageManifestNote = `【主楼附带配图（共 ${fetched.images.length} 张）】\n${fetched.labels
+              .map((l, i) => `图${i + 1}：${l}`)
+              .join('\n')}`;
           }
         }
-        if (abortToken.aborted) return;
+        if (abortToken.aborted || abortController.signal.aborted || !mountedRef.current) return;
 
         const { data, includedCount } = await summarizeThreadWithAi({
           endpoint: aiRuntime,
           communityName: '百度贴吧',
           boardName: resolvedBarName ? `${resolvedBarName}吧` : undefined,
-          title: detail.title || params.title || `帖子 #${tid}`,
+          title: detail.title || paramTitle || `帖子 #${reqTid}`,
           floors: collectedFloors,
           maxFloors: aiConfig.floorLimit,
           images,
           imageManifestNote,
+          signal: abortController.signal,
         });
-        if (abortToken.aborted) return;
+        if (abortToken.aborted || abortController.signal.aborted || !mountedRef.current) return;
         setAiSummaryData(data);
         setAiSummaryFloorCount(includedCount);
       } catch (err) {
-        if (!abortToken.aborted) {
+        if (!abortToken.aborted && !abortController.signal.aborted && mountedRef.current) {
           setAiSummaryError(err instanceof Error ? err.message : '生成省流总结失败，请重试');
         }
       } finally {
-        if (!abortToken.aborted) {
+        if (aiAbortControllerRef.current === abortController) {
+          aiAbortControllerRef.current = null;
+        }
+        if (!abortToken.aborted && mountedRef.current) {
           setAiSummaryLoading(false);
           setAiSummaryStatus(null);
         }
@@ -1416,13 +2460,11 @@ export default function ThreadDetailScreen() {
       aiRuntime,
       aiSummaryLoading,
       detail,
-      lzOnly,
       mapTiebaPostsToAiFloors,
-      params.title,
+      paramTitle,
       resolvedBarName,
       session,
       sortMode,
-      tid,
     ]
   );
 
@@ -1431,12 +2473,12 @@ export default function ThreadDetailScreen() {
       setAiSummaryVisible(false);
       return;
     }
-    if (aiSummaryData) {
+    if (aiSummaryData || aiSummaryLoading) {
       setAiSummaryVisible(true);
       return;
     }
     runAiSummary(false);
-  }, [aiSummaryData, aiSummaryVisible, runAiSummary]);
+  }, [aiSummaryData, aiSummaryLoading, aiSummaryVisible, runAiSummary]);
 
   const handleCopyAiSummary = useCallback(async () => {
     if (!aiSummaryData) return;
@@ -1455,43 +2497,61 @@ export default function ThreadDetailScreen() {
     (floorNum: number, source: 'chat' | 'summary' = 'summary') => {
       setAiReturnState({
         source,
-        fromPage: page,
+        fromPage: pageRef.current,
         jumpedFloor: floorNum,
       });
 
       const idx = visiblePosts.findIndex((p) => p.floor === floorNum);
       if (idx >= 0) {
-        try {
-          listRef.current?.scrollToIndex({ index: idx, animated: true, viewPosition: 0.12 });
-          showToast(floorNum <= 1 ? '已定位到主楼' : `已定位到 #${floorNum}`);
-        } catch {
-          showToast(`${floorNum}楼 在当前页`);
-        }
+        scrollRetryCountRef.current = 0;
+        const ok = safeScrollToIndex(idx, true);
+        showToast(
+          ok
+            ? floorNum <= 1
+              ? '已定位到主楼'
+              : `已定位到 #${floorNum}`
+            : `${floorNum}楼 在当前页`
+        );
         return;
       }
 
-      const totalPg = Math.max(1, detail?.totalPage || 1);
+      const wasLzOnly = lzOnlyRef.current;
       const mappedPage = floorToPageMapRef.current.get(floorNum);
-      const estimatedPage = Math.max(
-        1,
-        Math.min(totalPg, Math.floor(Math.max(0, floorNum - 1) / 30) + 1)
-      );
+      const rawEstimated = Math.floor(Math.max(0, floorNum - 1) / FLOORS_PER_PAGE) + 1;
+      const totalPg = Math.max(1, detailRef.current?.totalPage || 1);
+      // When turning off lzOnly, do not over-clamp to the smaller lzOnly totalPage
+      const estimatedPage = wasLzOnly
+        ? Math.max(1, rawEstimated)
+        : Math.max(1, Math.min(totalPg, rawEstimated));
       const targetPage = mappedPage ?? estimatedPage;
 
-      if (targetPage === page && sortMode === 'asc') {
+      if (targetPage === pageRef.current && sortModeRef.current === 'asc' && !wasLzOnly) {
         showToast(`#${floorNum} 可能已被删除或折叠`);
         return;
       }
 
-      pendingJumpFloorRef.current = floorNum;
-      if (sortMode !== 'asc') {
-        skipNextSortReloadRef.current = true;
+      const rollback = { ...confirmedViewRef.current };
+      if (wasLzOnly) {
+        lzOnlyRef.current = false;
+        setLzOnly(false);
+      }
+      if (sortModeRef.current !== 'asc') {
+        sortModeRef.current = 'asc';
         setSortMode('asc');
       }
-      showToast(`正在跳转到第 ${targetPage} 页 #${floorNum}…`);
-      loadPage(targetPage, false, false, 'asc');
+      showToast(
+        wasLzOnly
+          ? `已切换全部回复，正在前往第 ${targetPage} 页 #${floorNum}…`
+          : `正在跳转到第 ${targetPage} 页 #${floorNum}…`
+      );
+      loadPage(targetPage, false, false, {
+        sortOverride: 'asc',
+        lzOnlyOverride: false,
+        jumpToFloor: floorNum,
+        rollbackOnFail: rollback,
+      });
     },
-    [detail?.totalPage, loadPage, page, showToast, sortMode, visiblePosts]
+    [loadPage, safeScrollToIndex, showToast, visiblePosts]
   );
 
   const handleReturnToAiOrigin = useCallback(() => {
@@ -1502,13 +2562,17 @@ export default function ThreadDetailScreen() {
       setAiChatVisible(true);
     } else {
       setAiSummaryVisible(true);
-      if (page !== origin.fromPage) {
+      if (pageRef.current !== origin.fromPage) {
         loadPage(origin.fromPage, false, false);
       } else {
-        listRef.current?.scrollToOffset({ offset: 0, animated: true });
+        try {
+          listRef.current?.scrollToOffset({ offset: 0, animated: true });
+        } catch {
+          // ignore
+        }
       }
     }
-  }, [aiReturnState, loadPage, page]);
+  }, [aiReturnState, loadPage]);
 
   const handleCopyAuthorId = useCallback(
     async (authorName: string) => {
@@ -1519,6 +2583,60 @@ export default function ThreadDetailScreen() {
     },
     [showToast]
   );
+
+  const renderFloorItem = useCallback(
+    ({ item }: { item: TiebaPostFloor }) => (
+      <ThreadFloorCard
+        item={item}
+        palette={palette}
+        threadTitle={detail?.title || paramTitle || ''}
+        lzAuthorId={detail?.lzAuthorId || ''}
+        blockedAuthorSet={blockedAuthorSet}
+        inlineState={inlineSubMap[item.pid]}
+        expandedLongSubMap={item.subPostCount > 0 ? expandedLongSubMap : EMPTY_LONG_SUB_MAP}
+        onOpenUserProfile={openUserProfile}
+        onCopyAuthorId={handleCopyAuthorId}
+        onImagePress={setViewerUrl}
+        onLinkPress={handleLinkPress}
+        onOpenCompose={openCompose}
+        onOpenFloorActionSheet={openFloorActionSheet}
+        onOpenSubPostActionSheet={openSubPostActionSheet}
+        onToggleLongSub={handleToggleLongSub}
+        onExpandInlineSubFloor={expandInlineSubFloor}
+        onCollapseInlineSubFloor={collapseInlineSubFloor}
+        onOpenSubFloorModal={openSubFloor}
+      />
+    ),
+    [
+      palette,
+      detail?.title,
+      detail?.lzAuthorId,
+      paramTitle,
+      blockedAuthorSet,
+      inlineSubMap,
+      expandedLongSubMap,
+      openUserProfile,
+      handleCopyAuthorId,
+      handleLinkPress,
+      openCompose,
+      openFloorActionSheet,
+      openSubPostActionSheet,
+      handleToggleLongSub,
+      expandInlineSubFloor,
+      collapseInlineSubFloor,
+      openSubFloor,
+    ]
+  );
+
+  const floorKeyExtractor = useCallback(
+    (item: TiebaPostFloor) => item.pid || `f_${item.floor}_${item.time}`,
+    []
+  );
+
+  const modalSubTitle =
+    subModalFloor?.floor && subModalFloor.floor > 0
+      ? `${subModalFloor.floor}楼 · 楼中楼`
+      : '热评 · 楼中楼';
 
   return (
     <View style={styles.container}>
@@ -1614,12 +2732,14 @@ export default function ThreadDetailScreen() {
           <View style={[styles.emptyCard, { backgroundColor: palette.card, borderColor: palette.glassBorder }]}>
             <Ionicons name="alert-circle-outline" size={34} color={palette.danger} />
             <Text style={{ color: palette.text, fontSize: 14, textAlign: 'center' }}>{errorMsg}</Text>
-            <Pressable
-              onPress={() => loadPage(page, false)}
-              style={[styles.retryBtn, { borderColor: palette.accent }]}
-            >
-              <Text style={{ color: palette.accent, fontWeight: '700' }}>重试</Text>
-            </Pressable>
+            {tid ? (
+              <Pressable
+                onPress={() => loadPage(page, false)}
+                style={[styles.retryBtn, { borderColor: palette.accent }]}
+              >
+                <Text style={{ color: palette.accent, fontWeight: '700' }}>重试</Text>
+              </Pressable>
+            ) : null}
           </View>
         </View>
       ) : (
@@ -1639,8 +2759,16 @@ export default function ThreadDetailScreen() {
               ref={listRef}
               simultaneousWith={[swipeGesture, verticalPullGesture]}
               data={visiblePosts}
-              keyExtractor={(item, idx) => `${item.pid}_${idx}`}
-              contentContainerStyle={styles.listContent}
+              keyExtractor={floorKeyExtractor}
+              contentContainerStyle={[
+                styles.listContent,
+                { paddingBottom: 92 + insets.bottom },
+              ]}
+              windowSize={7}
+              maxToRenderPerBatch={8}
+              initialNumToRender={8}
+              updateCellsBatchingPeriod={50}
+              removeClippedSubviews={Platform.OS === 'android'}
               overScrollMode="never"
               bounces={false}
               scrollEventThrottle={16}
@@ -1651,10 +2779,19 @@ export default function ThreadDetailScreen() {
               }}
               onScroll={handleListScroll}
               onScrollToIndexFailed={(info) => {
+                if (!mountedRef.current) return;
+                const len = visiblePostsLenRef.current;
+                if (info.index < 0 || info.index >= len) return;
                 const offset = Math.max(0, info.averageItemLength * info.index);
-                listRef.current?.scrollToOffset({ offset, animated: true });
-                setTimeout(() => {
-                  listRef.current?.scrollToIndex({ index: info.index, animated: true, viewPosition: 0.12 });
+                try {
+                  listRef.current?.scrollToOffset({ offset, animated: true });
+                } catch {
+                  // ignore
+                }
+                if (scrollRetryCountRef.current >= MAX_SCROLL_TO_INDEX_RETRIES) return;
+                scrollRetryCountRef.current += 1;
+                scheduleTimer(() => {
+                  safeScrollToIndex(info.index, true);
                 }, 180);
               }}
               ListFooterComponent={
@@ -1703,7 +2840,11 @@ export default function ThreadDetailScreen() {
                         { backgroundColor: palette.surface, borderBottomColor: palette.divider },
                       ]}
                     >
-                      <Text selectable {...ANDROID_SAFE_TEXT_PROPS} style={[styles.threadTitle, { color: palette.text }]}>
+                      <Text
+                        selectable
+                        {...ANDROID_SAFE_TEXT_PROPS}
+                        style={[styles.threadTitle, { color: palette.text }]}
+                      >
                         {detail.title}
                       </Text>
                       <View style={styles.threadMetaRow}>
@@ -1734,12 +2875,7 @@ export default function ThreadDetailScreen() {
                       >
                         <View style={styles.filterTabGroup}>
                           <Pressable
-                            onPress={() => {
-                              if (lzOnly) {
-                                setLzOnly(false);
-                                setPage(1);
-                              }
-                            }}
+                            onPress={() => handleChangeLzOnly(false)}
                             hitSlop={6}
                             style={styles.filterTabBtn}
                           >
@@ -1757,12 +2893,7 @@ export default function ThreadDetailScreen() {
                             </Text>
                           </Pressable>
                           <Pressable
-                            onPress={() => {
-                              if (!lzOnly) {
-                                setLzOnly(true);
-                                setPage(1);
-                              }
-                            }}
+                            onPress={() => handleChangeLzOnly(true)}
                             hitSlop={6}
                             style={styles.filterTabBtn}
                           >
@@ -1795,19 +2926,10 @@ export default function ThreadDetailScreen() {
                             return (
                               <Pressable
                                 key={opt.key}
-                                onPress={() => {
-                                  if (sortMode !== opt.key) {
-                                    setSortMode(opt.key);
-                                    setPage(1);
-                                  }
-                                }}
+                                onPress={() => handleChangeSortMode(opt.key)}
                                 style={[
                                   styles.sortLinearBtn,
-                                  active
-                                    ? {
-                                        backgroundColor: palette.accent,
-                                      }
-                                    : null,
+                                  active ? { backgroundColor: palette.accent } : null,
                                 ]}
                               >
                                 <Text
@@ -1853,391 +2975,7 @@ export default function ThreadDetailScreen() {
                   </View>
                 ) : undefined
               }
-              renderItem={({ item }) => (
-                <View
-                  style={[
-                    styles.floorCard,
-                    getCardShadow(palette, 'sm'),
-                    { backgroundColor: palette.card, borderColor: palette.glassBorder },
-                  ]}
-                >
-                  <View style={styles.floorHeader}>
-                    <Pressable
-                      onPress={() => openUserProfile(item.authorId, item.authorName, item.authorAvatar)}
-                      onLongPress={() => handleCopyAuthorId(item.authorName)}
-                      style={({ pressed }) => [
-                        { flexDirection: 'row', alignItems: 'center', gap: 10, flex: 1, opacity: pressed ? 0.78 : 1 },
-                      ]}
-                    >
-                      {item.authorAvatar ? (
-                        <ExpoImage source={{ uri: item.authorAvatar }} style={styles.avatar} contentFit="cover" />
-                      ) : (
-                        <View style={[styles.avatarFallback, { backgroundColor: palette.surfaceAlt }]}>
-                          <Text style={{ color: palette.textSecondary, fontWeight: '700' }}>
-                            {item.authorName.slice(0, 1)}
-                          </Text>
-                        </View>
-                      )}
-
-                      <View style={{ flex: 1, gap: 2 }}>
-                        <View style={styles.authorLine}>
-                          <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.authorName, { color: palette.text }]} numberOfLines={1}>
-                            {item.authorName}
-                          </Text>
-                          {item.isLz ? (
-                            <View style={[styles.lzBadge, { backgroundColor: palette.accent }]}>
-                              <Text style={styles.lzBadgeText}>楼主</Text>
-                            </View>
-                          ) : null}
-                          {item.authorLevel ? (
-                            <View style={[styles.lvBadge, { backgroundColor: palette.cyanSoft }]}>
-                              <Text style={{ fontSize: 10, fontWeight: '700', color: palette.cyan }}>
-                                Lv.{item.authorLevel}
-                              </Text>
-                            </View>
-                          ) : null}
-                        </View>
-                        <Text style={{ fontSize: 11, color: palette.textMuted }}>
-                          {formatTiebaTime(item.time)}
-                          {item.agreeNum > 0 ? ` · 👍 ${item.agreeNum}` : ''}
-                        </Text>
-                      </View>
-                    </Pressable>
-
-                    <View
-                      style={[
-                        styles.floorPill,
-                        {
-                          backgroundColor:
-                            item.floor === 0 ? palette.accentSoft : palette.surfaceAlt,
-                        },
-                      ]}
-                    >
-                      <Text
-                        style={{
-                          fontSize: 11,
-                          fontWeight: '700',
-                          color: item.floor === 0 ? palette.accent : palette.textSecondary,
-                        }}
-                      >
-                        {item.floor === 1 ? '主楼' : item.floor > 1 ? `${item.floor}楼` : '热评'}
-                      </Text>
-                    </View>
-                  </View>
-
-                  <View style={styles.floorBody}>
-                    <SegmentContent
-                      segments={item.content}
-                      onImagePress={setViewerUrl}
-                      onImageLongPress={(imgUrl) => openFloorActionSheet(item, imgUrl)}
-                      onLinkPress={handleLinkPress}
-                      onTextPress={() => {
-                        const snippet = item.content
-                          .filter((s) => s.type === 'text')
-                          .map((s) => s.text || '')
-                          .join('')
-                          .slice(0, 80);
-                        openCompose({
-                          mode: item.floor === 1 ? 'reply' : 'subreply',
-                          quotePid: item.floor === 1 ? undefined : item.pid,
-                          replyToAuthor: item.authorName,
-                          quotePreview:
-                            snippet || (item.floor === 1 ? detail?.title || '主楼' : `${item.floor || ''}楼回复`),
-                          floor: item.floor,
-                        });
-                      }}
-                      onTextLongPress={() => openFloorActionSheet(item)}
-                    />
-                  </View>
-
-                  {/* Tree-Nested Floor-in-Floor Replies (First 4 inline, long-text auto-folded, in-place expand after 4) */}
-                  {item.subPostCount > 0 ? (() => {
-                    const inlineState = inlineSubMap[item.pid];
-                    const isInlineExpanded = Boolean(inlineState && inlineState.page > 0);
-                    const rawDisplayedSubs = inlineState
-                      ? inlineState.posts
-                      : item.subPosts.slice(0, 4);
-                    const displayedSubs =
-                      blockedAuthorSet.size > 0
-                        ? rawDisplayedSubs.filter((sp) => !blockedAuthorSet.has(sp.authorName))
-                        : rawDisplayedSubs;
-                    const remainingCount = Math.max(0, item.subPostCount - displayedSubs.length);
-                    const hasMorePages =
-                      Boolean(inlineState && inlineState.page < inlineState.totalPage) ||
-                      remainingCount > 0;
-
-                    return (
-                      <View
-                        style={[
-                          styles.nestedSubWrap,
-                          { borderLeftColor: palette.divider },
-                        ]}
-                      >
-                        {displayedSubs.map((sp) => {
-                          const isLong = isLongSubPost(sp);
-                          const isTextExpanded = Boolean(expandedLongSubMap[sp.spid]);
-                          const isSubLz = Boolean(
-                            detail?.lzAuthorId && sp.authorId === detail.lzAuthorId
-                          );
-                          const plainFull = getSubPostPlainText(sp);
-                          const plainSnippet = plainFull.slice(0, 80);
-                          const replyToThisSub = () =>
-                            openCompose({
-                              mode: 'subreply',
-                              quotePid: item.pid,
-                              replySpid: sp.spid,
-                              replyToAuthor: sp.authorName,
-                              quotePreview: plainSnippet || `${sp.authorName}的回复`,
-                            });
-                          const openSubActions = () => openSubPostActionSheet(item, sp);
-
-                          return (
-                            <Pressable
-                              key={sp.spid}
-                              onPress={replyToThisSub}
-                              onLongPress={openSubActions}
-                              style={({ pressed }) => [
-                                styles.nestedSubRow,
-                                pressed
-                                  ? { backgroundColor: palette.surfaceAlt, borderRadius: 10 }
-                                  : null,
-                              ]}
-                            >
-                              <Pressable
-                                onPress={(e) => {
-                                  e.stopPropagation();
-                                  openUserProfile(sp.authorId, sp.authorName, sp.authorAvatar);
-                                }}
-                                hitSlop={4}
-                              >
-                                {sp.authorAvatar ? (
-                                  <ExpoImage
-                                    source={{ uri: sp.authorAvatar }}
-                                    style={styles.nestedSubAvatar}
-                                    contentFit="cover"
-                                  />
-                                ) : (
-                                  <View
-                                    style={[
-                                      styles.nestedSubAvatarFallback,
-                                      { backgroundColor: palette.surfaceAlt },
-                                    ]}
-                                  >
-                                    <Text
-                                      style={{
-                                        fontSize: 10,
-                                        fontWeight: '700',
-                                        color: palette.textSecondary,
-                                      }}
-                                    >
-                                      {sp.authorName.slice(0, 1)}
-                                    </Text>
-                                  </View>
-                                )}
-                              </Pressable>
-
-                              <View style={styles.nestedSubBody}>
-                                <View style={styles.nestedSubHeader}>
-                                  <Pressable
-                                    onPress={(e) => {
-                                      e.stopPropagation();
-                                      openUserProfile(sp.authorId, sp.authorName, sp.authorAvatar);
-                                    }}
-                                    hitSlop={4}
-                                    style={{ flexShrink: 1 }}
-                                  >
-                                    <Text
-                                      {...ANDROID_SAFE_TEXT_PROPS}
-                                      style={[styles.nestedSubAuthor, { color: palette.textSecondary }]}
-                                      numberOfLines={1}
-                                    >
-                                      {sp.authorName}
-                                    </Text>
-                                  </Pressable>
-                                  {isSubLz ? (
-                                    <View style={[styles.subLzBadge, { backgroundColor: palette.accent }]}>
-                                      <Text style={styles.subLzBadgeText}>楼主</Text>
-                                    </View>
-                                  ) : null}
-                                  {sp.authorLevel ? (
-                                    <View style={[styles.subLvBadge, { backgroundColor: palette.cyanSoft }]}>
-                                      <Text style={{ fontSize: 9, fontWeight: '700', color: palette.cyan }}>
-                                        Lv.{sp.authorLevel}
-                                      </Text>
-                                    </View>
-                                  ) : null}
-                                </View>
-
-                                {isLong && !isTextExpanded ? (
-                                  <View>
-                                    <Text
-                                      {...ANDROID_SAFE_TEXT_PROPS}
-                                      numberOfLines={4}
-                                      style={[styles.subPostText, { color: palette.text }]}
-                                    >
-                                      {plainFull}
-                                    </Text>
-                                    <Pressable
-                                      onPress={() =>
-                                        setExpandedLongSubMap((prev) => ({
-                                          ...prev,
-                                          [sp.spid]: true,
-                                        }))
-                                      }
-                                      hitSlop={6}
-                                      style={{ alignSelf: 'flex-start', marginTop: 2 }}
-                                    >
-                                      <Text style={{ fontSize: 12, fontWeight: '700', color: palette.accent }}>
-                                        展开全文
-                                      </Text>
-                                    </Pressable>
-                                  </View>
-                                ) : (
-                                  <View>
-                                    <SegmentContent
-                                      segments={sp.content}
-                                      onImagePress={setViewerUrl}
-                                      onImageLongPress={(imgUrl) =>
-                                        openSubPostActionSheet(item, sp, imgUrl)
-                                      }
-                                      onLinkPress={handleLinkPress}
-                                      onTextPress={replyToThisSub}
-                                      onTextLongPress={openSubActions}
-                                      compact
-                                    />
-                                    {isLong && isTextExpanded ? (
-                                      <Pressable
-                                        onPress={() =>
-                                          setExpandedLongSubMap((prev) => ({
-                                            ...prev,
-                                            [sp.spid]: false,
-                                          }))
-                                        }
-                                        hitSlop={6}
-                                        style={{ alignSelf: 'flex-start', marginTop: 2 }}
-                                      >
-                                        <Text style={{ fontSize: 11.5, fontWeight: '600', color: palette.textMuted }}>
-                                          收起全文
-                                        </Text>
-                                      </Pressable>
-                                    ) : null}
-                                  </View>
-                                )}
-
-                                <View style={styles.nestedSubMetaRow}>
-                                  <Text style={{ fontSize: 11, color: palette.textMuted }}>
-                                    {formatTiebaTime(sp.time)}
-                                  </Text>
-                                  <Pressable onPress={replyToThisSub} hitSlop={8}>
-                                    <Text style={{ fontSize: 11.5, fontWeight: '700', color: palette.textSecondary }}>
-                                      回复
-                                    </Text>
-                                  </Pressable>
-                                </View>
-                              </View>
-                            </Pressable>
-                          );
-                        })}
-
-                        {/* Expand / Collapse Controls ONLY when total sub-posts > 4 (or more unshown) */}
-                        {inlineState?.loading ? (
-                          <View style={styles.nestedExpandRow}>
-                            <ActivityIndicator size="small" color={palette.accent} />
-                            <Text style={{ fontSize: 12, color: palette.textMuted }}>正在展开回复…</Text>
-                          </View>
-                        ) : !isInlineExpanded && item.subPostCount > 4 && remainingCount > 0 ? (
-                          <Pressable
-                            onPress={() => expandInlineSubFloor(item, 1)}
-                            hitSlop={6}
-                            style={styles.nestedExpandRow}
-                          >
-                            <Text
-                              {...ANDROID_SAFE_TEXT_PROPS}
-                              style={[styles.nestedExpandText, { color: palette.accent }]}
-                            >
-                              展开 {remainingCount} 条回复
-                            </Text>
-                            <Ionicons name="chevron-down" size={14} color={palette.accent} />
-                          </Pressable>
-                        ) : isInlineExpanded ? (
-                          <View style={styles.nestedExpandedActions}>
-                            {hasMorePages ? (
-                              <Pressable
-                                onPress={() =>
-                                  expandInlineSubFloor(item, (inlineState?.page || 1) + 1)
-                                }
-                                hitSlop={6}
-                                style={styles.nestedExpandRow}
-                              >
-                                <Text
-                                  {...ANDROID_SAFE_TEXT_PROPS}
-                                  style={[styles.nestedExpandText, { color: palette.accent }]}
-                                >
-                                  展开更多回复{remainingCount > 0 ? ` (剩 ${remainingCount} 条)` : ''}
-                                </Text>
-                                <Ionicons name="chevron-down" size={14} color={palette.accent} />
-                              </Pressable>
-                            ) : null}
-                            {item.subPostCount > 15 ? (
-                              <Pressable
-                                onPress={() => openSubFloor(item, 1)}
-                                hitSlop={6}
-                                style={styles.nestedExpandRow}
-                              >
-                                <Text style={{ fontSize: 12, fontWeight: '600', color: palette.textSecondary }}>
-                                  全部楼中楼
-                                </Text>
-                              </Pressable>
-                            ) : null}
-                            <Pressable
-                              onPress={() => collapseInlineSubFloor(item.pid)}
-                              hitSlop={6}
-                              style={styles.nestedExpandRow}
-                            >
-                              <Text style={{ fontSize: 12, fontWeight: '600', color: palette.textMuted }}>
-                                收起
-                              </Text>
-                              <Ionicons name="chevron-up" size={13} color={palette.textMuted} />
-                            </Pressable>
-                          </View>
-                        ) : null}
-                      </View>
-                    );
-                  })() : null}
-
-                  {/* Floor Bottom Action Row */}
-                  <View style={styles.floorActionRow}>
-                    <Pressable
-                      onPress={() => {
-                        const snippet = item.content
-                          .filter((s) => s.type === 'text')
-                          .map((s) => s.text || '')
-                          .join('')
-                          .slice(0, 80);
-                        openCompose({
-                          mode: 'subreply',
-                          quotePid: item.pid,
-                          replyToAuthor: item.authorName,
-                          quotePreview:
-                            snippet ||
-                            (item.floor === 1
-                              ? detail?.title || '主楼'
-                              : item.floor > 1
-                                ? `${item.floor}楼回复`
-                                : '热评回复'),
-                          floor: item.floor,
-                        });
-                      }}
-                      style={[styles.floorReplyBtn, { backgroundColor: palette.accentSoft }]}
-                    >
-                      <Ionicons name="chatbubble-ellipses-outline" size={13} color={palette.accent} />
-                      <Text style={{ fontSize: 11.5, fontWeight: '700', color: palette.accent }}>
-                        回复 {item.floor === 1 ? '楼主' : item.floor > 1 ? `${item.floor}楼` : '热评'}
-                      </Text>
-                    </Pressable>
-                  </View>
-                </View>
-              )}
+              renderItem={renderFloorItem}
             />
           </Animated.View>
         </GestureDetector>
@@ -2260,7 +2998,7 @@ export default function ThreadDetailScreen() {
         </View>
       ) : null}
 
-      {/* Official-Style Full-Width Auto-Hiding Sticky Top Sort Bar (Only appears after scrolling past header, synced with bottom HUD!) */}
+      {/* Official-Style Full-Width Auto-Hiding Sticky Top Sort Bar */}
       {detail ? (
         <Animated.View
           pointerEvents={stickySortVisible ? 'box-none' : 'none'}
@@ -2284,12 +3022,7 @@ export default function ThreadDetailScreen() {
           <View style={styles.topStickyInner}>
             <View style={styles.filterTabGroup}>
               <Pressable
-                onPress={() => {
-                  if (lzOnly) {
-                    setLzOnly(false);
-                    setPage(1);
-                  }
-                }}
+                onPress={() => handleChangeLzOnly(false)}
                 hitSlop={6}
                 style={styles.filterTabBtn}
               >
@@ -2307,12 +3040,7 @@ export default function ThreadDetailScreen() {
                 </Text>
               </Pressable>
               <Pressable
-                onPress={() => {
-                  if (!lzOnly) {
-                    setLzOnly(true);
-                    setPage(1);
-                  }
-                }}
+                onPress={() => handleChangeLzOnly(true)}
                 hitSlop={6}
                 style={styles.filterTabBtn}
               >
@@ -2345,19 +3073,10 @@ export default function ThreadDetailScreen() {
                 return (
                   <Pressable
                     key={opt.key}
-                    onPress={() => {
-                      if (sortMode !== opt.key) {
-                        setSortMode(opt.key);
-                        setPage(1);
-                      }
-                    }}
+                    onPress={() => handleChangeSortMode(opt.key)}
                     style={[
                       styles.sortLinearBtn,
-                      active
-                        ? {
-                            backgroundColor: palette.accent,
-                          }
-                        : null,
+                      active ? { backgroundColor: palette.accent } : null,
                     ]}
                   >
                     <Text
@@ -2380,7 +3099,7 @@ export default function ThreadDetailScreen() {
         </Animated.View>
       ) : null}
 
-      {/* Auto-Hiding Floating Bottom Liquid Glass Pager + Native Reply + In-App Web */}
+      {/* Auto-Hiding Floating Bottom Liquid Glass Pager + Native Reply + Share */}
       {detail ? (
         <Animated.View
           pointerEvents={hudVisible ? 'box-none' : 'none'}
@@ -2414,14 +3133,18 @@ export default function ThreadDetailScreen() {
             ]}
           >
             <Pressable
-              disabled={page <= 1}
+              disabled={page <= 1 || loading || refreshing}
               onPress={() => goPage(page - 1)}
-              style={[styles.hudBtn, { opacity: page <= 1 ? 0.35 : 1 }]}
+              style={[styles.hudBtn, { opacity: page <= 1 || loading || refreshing ? 0.35 : 1 }]}
             >
               <Ionicons name="chevron-back" size={18} color={palette.text} />
             </Pressable>
 
-            <Pressable onPress={() => setDialVisible(true)} style={styles.hudPageBtn}>
+            <Pressable
+              disabled={loading || refreshing}
+              onPress={() => setDialVisible(true)}
+              style={[styles.hudPageBtn, { opacity: loading || refreshing ? 0.6 : 1 }]}
+            >
               <Text style={{ fontSize: 13.5, fontWeight: '700', color: palette.accent }}>
                 {page}
               </Text>
@@ -2429,9 +3152,12 @@ export default function ThreadDetailScreen() {
             </Pressable>
 
             <Pressable
-              disabled={page >= detail.totalPage}
+              disabled={page >= detail.totalPage || loading || refreshing}
               onPress={() => goPage(page + 1)}
-              style={[styles.hudBtn, { opacity: page >= detail.totalPage ? 0.35 : 1 }]}
+              style={[
+                styles.hudBtn,
+                { opacity: page >= detail.totalPage || loading || refreshing ? 0.35 : 1 },
+              ]}
             >
               <Ionicons name="chevron-forward" size={18} color={palette.text} />
             </Pressable>
@@ -2454,7 +3180,7 @@ export default function ThreadDetailScreen() {
             <Pressable
               onPress={() => {
                 const shareUrl = `https://tieba.baidu.com/p/${tid}`;
-                const shareTitle = (detail.title || params.title || `贴吧帖子 #${tid}`).trim();
+                const shareTitle = (detail.title || paramTitle || `贴吧帖子 #${tid}`).trim();
                 Share.share({
                   title: shareTitle,
                   message: `${shareTitle}\n${shareUrl}`,
@@ -2465,7 +3191,7 @@ export default function ThreadDetailScreen() {
                 router.push({
                   pathname: '/web-view',
                   params: {
-                    url: `https://tieba.baidu.com/p/${tid}`,
+                    url: encodeURIComponent(`https://tieba.baidu.com/p/${tid}`),
                     title: detail.title || '贴吧原帖',
                   },
                 })
@@ -2551,7 +3277,13 @@ export default function ThreadDetailScreen() {
               },
             ]}
           >
-            <Text style={{ fontSize: 12.5, fontWeight: '700', color: swipeHint.ready ? palette.accent : palette.text }}>
+            <Text
+              style={{
+                fontSize: 12.5,
+                fontWeight: '700',
+                color: swipeHint.ready ? palette.accent : palette.text,
+              }}
+            >
               {swipeHint.atBoundary
                 ? swipeHint.direction === 'next'
                   ? '已是最后一页'
@@ -2568,18 +3300,16 @@ export default function ThreadDetailScreen() {
         </View>
       ) : null}
 
-      {/* Full Sub-Floor Modal — Tall 82% Bottom Sheet, Always-Mounted FlatList (Zero Scroll Lock) */}
+      {/* Full Sub-Floor Modal — Tall 82% Bottom Sheet, Always-Mounted FlatList */}
       <Modal
         visible={Boolean(subModalFloor)}
         transparent
         animationType="slide"
-        onRequestClose={() => setSubModalFloor(null)}
+        statusBarTranslucent
+        onRequestClose={closeSubModal}
       >
         <View style={styles.modalRoot}>
-          <Pressable
-            style={styles.modalDimBackdrop}
-            onPress={() => setSubModalFloor(null)}
-          />
+          <Pressable style={styles.modalDimBackdrop} onPress={closeSubModal} />
           <View style={styles.modalSheet}>
             <GlassSurface
               variant="floating"
@@ -2602,7 +3332,7 @@ export default function ThreadDetailScreen() {
                   style={{ fontSize: 15.5, fontWeight: '700', color: palette.text, flex: 1 }}
                   numberOfLines={1}
                 >
-                  {subModalFloor?.floor}楼 · 楼中楼 ({subModalFloor?.subPostCount || 0})
+                  {modalSubTitle} ({subModalFloor?.subPostCount || 0})
                 </Text>
                 <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
                   {subModalFloor ? (
@@ -2623,7 +3353,7 @@ export default function ThreadDetailScreen() {
                       </Text>
                     </Pressable>
                   ) : null}
-                  <Pressable onPress={() => setSubModalFloor(null)} hitSlop={8}>
+                  <Pressable onPress={closeSubModal} hitSlop={8}>
                     <Ionicons name="close" size={22} color={palette.textSecondary} />
                   </Pressable>
                 </View>
@@ -2633,7 +3363,7 @@ export default function ThreadDetailScreen() {
                 <FlatList
                   ref={subListRef}
                   data={visibleModalSubPosts}
-                  keyExtractor={(sp, idx) => `${sp.spid || idx}_${subPage}`}
+                  keyExtractor={(sp) => `${sp.spid || `${sp.authorId}_${sp.time}`}_${subPage}`}
                   nestedScrollEnabled
                   overScrollMode="always"
                   showsVerticalScrollIndicator
@@ -2656,12 +3386,22 @@ export default function ThreadDetailScreen() {
                       });
                     };
 
+                    const openModalSubActions = (explicitImg?: string) => {
+                      if (!subModalFloor) return;
+                      const fl = subModalFloor;
+                      closeSubModal();
+                      openSubPostActionSheet(fl, sp, explicitImg);
+                    };
+
+                    const openModalSubImage = (imgUrl: string) => {
+                      closeSubModal();
+                      setViewerUrl(imgUrl);
+                    };
+
                     return (
                       <Pressable
                         onPress={triggerSubReply}
-                        onLongPress={() => {
-                          if (subModalFloor) openSubPostActionSheet(subModalFloor, sp);
-                        }}
+                        onLongPress={() => openModalSubActions()}
                         style={({ pressed }) => [
                           styles.modalSubRow,
                           {
@@ -2709,15 +3449,11 @@ export default function ThreadDetailScreen() {
                         </View>
                         <SegmentContent
                           segments={sp.content}
-                          onImagePress={setViewerUrl}
-                          onImageLongPress={(imgUrl) => {
-                            if (subModalFloor) openSubPostActionSheet(subModalFloor, sp, imgUrl);
-                          }}
+                          onImagePress={openModalSubImage}
+                          onImageLongPress={(imgUrl) => openModalSubActions(imgUrl)}
                           onLinkPress={handleLinkPress}
                           onTextPress={triggerSubReply}
-                          onTextLongPress={() => {
-                            if (subModalFloor) openSubPostActionSheet(subModalFloor, sp);
-                          }}
+                          onTextLongPress={() => openModalSubActions()}
                           compact
                         />
                       </Pressable>
@@ -2739,7 +3475,11 @@ export default function ThreadDetailScreen() {
                     pointerEvents="none"
                     style={[
                       styles.subLoadingOverlay,
-                      { backgroundColor: palette.isDark ? 'rgba(12,16,24,0.45)' : 'rgba(255,255,255,0.55)' },
+                      {
+                        backgroundColor: palette.isDark
+                          ? 'rgba(12,16,24,0.45)'
+                          : 'rgba(255,255,255,0.55)',
+                      },
                     ]}
                   >
                     <ActivityIndicator size="small" color={palette.accent} />
@@ -2841,7 +3581,7 @@ export default function ThreadDetailScreen() {
         <AiThreadChatModal
           visible={aiChatVisible}
           threadKey={String(tid)}
-          threadTitle={detail?.title || params.title || `帖子 #${tid}`}
+          threadTitle={detail?.title || paramTitle || `帖子 #${tid}`}
           boardName={resolvedBarName}
           floors={aiFloorsForChat}
           focusFloor={aiChatFocusFloor}
@@ -2858,20 +3598,42 @@ export default function ThreadDetailScreen() {
         kw={resolvedBarName}
         fid={detail?.forumId || ''}
         tid={tid}
-        threadTitle={detail?.title || params.title || ''}
+        threadTitle={detail?.title || paramTitle || ''}
         onClose={() => setReplySheetTarget(null)}
-        onSuccess={(msg) => {
+        onSuccess={(msg, info) => {
           showToast(msg);
-          loadPage(page, true);
+          if (info?.sentAsSub && info.quotePid) {
+            const targetPid = info.quotePid;
+            const targetFloor = detailRef.current?.posts.find((p) => p.pid === targetPid);
+            if (targetFloor) {
+              const existingInline = inlineSubMapRef.current[targetPid];
+              const refreshSubPage =
+                existingInline && existingInline.page > 0 ? existingInline.page : 1;
+              setDetail((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      posts: prev.posts.map((p) =>
+                        p.pid === targetPid ? { ...p, subPostCount: p.subPostCount + 1 } : p
+                      ),
+                    }
+                  : prev
+              );
+              expandInlineSubFloor(targetFloor, refreshSubPage, true);
+              return;
+            }
+          }
+          loadPage(pageRef.current, true, false);
         }}
-        onExpandFullCompose={(draft) => {
-          if (replySheetTarget) openFullCompose(replySheetTarget, draft);
+        onExpandFullCompose={(draft, images) => {
+          if (replySheetTarget) openFullCompose(replySheetTarget, draft, images);
         }}
         onOpenWebFallback={() => {
+          closeSubModal();
           router.push({
             pathname: '/web-view',
             params: {
-              url: `https://tieba.baidu.com/p/${tid}`,
+              url: encodeURIComponent(`https://tieba.baidu.com/p/${tid}`),
               title: detail?.title || '贴吧原帖',
               hint: '草稿已自动复制到剪贴板，在下方网页粘贴即可过百度验证发送',
             },
@@ -2892,6 +3654,15 @@ export default function ThreadDetailScreen() {
         }}
         onSaveImage={async (imgUrl) => {
           try {
+            if (!isSafeHttpUrl(imgUrl)) {
+              showToast('不支持保存该来源的图片地址');
+              return;
+            }
+            const granted = await ensureLegacyGalleryWritePermission();
+            if (!granted) {
+              showToast('未授予存储权限，无法保存到相册');
+              return;
+            }
             await saveImageToGalleryNative(imgUrl);
             showToast('已保存到系统相册 (TiebaLiquid)');
           } catch (err) {
@@ -2927,15 +3698,19 @@ export default function ThreadDetailScreen() {
         }}
         onToggleSave={handleToggleSave}
         onReport={(t) => {
+          closeSubModal();
+          setActionTarget(null);
           router.push({
             pathname: '/web-view',
             params: {
-              url: buildTiebaReportUrl({
-                tid,
-                pid: t.pid,
-                spid: t.spid,
-                fid: detail?.forumId,
-              }),
+              url: encodeURIComponent(
+                buildTiebaReportUrl({
+                  tid,
+                  pid: t.pid,
+                  spid: t.spid,
+                  fid: detail?.forumId,
+                })
+              ),
               title: `举报 · ${t.authorName}`,
               hint: '已自动携带登录态，请选择官方违规类型后提交举报',
             },
@@ -2958,7 +3733,24 @@ export default function ThreadDetailScreen() {
             ]
           );
         }}
+        onAskAi={
+          aiConfig.enabled
+            ? (t) => {
+                closeSubModal();
+                setActionTarget(null);
+                setAiChatFocusFloor({
+                  floorLabel:
+                    t.floor === 1 ? '1楼(主楼)' : t.floor && t.floor > 1 ? `${t.floor}楼` : '热评',
+                  author: t.authorName,
+                  text: t.text,
+                  imageUrls: t.imageUrl ? [t.imageUrl] : undefined,
+                });
+                setAiChatVisible(true);
+              }
+            : undefined
+        }
       />
+
       {/* In-Thread Paging Gesture Settings Sheet */}
       <Modal
         visible={pagingSheetVisible}
@@ -2982,10 +3774,16 @@ export default function ThreadDetailScreen() {
                     <Ionicons name="swap-vertical-outline" size={16} color={palette.accent} />
                   </View>
                   <View style={{ flex: 1 }}>
-                    <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.pagingTitle, { color: palette.text }]}>
+                    <Text
+                      {...ANDROID_SAFE_TEXT_PROPS}
+                      style={[styles.pagingTitle, { color: palette.text }]}
+                    >
                       翻页手势设置
                     </Text>
-                    <Text {...ANDROID_SAFE_TEXT_PROPS} style={{ fontSize: 11.5, color: palette.textMuted }}>
+                    <Text
+                      {...ANDROID_SAFE_TEXT_PROPS}
+                      style={{ fontSize: 11.5, color: palette.textMuted }}
+                    >
                       下拉返回上一页时的默认落点
                     </Text>
                   </View>
@@ -3030,7 +3828,10 @@ export default function ThreadDetailScreen() {
                 })}
               </View>
 
-              <Text {...ANDROID_SAFE_TEXT_PROPS} style={{ fontSize: 11.5, color: palette.textMuted, lineHeight: 17 }}>
+              <Text
+                {...ANDROID_SAFE_TEXT_PROPS}
+                style={{ fontSize: 11.5, color: palette.textMuted, lineHeight: 17 }}
+              >
                 非末页触底上拉翻下一页 · 最末页触底上拉刷新最新回复 · 第 2 页及以上触顶下拉回上一页
               </Text>
             </GlassSurface>

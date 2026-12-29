@@ -1,5 +1,9 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
 
 import { deleteLastEmojiOrChar, TIEBA_OFFICIAL_EMOJIS } from '../src/constants/tiebaEmojis';
@@ -7,6 +11,7 @@ import { buildTiebaPalette, clampCardOpacity, getCardShadow } from '../src/const
 import { md5Hex, signTiebaParams } from '../src/services/md5';
 import { createTiebaStorage, type KeyValueStorage } from '../src/services/storageCore';
 import {
+  clearTbsCache,
   computeBarThreadHotScore,
   hasOfficialBarHotTab,
   isPureTextImageThread,
@@ -24,8 +29,10 @@ import {
   parseUserPostListPayload,
   parseUserProfilePayload,
   rankBarHotThreads,
+  tiebaApi,
+  TiebaApiError,
 } from '../src/services/tiebaApi';
-import type { TiebaThreadItem } from '../src/types/tieba';
+import type { TiebaSession, TiebaThreadItem } from '../src/types/tieba';
 import {
   appendTiebaPicturesToContent,
   buildTiebaReportUrl,
@@ -36,6 +43,7 @@ import {
   extractTidFromInput,
   formatCount,
   formatTiebaPicTag,
+  isSafeHttpUrl,
   isThreadScrollAtBottom,
   matchesBlockedKeyword,
   parseBaiduCookie,
@@ -49,7 +57,13 @@ import {
 import {
   buildAcceleratedUrl,
   compareSemver,
+  GITHUB_OWNER,
+  GITHUB_REPO,
   isNewerRelease,
+  isTrustedGithubDownloadUrl,
+  isValidSha256Hex,
+  normalizeMirrorPrefix,
+  parseGitHubReleasePayload,
   parseManifestPayload,
   pickNewestManifestCandidate,
 } from '../src/services/updater';
@@ -329,7 +343,7 @@ test('v1.0.2 internal Tieba link parser and official getTopicRelateThread JSON p
   assert.equal(relate.threads.length, 1);
   assert.equal(relate.threads[0].tid, '2910251354');
   assert.equal(relate.threads[0].replyNum, 206);
-  assert.equal(relate.threads[0].forumName, '库隆峰吧');
+  assert.equal(relate.threads[0].forumName, '库隆峰');
   assert.equal(relate.threads[0].previewImages[0], 'https://a.com/1.jpg');
 
   const personalized = parsePersonalizedFeedPayload({
@@ -393,16 +407,27 @@ test('v1.0.4 hot sort preserves floor=0 without mislabeling LZ and China updater
   assert.equal(isNewerRelease({ version: '1.0.4', versionCode: 5 }, { version: '1.0.4', versionCode: 5 }), false);
   const url = 'https://github.com/xy714490423-creator/tieba-liquid-app/releases/download/v1.0.5/tieba-liquid-app-v1.0.5.apk';
   assert.equal(buildAcceleratedUrl(url, 'ghproxy_org'), `https://gh-proxy.org/${url}`);
+  const validSha = 'deadbeef'.repeat(8);
   const parsed = parseManifestPayload({
     version: '1.0.5',
     versionCode: 6,
     apkName: 'tieba-liquid-app-v1.0.5.apk',
     apkSize: 42000000,
-    sha256: 'deadbeef',
+    sha256: validSha,
     githubUrl: url,
   });
   assert.ok(parsed);
-  assert.equal(parsed.sha256, 'DEADBEEF');
+  assert.equal(parsed.sha256, validSha.toUpperCase());
+  assert.equal(
+    parseManifestPayload({
+      version: '1.0.5',
+      versionCode: 6,
+      apkName: 'tieba-liquid-app-v1.0.5.apk',
+      sha256: 'deadbeef',
+      githubUrl: url,
+    }),
+    null
+  );
 
   // Thread without sort_type=2 in pb_sort_info must expose supportsHotSort=false & strip leading colon in sub-post
   const noHotDetail = parsePbPagePayload(
@@ -1235,5 +1260,794 @@ test('v1.2.2 resolveBarFilterVisibility handles short lists, top zone, scroll hi
       }),
       false
     );
+  }
+});
+
+test('v1.3.0 md5Hex normalizes lone UTF-16 surrogates to U+FFFD matching Node crypto 100%', () => {
+  const cases = [
+    '\uD800', // trailing lone high surrogate
+    '\uDBFFabc', // lone high surrogate before ASCII
+    'abc\uD83D', // lone high surrogate at end of string
+    '\uDC00', // lone low surrogate
+    '前\uDFFF后', // lone low surrogate in CJK text
+    '\uDE00\uD83D', // reversed surrogate pair (two lone surrogates)
+    '贴吧🚀\uD83D测试\uDE00结尾\uD800', // mixed valid surrogate pair + all lone surrogate forms
+    '𠮷\uD801\uD802😀\uDC01', // CJK Ext-B + consecutive lone highs + emoji + lone low
+  ];
+
+  for (const sample of cases) {
+    const expected = crypto.createHash('md5').update(sample, 'utf8').digest('hex');
+    assert.equal(md5Hex(sample), expected);
+  }
+
+  // Explicit U+FFFD equivalence verification
+  assert.equal(md5Hex('\uD800'), md5Hex('\uFFFD'));
+  assert.equal(md5Hex('\uDC00'), md5Hex('\uFFFD'));
+  assert.equal(md5Hex('\uDBFFx\uDC00'), md5Hex('\uFFFDx\uFFFD'));
+  assert.equal(md5Hex('\uDE00\uD83D'), md5Hex('\uFFFD\uFFFD'));
+  assert.equal(
+    md5Hex('贴吧🚀\uD83D测试\uDE00结尾\uD800'),
+    md5Hex('贴吧🚀\uFFFD测试\uFFFD结尾\uFFFD')
+  );
+
+  // signTiebaParams also stays byte-for-byte consistent with Node crypto UTF-8
+  const signed = signTiebaParams({ kw: '测试\uD83D吧', content: '内容\uDC00结束' });
+  const expectedSign = crypto
+    .createHash('md5')
+    .update('content=内容\uFFFD结束kw=测试\uFFFD吧tiebaclient!!!', 'utf8')
+    .digest('hex')
+    .toUpperCase();
+  assert.equal(signed, expectedSign);
+});
+
+test('v1.3.0 tiebaEmojis fixes #(生气) spelling, preserves unique 48 mappings, and deletes complex graphemes', () => {
+  assert.equal(TIEBA_OFFICIAL_EMOJIS.length, 48);
+
+  const angry = TIEBA_OFFICIAL_EMOJIS.find((e) => e.id === 'image_emoticon31');
+  assert.ok(angry);
+  assert.equal(angry.label, '生气');
+  assert.equal(angry.token, '#(生气)');
+  assert.ok(angry.url.endsWith('/image_emoticon31.png'));
+
+  // Regression guard against the old typo "升起"
+  assert.equal(
+    TIEBA_OFFICIAL_EMOJIS.some((e) => e.label === '升起' || e.token === '#(升起)'),
+    false
+  );
+
+  const expectedSamples: Array<[string, string]> = [
+    ['image_emoticon25', '#(滑稽)'],
+    ['image_emoticon22', '#(笑眼)'],
+    ['image_emoticon1', '#(呵呵)'],
+    ['image_emoticon6', '#(怒)'],
+    ['image_emoticon31', '#(生气)'],
+    ['image_emoticon32', '#(惊讶)'],
+    ['image_emoticon48', '#(大拇指)'],
+  ];
+  for (const [id, token] of expectedSamples) {
+    const entry = TIEBA_OFFICIAL_EMOJIS.find((e) => e.id === id);
+    assert.ok(entry, `missing ${id}`);
+    assert.equal(entry.token, token);
+  }
+
+  // Unique ids, labels, and tokens across all 48 entries
+  assert.equal(new Set(TIEBA_OFFICIAL_EMOJIS.map((e) => e.id)).size, 48);
+  assert.equal(new Set(TIEBA_OFFICIAL_EMOJIS.map((e) => e.label)).size, 48);
+  assert.equal(new Set(TIEBA_OFFICIAL_EMOJIS.map((e) => e.token)).size, 48);
+
+  // Backspace helper removes #(生气) and multi-codepoint Unicode grapheme clusters atomically
+  assert.equal(deleteLastEmojiOrChar('气死我了#(生气)'), '气死我了');
+  assert.equal(deleteLastEmojiOrChar('测试❤️'), '测试');
+  assert.equal(deleteLastEmojiOrChar('中国🇨🇳'), '中国');
+  assert.equal(deleteLastEmojiOrChar('赞👍🏽'), '赞');
+  assert.equal(deleteLastEmojiOrChar('一家人👨‍👩‍👧‍👦'), '一家人');
+});
+
+test('v1.3.0 parseTiebaInternalLink preserves C++/C# bar names and enforces strict host, scheme, and redirect safety', () => {
+  // 1. Special bar names C++ and C# preserved across web URLs, wakeup schemes, app scheme, and checkurl
+  assert.deepEqual(parseTiebaInternalLink('https://tieba.baidu.com/f?kw=C%2B%2B&ie=utf-8'), {
+    kind: 'bar',
+    kw: 'C++',
+  });
+  assert.deepEqual(parseTiebaInternalLink('https://tieba.baidu.com/f?kw=C%23&ie=utf-8'), {
+    kind: 'bar',
+    kw: 'C#',
+  });
+  assert.deepEqual(parseTiebaInternalLink('tiebaliquidapp://bar/C%2B%2B'), {
+    kind: 'bar',
+    kw: 'C++',
+  });
+  assert.deepEqual(parseTiebaInternalLink('tiebaliquidapp://bar/C%23'), {
+    kind: 'bar',
+    kw: 'C#',
+  });
+  assert.deepEqual(parseTiebaInternalLink('com.baidu.tieba://unidispatch/frs?kw=C%2B%2B'), {
+    kind: 'bar',
+    kw: 'C++',
+  });
+  assert.deepEqual(
+    parseTiebaInternalLink('com.baidu.tieba://unidispatch/frs?params=%7B%22kw%22%3A%22C%2B%2B%22%7D'),
+    { kind: 'bar', kw: 'C++' }
+  );
+  assert.deepEqual(
+    parseTiebaInternalLink('com.baidu.tieba://unidispatch/frs?params=%7B%22kw%22%3A%22C%23%22%7D'),
+    { kind: 'bar', kw: 'C#' }
+  );
+  assert.deepEqual(
+    parseTiebaInternalLink(
+      'https://tieba.baidu.com/mo/q/checkurl?url=https%3A%2F%2Ftieba.baidu.com%2Ff%3Fkw%3DC%252B%252B'
+    ),
+    { kind: 'bar', kw: 'C++' }
+  );
+  assert.equal(buildTiebaRouteFromLink({ kind: 'bar', kw: 'C++' }), '/bar/C%2B%2B');
+  assert.equal(buildTiebaRouteFromLink({ kind: 'bar', kw: 'C#' }), '/bar/C%23');
+
+  // 2. Spoofed domains & credentialed host tricks MUST be rejected
+  const maliciousUrls = [
+    'https://tieba.baidu.com.evil.com/p/9876543210',
+    'https://evil-tieba.baidu.com/p/9876543210',
+    'https://faketieba.baidu.com/f?kw=steam',
+    'https://evil.com/tieba.baidu.com/p/9876543210',
+    'https://evil.com/p/9876543210?from=tieba.baidu.com',
+    'https://tieba.baidu.com@evil.com/p/9876543210',
+    'https://user:pass@tieba.baidu.com/p/9876543210',
+    // Disallowed schemes
+    'javascript:alert(1)',
+    'javascript://tieba.baidu.com/p/9876543210',
+    'file:///p/9876543210',
+    'ftp://tieba.baidu.com/p/9876543210',
+    'intent://tieba.baidu.com/p/9876543210#Intent;scheme=https;end',
+    // Dangerous / spoofed checkurl redirects
+    'https://evil.com/mo/q/checkurl?url=https%3A%2F%2Ftieba.baidu.com%2Fp%2F9876543210',
+    'https://tieba.baidu.com/mo/q/checkurl?url=javascript%3Aalert(1)',
+    'https://tieba.baidu.com/mo/q/checkurl?url=https%3A%2F%2Ftieba.baidu.com.evil.com%2Fp%2F9876543210',
+    'https://tieba.baidu.com/mo/q/checkurl?url=file%3A%2F%2F%2Fetc%2Fpasswd',
+  ];
+  for (const bad of maliciousUrls) {
+    assert.equal(parseTiebaInternalLink(bad), null, `should reject malicious link: ${bad}`);
+  }
+
+  // 3. checkurl recursion depth cap (> 3 hops rejected cleanly)
+  let deeplyNested = 'https://tieba.baidu.com/p/9876543210';
+  for (let i = 0; i < 4; i++) {
+    deeplyNested = `https://tieba.baidu.com/mo/q/checkurl?url=${encodeURIComponent(deeplyNested)}`;
+  }
+  assert.equal(parseTiebaInternalLink(deeplyNested), null);
+
+  // 4. Short redirect URL extractor SSRF/host/port/userinfo guards
+  assert.equal(extractTiebaShortRedirectUrl('https://mr.baidu.com.evil.com/r/abc123'), null);
+  assert.equal(extractTiebaShortRedirectUrl('https://evil.com/r/abc123'), null);
+  assert.equal(extractTiebaShortRedirectUrl('https://user@mr.baidu.com/r/abc123'), null);
+  assert.equal(extractTiebaShortRedirectUrl('https://mr.baidu.com:8443/r/abc123'), null);
+  assert.equal(extractTiebaShortRedirectUrl('https://mr.baidu.com/'), null);
+  assert.equal(extractTiebaShortRedirectUrl('https://tieba.baidu.com/f?kw=C%2B%2B'), null);
+  assert.equal(
+    extractTiebaShortRedirectUrl('分享链接 https://mbd.baidu.com/newspage/data/abc123 查看'),
+    'https://mbd.baidu.com/newspage/data/abc123'
+  );
+
+  // 5. Cookie parser & safe HTTP URL validation reject header/control-char injection
+  assert.equal(parseBaiduCookie('BDUSS=abc%0d%0aX-Injected:1'), null);
+  assert.equal(parseBaiduCookie('BDUSS=非法中文token'), null);
+  assert.equal(parseBaiduCookie('BDUSS=validToken123; STOKEN=bad%0aHeader'), null);
+  assert.equal(isSafeHttpUrl('https://tieba.baidu.com/p/123456'), true);
+  assert.equal(isSafeHttpUrl('javascript:alert(1)'), false);
+  assert.equal(isSafeHttpUrl('https://tieba.baidu.com/p/123\r\nX-Injected:1'), false);
+  assert.equal(isSafeHttpUrl('https://tieba.baidu.com/p/123\u0000'), false);
+});
+
+test('v1.3.0 HTML entity decoding and parseSubFloorPayload handle edge cases without double-decoding or crashing', () => {
+  // 1. decodeHtmlText exercised via parseMoSearchThreadsPayload & parseHotTopicRelateThreads:
+  //    real HTML tags/comments are stripped BEFORE entities decode, &amp; decodes LAST (no double-decoding),
+  //    and invalid/surrogate numeric entities never throw RangeError.
+  const searchRes = parseMoSearchThreadsPayload({
+    no: 0,
+    data: {
+      has_more: 0,
+      post_list: [
+        {
+          tid: '1130000001',
+          title: '<!-- hidden --><em>C++</em> vector&lt;int&gt; &amp;lt;script&amp;gt; &#x4E2D;&#65; &#x1F600;',
+          content: '数值边界 &#x110000; &#9999999; &#xD800; &#55296; &amp;nbsp; &quot;ok&quot; &apos;y&apos;',
+          forum_name: 'C++吧',
+          user: { user_id: 1, show_nickname: '测试&amp;用户' },
+        },
+      ],
+    },
+  });
+  assert.equal(searchRes.threads.length, 1);
+  assert.equal(searchRes.threads[0].title, 'C++ vector<int> &lt;script&gt; 中A 😀');
+  assert.equal(
+    searchRes.threads[0].abstractText,
+    '数值边界 &#x110000; &#9999999; &#xD800; &#55296; &nbsp; "ok" \'y\''
+  );
+  assert.equal(searchRes.threads[0].forumName, 'C++');
+  assert.equal(searchRes.threads[0].authorName, '测试&用户');
+
+  const topicRes = parseHotTopicRelateThreads(
+    {
+      data: {
+        page: { current_page: 1, total_page: 1, has_more: 0 },
+        thread_list: [
+          {
+            tid: '1130000002',
+            title: '<b>热议</b> &lt;tag&gt; &amp;amp; 保留',
+            abstract: '说明：a &lt; b &amp;&amp; b &gt; c',
+            forum_name: '技术讨论吧',
+            author: { id: '42', name_show: '热心吧友' },
+          },
+        ],
+      },
+    },
+    '热议话题'
+  );
+  assert.equal(topicRes.threads.length, 1);
+  assert.equal(topicRes.threads[0].title, '热议 <tag> &amp; 保留');
+  assert.equal(topicRes.threads[0].abstractText, '说明：a < b && b > c');
+
+  // 2. parseContentSegments blocks dangerous link schemes (javascript:, data:, file:)
+  const safeSegs = parseContentSegments([
+    { type: 1, link: 'javascript:alert(1)', text: 'javascript:alert(1)' },
+    { type: 1, link: 'data:text/html,<script>alert(1)</script>', text: '点击领取' },
+    { type: 1, link: 'https://tieba.baidu.com/p/123456', text: '正常链接' },
+  ]);
+  assert.equal(safeSegs.some((s) => s.type === 'link' && !s.link?.startsWith('http')), false);
+  assert.equal(safeSegs.filter((s) => s.type === 'link').length, 1);
+  assert.equal(safeSegs.find((s) => s.type === 'link')?.link, 'https://tieba.baidu.com/p/123456');
+
+  // 3. parseSubFloorPayload boundary cases: user_list fallback, colon stripping, fallbackPage, total_count/total_page
+  const subBoundary = parseSubFloorPayload(
+    {
+      page: {
+        total_count: '25',
+        page_size: 10,
+      },
+      user_list: [{ id: '303', name_show: '楼中楼大佬', portrait: 'tb.1.sub303', level_id: 14 }],
+      subpost_list: [
+        null,
+        {
+          id: '9001',
+          author_id: '303',
+          time: 1797000001,
+          content: [{ type: 0, text: '：直接说结论' }],
+        },
+        {
+          id: '9002',
+          author: { id: '0' },
+          time: 1797000002,
+          content: [
+            { type: 0, text: '  :  ' },
+            { type: 0, text: '第二段正文' },
+          ],
+        },
+      ],
+    },
+    2
+  );
+  assert.equal(subBoundary.currentPage, 2);
+  assert.equal(subBoundary.totalCount, 25);
+  assert.equal(subBoundary.totalPage, 3);
+  assert.equal(subBoundary.subPosts.length, 2);
+  assert.equal(subBoundary.subPosts[0].authorName, '楼中楼大佬');
+  assert.equal(subBoundary.subPosts[0].authorLevel, 14);
+  assert.equal(subBoundary.subPosts[0].content[0].text, '直接说结论');
+  assert.equal(subBoundary.subPosts[1].authorName, '匿名吧友');
+  assert.equal(subBoundary.subPosts[1].content.length, 1);
+  assert.equal(subBoundary.subPosts[1].content[0].text, '第二段正文');
+
+  // Garbage total_count & empty higher page without total_page must not fabricate phantom extra pages
+  const emptyLatePage = parseSubFloorPayload(
+    {
+      page: { current_page: 4, total_count: 'not_a_number' },
+      subpost_list: [],
+    },
+    4
+  );
+  assert.equal(emptyLatePage.currentPage, 4);
+  assert.equal(emptyLatePage.totalCount, 0);
+  assert.equal(emptyLatePage.totalPage, 4);
+
+  // Invalid fallbackPage <= 0 clamps cleanly to page 1
+  const invalidFallback = parseSubFloorPayload({ page: {}, subpost_list: [] }, 0);
+  assert.equal(invalidFallback.currentPage, 1);
+  assert.equal(invalidFallback.totalPage, 1);
+});
+
+test('v1.3.0 tiebaApi protocol regression: nested error.errno, need_vcode, fetchTbs auth/cache invalidation, and stale tbs retry', async () => {
+  const originalFetch = globalThis.fetch;
+  const session: TiebaSession = {
+    bduss: 'test_bduss_token_v130_valid_ascii',
+    stoken: 'test_stoken_v130',
+    uid: '10086001',
+    username: '测试吧友',
+    updatedAt: Date.now(),
+  };
+
+  clearTbsCache();
+  try {
+    // 1. Nested non-zero error.errno when top-level error_code is "0" MUST throw TiebaApiError
+    globalThis.fetch = (async () =>
+      new Response(
+        JSON.stringify({
+          error_code: '0',
+          error: { errno: '220034', usermsg: '发帖频率过快，请稍后再试' },
+        }),
+        { status: 200 }
+      )) as typeof fetch;
+
+    await assert.rejects(
+      () => tiebaApi.fetchThreadDetail({ tid: '11253057982', session }),
+      (err: unknown) => {
+        assert.ok(err instanceof TiebaApiError);
+        assert.equal(err.code, '220034');
+        assert.equal(err.needsWebVerify, true);
+        assert.ok(err.message.includes('发帖频率过快'));
+        return true;
+      }
+    );
+
+    // 2. info.need_vcode === 1 MUST throw TiebaApiError(VCODE, needsWebVerify=true) even when error_code is "0"
+    globalThis.fetch = (async () =>
+      new Response(
+        JSON.stringify({
+          error_code: '0',
+          error: { errno: '0' },
+          info: { need_vcode: 1, vcode_md5: 'mock_md5' },
+        }),
+        { status: 200 }
+      )) as typeof fetch;
+
+    await assert.rejects(
+      () => tiebaApi.fetchBarThreads({ kw: 'steam', session }),
+      (err: unknown) => {
+        assert.ok(err instanceof TiebaApiError);
+        assert.equal(err.code, 'VCODE');
+        assert.equal(err.needsWebVerify, true);
+        assert.ok(err.message.includes('安全验证'));
+        return true;
+      }
+    );
+
+    // 3. Nested auth error.errno === '1' marks isAuthError=true
+    globalThis.fetch = (async () =>
+      new Response(
+        JSON.stringify({
+          error_code: '0',
+          error: { errno: '1', errmsg: '用户未登录或登录已过期' },
+        }),
+        { status: 200 }
+      )) as typeof fetch;
+
+    await assert.rejects(
+      () => tiebaApi.fetchBarThreads({ kw: 'steam', session }),
+      (err: unknown) => {
+        assert.ok(err instanceof TiebaApiError);
+        assert.equal(err.isAuthError, true);
+        return true;
+      }
+    );
+
+    // 4. fetchTbs MUST reject is_login === 0 (never return stale tbs) & clear cache on logout/clearTbsCache
+    clearTbsCache();
+    let tbsFetchCount = 0;
+    const tbsResponses = [
+      { is_login: 1, tbs: 'tbs_fresh_1' },
+      { is_login: 0, tbs: 'tbs_must_never_be_used' },
+      { is_login: 1, tbs: 'tbs_fresh_2' },
+      { is_login: 1, tbs: 'tbs_fresh_3' },
+    ];
+    globalThis.fetch = (async (url: string | URL | Request) => {
+      assert.ok(String(url).includes('/dc/common/tbs'));
+      const payload = tbsResponses[tbsFetchCount++];
+      return new Response(JSON.stringify(payload), { status: 200 });
+    }) as typeof fetch;
+
+    // First fetch populates cache; second hits cache
+    assert.equal(await tiebaApi.fetchTbs(session), 'tbs_fresh_1');
+    assert.equal(await tiebaApi.fetchTbs(session), 'tbs_fresh_1');
+    assert.equal(tbsFetchCount, 1);
+
+    // forceRefresh hits is_login === 0 -> throws AUTH_EXPIRED and clears cache
+    await assert.rejects(
+      () => tiebaApi.fetchTbs(session, { forceRefresh: true }),
+      (err: unknown) => {
+        assert.ok(err instanceof TiebaApiError);
+        assert.equal(err.code, 'AUTH_EXPIRED');
+        assert.equal(err.isAuthError, true);
+        return true;
+      }
+    );
+    assert.equal(tbsFetchCount, 2);
+
+    // Next normal fetchTbs MUST NOT return expired 'tbs_fresh_1'; must re-fetch 'tbs_fresh_2'
+    assert.equal(await tiebaApi.fetchTbs(session), 'tbs_fresh_2');
+    assert.equal(tbsFetchCount, 3);
+
+    // After explicit clearTbsCache(session), must re-fetch 'tbs_fresh_3'
+    clearTbsCache(session);
+    assert.equal(await tiebaApi.fetchTbs(session), 'tbs_fresh_3');
+    assert.equal(tbsFetchCount, 4);
+
+    // 5. replyToThread automatically refreshes tbs and retries once when server reports invalid tbs (110001)
+    clearTbsCache();
+    let tbsSeq = 0;
+    let replyAttempts = 0;
+    const seenReplyTbs: string[] = [];
+    globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      const urlStr = String(url);
+      if (urlStr.includes('/dc/common/tbs')) {
+        tbsSeq++;
+        return new Response(JSON.stringify({ is_login: 1, tbs: `tbs_retry_${tbsSeq}` }), {
+          status: 200,
+        });
+      }
+      if (urlStr.includes('/c/c/post/add')) {
+        replyAttempts++;
+        const params = new URLSearchParams(String(init?.body || ''));
+        seenReplyTbs.push(params.get('tbs') || '');
+        if (replyAttempts === 1) {
+          return new Response(
+            JSON.stringify({ error_code: '110001', error_msg: 'tbs校验失败' }),
+            { status: 200 }
+          );
+        }
+        return new Response(JSON.stringify({ error_code: '0', pid: '99887766' }), {
+          status: 200,
+        });
+      }
+      throw new Error(`Unexpected fetch URL: ${urlStr}`);
+    }) as typeof fetch;
+
+    const replyRes = await tiebaApi.replyToThread({
+      session,
+      kw: 'steam',
+      fid: '707597',
+      tid: '11253057982',
+      content: '回归测试回复',
+    });
+    assert.equal(replyRes.pid, '99887766');
+    assert.equal(replyAttempts, 2);
+    assert.deepEqual(seenReplyTbs, ['tbs_retry_1', 'tbs_retry_2']);
+  } finally {
+    globalThis.fetch = originalFetch;
+    clearTbsCache();
+  }
+});
+
+test('v1.3.0 updater security: strict GitHub release URL whitelist, mandatory 64-hex SHA-256, and official source authority', () => {
+  const validUrl = `https://github.com/${GITHUB_OWNER}/${GITHUB_REPO}/releases/download/v1.3.0/tieba-liquid-app-v1.3.0.apk`;
+  const validShaA = 'a'.repeat(64);
+  const validShaB = 'b'.repeat(64);
+
+  // 1. Strict 2-segment official GitHub Release download URL validation
+  assert.equal(isTrustedGithubDownloadUrl(validUrl), true);
+
+  const rejectedUrls = [
+    // Non-HTTPS or spoofed host / other repository
+    `http://github.com/${GITHUB_OWNER}/${GITHUB_REPO}/releases/download/v1.3.0/app.apk`,
+    `https://github.com.evil.com/${GITHUB_OWNER}/${GITHUB_REPO}/releases/download/v1.3.0/app.apk`,
+    `https://evil.com/${GITHUB_OWNER}/${GITHUB_REPO}/releases/download/v1.3.0/app.apk`,
+    `https://github.com/attacker/${GITHUB_REPO}/releases/download/v1.3.0/app.apk`,
+    `https://github.com:8443/${GITHUB_OWNER}/${GITHUB_REPO}/releases/download/v1.3.0/app.apk`,
+    `https://user@github.com/${GITHUB_OWNER}/${GITHUB_REPO}/releases/download/v1.3.0/app.apk`,
+    // Query string & hash fragment
+    `${validUrl}?redirect=https://evil.com/evil.apk`,
+    `${validUrl}#fragment`,
+    // Non-2-segment paths
+    `https://github.com/${GITHUB_OWNER}/${GITHUB_REPO}/releases/download/app.apk`,
+    `https://github.com/${GITHUB_OWNER}/${GITHUB_REPO}/releases/download/v1.3.0/nested/app.apk`,
+    // Path traversal (raw, percent-encoded, double-encoded, backslash)
+    `https://github.com/${GITHUB_OWNER}/${GITHUB_REPO}/releases/download/../other/app.apk`,
+    `https://github.com/${GITHUB_OWNER}/${GITHUB_REPO}/releases/download/v1.3.0/..%2Fevil.apk`,
+    `https://github.com/${GITHUB_OWNER}/${GITHUB_REPO}/releases/download/v1.3.0/%2e%2e/app.apk`,
+    `https://github.com/${GITHUB_OWNER}/${GITHUB_REPO}/releases/download/v1.3.0/%252e%252e/app.apk`,
+    `https://github.com/${GITHUB_OWNER}/${GITHUB_REPO}/releases/download/v1.3.0/a%5cb.apk`,
+    // Non-APK file or bare ".apk"
+    `https://github.com/${GITHUB_OWNER}/${GITHUB_REPO}/releases/download/v1.3.0/app.zip`,
+    `https://github.com/${GITHUB_OWNER}/${GITHUB_REPO}/releases/download/v1.3.0/.apk`,
+  ];
+  for (const badUrl of rejectedUrls) {
+    assert.equal(isTrustedGithubDownloadUrl(badUrl), false, `should reject URL: ${badUrl}`);
+    assert.equal(buildAcceleratedUrl(badUrl, 'ghproxy_org'), '');
+  }
+
+  // Custom mirror prefix hardening: HTTPS public hosts only, no localhost/private IPs/query/userinfo
+  assert.equal(normalizeMirrorPrefix('https://mirror.example.com'), 'https://mirror.example.com/');
+  assert.equal(normalizeMirrorPrefix('http://mirror.example.com'), '');
+  assert.equal(normalizeMirrorPrefix('https://127.0.0.1/'), '');
+  assert.equal(normalizeMirrorPrefix('https://192.168.1.5/'), '');
+  assert.equal(normalizeMirrorPrefix('https://localhost/'), '');
+  assert.equal(normalizeMirrorPrefix('https://[::1]/'), '');
+  assert.equal(normalizeMirrorPrefix('https://user@mirror.example.com/'), '');
+  assert.equal(normalizeMirrorPrefix('https://mirror.example.com/?x=1'), '');
+
+  // 2. Mandatory 64-character hex SHA-256 across manifest & GitHub Release API parsers
+  assert.equal(isValidSha256Hex(validShaA), true);
+  assert.equal(isValidSha256Hex('0123456789abcdef'.repeat(4)), true);
+  assert.equal(isValidSha256Hex('a'.repeat(63)), false);
+  assert.equal(isValidSha256Hex('a'.repeat(65)), false);
+  assert.equal(isValidSha256Hex('g'.repeat(64)), false);
+  assert.equal(isValidSha256Hex(''), false);
+
+  assert.equal(
+    parseManifestPayload({
+      version: '1.3.0',
+      versionCode: 14,
+      apkName: 'tieba-liquid-app-v1.3.0.apk',
+      githubUrl: validUrl,
+    }),
+    null
+  );
+  const sanitizedManifest = parseManifestPayload({
+    version: '1.3.0',
+    versionCode: 14,
+    apkName: '../../evil.apk',
+    sha256: validShaA,
+    githubUrl: validUrl,
+  });
+  assert.ok(sanitizedManifest);
+  assert.equal(sanitizedManifest.apkName, 'tieba-liquid-app-v1.3.0.apk');
+  assert.equal(sanitizedManifest.sha256, validShaA.toUpperCase());
+
+  // parseGitHubReleasePayload requires 64-hex SHA-256 in release body
+  assert.equal(
+    parseGitHubReleasePayload({
+      tag_name: 'v1.3.0',
+      body: 'No checksum here',
+      assets: [{ name: 'tieba-liquid-app-v1.3.0.apk', browser_download_url: validUrl, size: 12345 }],
+    }),
+    null
+  );
+  const ghParsed = parseGitHubReleasePayload({
+    tag_name: 'v1.3.0',
+    body: `Release notes\nSHA-256: \`${validShaA}\``,
+    assets: [{ name: 'tieba-liquid-app-v1.3.0.apk', browser_download_url: validUrl, size: 12345 }],
+  });
+  assert.ok(ghParsed);
+  assert.equal(ghParsed.sha256, validShaA.toUpperCase());
+
+  // 3. Official source authority beats rogue proxy spoofing higher version / tampered hash
+  const officialCandidate = {
+    sourceLabel: 'GitHub 官方 Raw',
+    isOfficial: true,
+    manifest: {
+      version: '1.3.0',
+      versionCode: 14,
+      tag: 'v1.3.0',
+      apkName: 'tieba-liquid-app-v1.3.0.apk',
+      sha256: validShaA.toUpperCase(),
+      githubUrl: validUrl,
+    },
+  };
+  const rogueProxyCandidate = {
+    sourceLabel: '自定义镜像',
+    isOfficial: false,
+    manifest: {
+      version: '9.9.9',
+      versionCode: 999,
+      tag: 'v9.9.9',
+      apkName: 'tieba-liquid-app-v9.9.9.apk',
+      sha256: validShaB.toUpperCase(),
+      githubUrl: `https://github.com/${GITHUB_OWNER}/${GITHUB_REPO}/releases/download/v9.9.9/tieba-liquid-app-v9.9.9.apk`,
+    },
+  };
+  const pickedOfficial = pickNewestManifestCandidate([rogueProxyCandidate, officialCandidate]);
+  assert.ok(pickedOfficial);
+  assert.equal(pickedOfficial.manifest.version, '1.3.0');
+  assert.equal(pickedOfficial.manifest.versionCode, 14);
+  assert.equal(pickedOfficial.manifest.sha256, validShaA.toUpperCase());
+  assert.equal(pickedOfficial.sourceLabel, 'GitHub 官方 Raw');
+
+  // Official API with versionCode=0 must NOT accept metadata from a same-version proxy with conflicting SHA-256
+  const officialApiOnly = {
+    sourceLabel: 'GitHub 官方 API',
+    isOfficial: true,
+    manifest: {
+      version: '1.3.0',
+      versionCode: 0,
+      tag: 'v1.3.0',
+      apkName: 'tieba-liquid-app-v1.3.0.apk',
+      sha256: validShaA.toUpperCase(),
+      githubUrl: validUrl,
+    },
+  };
+  const conflictingHashProxy = {
+    sourceLabel: 'gh-proxy 实时节点',
+    isOfficial: false,
+    manifest: {
+      version: '1.3.0',
+      versionCode: 14,
+      tag: 'v1.3.0',
+      apkName: 'tieba-liquid-app-v1.3.0.apk',
+      sha256: validShaB.toUpperCase(),
+      githubUrl: validUrl,
+    },
+  };
+  const pickedStrictSha = pickNewestManifestCandidate([officialApiOnly, conflictingHashProxy]);
+  assert.ok(pickedStrictSha);
+  assert.equal(pickedStrictSha.manifest.sha256, validShaA.toUpperCase());
+  assert.equal(pickedStrictSha.sourceLabel, 'GitHub 官方 API');
+
+  // When official sources are unreachable, >= 2 corroborating mirrors beat 1 rogue high-version proxy
+  const mirror1 = {
+    sourceLabel: 'gh-proxy 实时节点',
+    isOfficial: false,
+    manifest: officialCandidate.manifest,
+  };
+  const mirror2 = {
+    sourceLabel: 'jsDelivr 国内 CDN',
+    isOfficial: false,
+    manifest: officialCandidate.manifest,
+  };
+  const pickedConsensus = pickNewestManifestCandidate([rogueProxyCandidate, mirror1, mirror2]);
+  assert.ok(pickedConsensus);
+  assert.equal(pickedConsensus.manifest.version, '1.3.0');
+  assert.equal(pickedConsensus.manifest.sha256, validShaA.toUpperCase());
+
+  // SemVer 2.0 pre-release precedence
+  assert.equal(compareSemver('1.3.0', '1.3.0-rc.1'), 1);
+  assert.equal(compareSemver('1.3.0-rc.1', '1.3.0-beta.2'), 1);
+  assert.equal(compareSemver('1.3.0-beta.10', '1.3.0-beta.2'), 1);
+});
+
+test('v1.3.0 storageCore migrates legacy plaintext BDUSS/STOKEN session into secure storage and wipes plaintext copy', async () => {
+  const plainMap = new Map<string, string>();
+  const secureMap = new Map<string, string>();
+  const makeKv = (backing: Map<string, string>): KeyValueStorage => ({
+    async getItem(k) {
+      return backing.get(k) ?? null;
+    },
+    async setItem(k, v) {
+      backing.set(k, v);
+    },
+    async removeItem(k) {
+      backing.delete(k);
+    },
+  });
+
+  const legacySession: TiebaSession = {
+    bduss: 'legacy_plain_bduss_value_123456',
+    stoken: 'legacy_plain_stoken_value_7890',
+    uid: '424242',
+    username: '旧版吧友',
+    updatedAt: 1797000000000,
+  };
+  plainMap.set('tieba_session_v1', JSON.stringify(legacySession));
+
+  const storage = createTiebaStorage(makeKv(plainMap), makeKv(secureMap));
+  const loaded = await storage.loadSession();
+  assert.equal(loaded?.bduss, legacySession.bduss);
+  assert.equal(loaded?.stoken, legacySession.stoken);
+  assert.equal(plainMap.has('tieba_session_v1'), false);
+  assert.equal(secureMap.has('tieba_session_v1'), true);
+});
+
+test('v1.3.0 scripts/configure-android-signing.js patches build.gradle, network_security_config.xml, and AndroidManifest.xml cleanly', () => {
+  const scriptCandidates = [
+    path.resolve(__dirname, '..', '..', 'scripts', 'configure-android-signing.js'),
+    path.resolve(__dirname, '..', 'scripts', 'configure-android-signing.js'),
+  ];
+  const signingScriptPath = scriptCandidates.find((p) => fs.existsSync(p));
+  assert.ok(signingScriptPath, 'configure-android-signing.js should exist in repository');
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tieba-signing-test-'));
+  try {
+    const appDir = path.join(tmpDir, 'android', 'app');
+    const mainDir = path.join(appDir, 'src', 'main');
+    fs.mkdirSync(mainDir, { recursive: true });
+
+    const sampleGradle = `apply plugin: "com.android.application"
+
+android {
+    compileSdk 35
+    defaultConfig {
+        applicationId "cn.tieba.liquidglass"
+        minSdk 26
+        targetSdk 35
+    }
+    signingConfigs {
+        debug {
+            storeFile file('debug.keystore')
+            storePassword 'android'
+            keyAlias 'androiddebugkey'
+            keyPassword 'android'
+        }
+    }
+    buildTypes {
+        debug {
+            signingConfig signingConfigs.debug
+        }
+        release {
+            // Caution! In production, you need to generate your own keystore file.
+            // signingConfig signingConfigs.debug
+            signingConfig signingConfigs.debug
+            shrinkResources false
+            minifyEnabled false
+        }
+    }
+}
+`;
+    const sampleManifest = `<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+  <uses-permission android:name="android.permission.INTERNET" />
+  <application
+    android:name=".MainApplication"
+    android:label="@string/app_name"
+    android:allowBackup="true"
+    android:usesCleartextTraffic="true"
+    android:theme="@style/AppTheme">
+    <activity android:name=".MainActivity" android:exported="true" />
+  </application>
+</manifest>
+`;
+
+    const gradlePath = path.join(appDir, 'build.gradle');
+    const manifestPath = path.join(mainDir, 'AndroidManifest.xml');
+    fs.writeFileSync(gradlePath, sampleGradle, 'utf8');
+    fs.writeFileSync(manifestPath, sampleManifest, 'utf8');
+
+    const mockEnv = {
+      ...process.env,
+      ANDROID_KEYSTORE_PASSWORD: 'mock_keystore_password',
+      ANDROID_KEY_ALIAS: 'mock_release_alias',
+      ANDROID_KEY_PASSWORD: 'mock_key_password',
+    };
+
+    // Run twice to verify both primary execution and idempotency
+    execFileSync(process.execPath, [signingScriptPath], {
+      cwd: tmpDir,
+      env: mockEnv,
+      encoding: 'utf8',
+    });
+    execFileSync(process.execPath, [signingScriptPath], {
+      cwd: tmpDir,
+      env: mockEnv,
+      encoding: 'utf8',
+    });
+
+    const patchedGradle = fs.readFileSync(gradlePath, 'utf8');
+    const signingConfigsSection = patchedGradle.match(/signingConfigs\s*\{([\s\S]*?)\n\s{4}\}/);
+    assert.ok(signingConfigsSection, 'signingConfigs block must exist');
+    assert.ok(signingConfigsSection[1].includes('storeFile file("release.keystore")'));
+    assert.equal(
+      (signingConfigsSection[1].match(/storeFile file\("release\.keystore"\)/g) || []).length,
+      1,
+      'release signingConfig should be injected exactly once'
+    );
+
+    const buildTypesSection = patchedGradle.match(/buildTypes\s*\{([\s\S]*?)\n\s{4}\}/);
+    assert.ok(buildTypesSection, 'buildTypes block must exist');
+    const debugBlock = buildTypesSection[1].match(/\bdebug\s*\{([\s\S]*?)\}/);
+    const releaseBlock = buildTypesSection[1].match(/\brelease\s*\{([\s\S]*?)\}/);
+    assert.ok(debugBlock, 'buildTypes.debug must exist');
+    assert.ok(releaseBlock, 'buildTypes.release must exist');
+
+    const cleanDebug = debugBlock[1].replace(/\/\/[^\n]*/g, '');
+    const cleanRelease = releaseBlock[1].replace(/\/\/[^\n]*/g, '');
+    assert.match(cleanDebug, /signingConfig\s+signingConfigs\.debug\b/);
+    assert.doesNotMatch(cleanDebug, /signingConfig\s+signingConfigs\.release\b/);
+    assert.match(cleanRelease, /signingConfig\s+signingConfigs\.release\b/);
+    assert.doesNotMatch(cleanRelease, /signingConfig\s+signingConfigs\.debug\b/);
+
+    // Verify generated network_security_config.xml
+    const netSecPath = path.join(mainDir, 'res', 'xml', 'network_security_config.xml');
+    assert.equal(fs.existsSync(netSecPath), true, 'network_security_config.xml must be generated');
+    const netSecXml = fs.readFileSync(netSecPath, 'utf8');
+    assert.ok(netSecXml.includes('<base-config cleartextTrafficPermitted="false">'));
+    assert.ok(netSecXml.includes('<domain-config cleartextTrafficPermitted="true">'));
+    assert.ok(netSecXml.includes('<domain includeSubdomains="false">localhost</domain>'));
+    assert.ok(netSecXml.includes('<domain includeSubdomains="false">127.0.0.1</domain>'));
+    assert.ok(netSecXml.includes('<domain includeSubdomains="false">::1</domain>'));
+    assert.ok(netSecXml.includes('<domain includeSubdomains="false">10.0.2.2</domain>'));
+
+    // Verify patched AndroidManifest.xml
+    const patchedManifest = fs.readFileSync(manifestPath, 'utf8');
+    assert.ok(patchedManifest.includes('android:allowBackup="false"'));
+    assert.equal(patchedManifest.includes('android:allowBackup="true"'), false);
+    assert.ok(
+      patchedManifest.includes('android:networkSecurityConfig="@xml/network_security_config"')
+    );
+    assert.equal(patchedManifest.includes('android:usesCleartextTraffic='), false);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

@@ -1,8 +1,9 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
   <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+  <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="28" />
   <application>
     <provider
-      android:name="androidx.core.content.FileProvider"
+      android:name="cn.tieba.liquidglass.cookiebridge.TiebaUpdateFileProvider"
       android:authorities="${applicationId}.tiebaupdate.fileprovider"
       android:exported="false"
       android:grantUriPermissions="true">

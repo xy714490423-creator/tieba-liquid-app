@@ -1,15 +1,18 @@
 import { Ionicons } from '@expo/vector-icons';
+import { Paths } from 'expo-file-system';
 import { Image as ExpoImage } from 'expo-image';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Animated,
-  Dimensions,
   type LayoutChangeEvent,
   Modal,
+  PermissionsAndroid,
+  Platform,
   Pressable,
   StyleSheet,
   Text,
+  useWindowDimensions,
   View,
 } from 'react-native';
 import {
@@ -23,21 +26,66 @@ import {
 } from 'react-native-gesture-handler';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
+import { ANDROID_SAFE_TEXT_PROPS } from '@/constants/textSafety';
 import { useApp } from '@/context/AppContext';
+import { isSafeHttpUrl } from '@/services/tiebaHelpers';
 import { saveImageToGalleryNative } from '../../modules/tieba-cookie-bridge';
 
 const MIN_SCALE = 1;
 const MAX_SCALE = 5;
 const DOUBLE_TAP_SCALE = 2.6;
+const IMAGE_BOX_HEIGHT_RATIO = 0.88;
 
 function clamp(val: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, val));
 }
 
-function clampPan(offset: number, scale: number, viewportSize: number): number {
-  if (scale <= 1.01 || viewportSize <= 0) return 0;
-  const maxOffset = ((scale - 1) * viewportSize) / 2;
-  return clamp(offset, -maxOffset, maxOffset);
+function normalizeDirUri(uri: string): string {
+  return `${uri.replace(/\/+$/, '')}/`;
+}
+
+function isAllowedImageSource(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed || /[\u0000-\u001f\u007f]/.test(trimmed)) return false;
+  if (isSafeHttpUrl(trimmed)) return true;
+  if (/^file:\/\//i.test(trimmed)) {
+    if (trimmed.includes('..') || /%2e/i.test(trimmed)) return false;
+    try {
+      const cacheUri = normalizeDirUri(Paths.cache.uri);
+      const docUri = normalizeDirUri(Paths.document.uri);
+      const apkUpdatesUri = `${cacheUri}apk-updates/`;
+      if (trimmed.startsWith(apkUpdatesUri)) return false;
+      return trimmed.startsWith(cacheUri) || trimmed.startsWith(docUri);
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+async function ensureLegacyGalleryWritePermission(): Promise<boolean> {
+  if (Platform.OS !== 'android') return true;
+  const apiLevel =
+    typeof Platform.Version === 'number' ? Platform.Version : Number(Platform.Version);
+  if (!Number.isFinite(apiLevel) || apiLevel >= 29) return true;
+  try {
+    const already = await PermissionsAndroid.check(
+      PermissionsAndroid.PERMISSIONS.WRITE_EXTERNAL_STORAGE
+    );
+    if (already) return true;
+    const res = await PermissionsAndroid.request(
+      PermissionsAndroid.PERMISSIONS.WRITE_EXTERNAL_STORAGE,
+      {
+        title: '需要存储权限',
+        message: 'Android 9 及以下设备保存图片到相册需要写入存储权限。',
+        buttonPositive: '允许',
+        buttonNegative: '拒绝',
+      }
+    );
+    return res === PermissionsAndroid.RESULTS.GRANTED;
+  } catch {
+    return false;
+  }
 }
 
 export function ImageViewerModal({
@@ -48,13 +96,27 @@ export function ImageViewerModal({
   onClose: () => void;
 }) {
   const insets = useSafeAreaInsets();
+  const win = useWindowDimensions();
   const { addFavoriteSticker } = useApp();
+
   const [saving, setSaving] = useState<'gallery' | 'sticker' | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
   const [isZoomed, setIsZoomed] = useState(false);
+  const [imgLoading, setImgLoading] = useState(false);
+  const [imgError, setImgError] = useState<string | null>(null);
+  const [retryNonce, setRetryNonce] = useState(0);
 
-  const win = Dimensions.get('window');
   const stageSizeRef = useRef({ width: win.width, height: win.height });
+  stageSizeRef.current = {
+    width: stageSizeRef.current.width > 0 ? stageSizeRef.current.width : win.width,
+    height: stageSizeRef.current.height > 0 ? stageSizeRef.current.height : win.height,
+  };
+  const imgNaturalSizeRef = useRef<{ width: number; height: number } | null>(null);
+
+  const mountedRef = useRef(true);
+  const urlEpochRef = useRef(0);
+  const savingRef = useRef(false);
+  const feedbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const scaleAnim = useRef(new Animated.Value(1)).current;
   const txAnim = useRef(new Animated.Value(0)).current;
@@ -69,11 +131,51 @@ export function ImageViewerModal({
     pinchStartTy: 0,
     pinchStartFx: 0,
     pinchStartFy: 0,
+    pinchBaseEventScale: 1,
     pinchInitialized: false,
+    pinchNeedsReanchor: false,
     panStartTx: 0,
     panStartTy: 0,
+    panStartEx: 0,
+    panStartEy: 0,
+    panInitialized: false,
     isPinching: false,
   });
+
+  const clearFeedbackTimer = useCallback(() => {
+    if (feedbackTimerRef.current !== null) {
+      clearTimeout(feedbackTimerRef.current);
+      feedbackTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      clearFeedbackTimer();
+    };
+  }, [clearFeedbackTimer]);
+
+  const getPanBounds = useCallback((scale: number): { maxTx: number; maxTy: number } => {
+    const { width: stageW, height: stageH } = stageSizeRef.current;
+    if (scale <= 1.01 || stageW <= 0 || stageH <= 0) {
+      return { maxTx: 0, maxTy: 0 };
+    }
+    const boxW = stageW;
+    const boxH = stageH * IMAGE_BOX_HEIGHT_RATIO;
+    const nat = imgNaturalSizeRef.current;
+    let renderedW = boxW;
+    let renderedH = boxH;
+    if (nat && nat.width > 0 && nat.height > 0) {
+      const fit = Math.min(boxW / nat.width, boxH / nat.height);
+      renderedW = nat.width * fit;
+      renderedH = nat.height * fit;
+    }
+    const maxTx = Math.max(0, (renderedW * scale - stageW) / 2);
+    const maxTy = Math.max(0, (renderedH * scale - stageH) / 2);
+    return { maxTx, maxTy };
+  }, []);
 
   const syncZoomIndicator = useCallback((nextScale: number) => {
     const zoomed = nextScale > 1.05;
@@ -125,6 +227,11 @@ export function ImageViewerModal({
 
   const resetZoom = useCallback(
     (animated = true) => {
+      zoomRef.current.isPinching = false;
+      zoomRef.current.pinchInitialized = false;
+      zoomRef.current.pinchNeedsReanchor = false;
+      zoomRef.current.pinchBaseEventScale = 1;
+      zoomRef.current.panInitialized = false;
       if (animated) {
         animateToTransform(1, 0, 0);
       } else {
@@ -135,8 +242,17 @@ export function ImageViewerModal({
   );
 
   useEffect(() => {
+    urlEpochRef.current += 1;
+    clearFeedbackTimer();
+    savingRef.current = false;
+    setSaving(null);
+    setFeedback(null);
+    setImgError(null);
+    setRetryNonce(0);
+    imgNaturalSizeRef.current = null;
+    setImgLoading(Boolean(url));
     resetZoom(false);
-  }, [url, resetZoom]);
+  }, [url, resetZoom, clearFeedbackTimer]);
 
   const onStageLayout = useCallback((e: LayoutChangeEvent) => {
     const { width, height } = e.nativeEvent.layout;
@@ -153,25 +269,54 @@ export function ImageViewerModal({
         const z = zoomRef.current;
         z.isPinching = true;
         z.pinchInitialized = false;
+        z.pinchNeedsReanchor = false;
+        z.pinchBaseEventScale = 1;
+        z.panInitialized = false;
         z.pinchStartScale = z.scale;
         z.pinchStartTx = z.tx;
         z.pinchStartTy = z.ty;
       },
-      onUpdate: (e: { scale: number; focalX: number; focalY: number }) => {
+      onUpdate: (e: {
+        scale: number;
+        focalX: number;
+        focalY: number;
+        numberOfPointers: number;
+      }) => {
         const z = zoomRef.current;
+        if (e.numberOfPointers < 2) {
+          z.pinchNeedsReanchor = true;
+          return;
+        }
+        if (
+          !Number.isFinite(e.scale) ||
+          e.scale <= 0.001 ||
+          !Number.isFinite(e.focalX) ||
+          !Number.isFinite(e.focalY)
+        ) {
+          return;
+        }
+
         const { width, height } = stageSizeRef.current;
         const cx = width / 2;
         const cy = height / 2;
         const fx = e.focalX - cx;
         const fy = e.focalY - cy;
 
-        if (!z.pinchInitialized) {
+        if (!z.pinchInitialized || z.pinchNeedsReanchor) {
           z.pinchInitialized = true;
+          z.pinchNeedsReanchor = false;
+          z.pinchStartScale = z.scale;
+          z.pinchStartTx = z.tx;
+          z.pinchStartTy = z.ty;
           z.pinchStartFx = fx;
           z.pinchStartFy = fy;
+          z.pinchBaseEventScale = e.scale;
+          return;
         }
 
-        const nextScale = clamp(z.pinchStartScale * e.scale, 0.72, MAX_SCALE * 1.12);
+        const baseScale = Math.max(0.001, z.pinchBaseEventScale);
+        const relativeScale = e.scale / baseScale;
+        const nextScale = clamp(z.pinchStartScale * relativeScale, 0.72, MAX_SCALE * 1.12);
         const ratio = nextScale / Math.max(0.1, z.pinchStartScale);
         const nextTx = fx - ratio * (z.pinchStartFx - z.pinchStartTx);
         const nextTy = fy - ratio * (z.pinchStartFy - z.pinchStartTy);
@@ -181,40 +326,61 @@ export function ImageViewerModal({
         const z = zoomRef.current;
         z.isPinching = false;
         z.pinchInitialized = false;
-        const { width, height } = stageSizeRef.current;
+        z.pinchNeedsReanchor = false;
+        z.pinchBaseEventScale = 1;
+        z.panInitialized = false;
         if (z.scale <= 1.03) {
           animateToTransform(1, 0, 0);
         } else {
           const clampedScale = clamp(z.scale, MIN_SCALE, MAX_SCALE);
-          const clampedTx = clampPan(z.tx, clampedScale, width);
-          const clampedTy = clampPan(z.ty, clampedScale, height);
+          const { maxTx, maxTy } = getPanBounds(clampedScale);
+          const clampedTx = clamp(z.tx, -maxTx, maxTx);
+          const clampedTy = clamp(z.ty, -maxTy, maxTy);
           animateToTransform(clampedScale, clampedTx, clampedTy);
         }
       },
     }),
-    [animateToTransform, applyTransformImmediate]
+    [animateToTransform, applyTransformImmediate, getPanBounds]
   );
 
   const panConfig = useMemo(
     () => ({
       disableReanimated: true as const,
       runOnJS: true,
+      maxPointers: 1,
       minDistance: 8,
       onBegin: () => {
         const z = zoomRef.current;
+        z.panInitialized = false;
         z.panStartTx = z.tx;
         z.panStartTy = z.ty;
+        z.panStartEx = 0;
+        z.panStartEy = 0;
       },
       onUpdate: (e: { translationX: number; translationY: number }) => {
         const z = zoomRef.current;
-        if (z.isPinching || z.scale <= 1.02) return;
-        const { width, height } = stageSizeRef.current;
-        const nextTx = clampPan(z.panStartTx + e.translationX, z.scale, width);
-        const nextTy = clampPan(z.panStartTy + e.translationY, z.scale, height);
+        if (z.isPinching || z.scale <= 1.02) {
+          z.panInitialized = false;
+          return;
+        }
+        if (!z.panInitialized) {
+          z.panInitialized = true;
+          z.panStartTx = z.tx;
+          z.panStartTy = z.ty;
+          z.panStartEx = e.translationX;
+          z.panStartEy = e.translationY;
+          return;
+        }
+        const dx = e.translationX - z.panStartEx;
+        const dy = e.translationY - z.panStartEy;
+        const { maxTx, maxTy } = getPanBounds(z.scale);
+        const nextTx = clamp(z.panStartTx + dx, -maxTx, maxTx);
+        const nextTy = clamp(z.panStartTy + dy, -maxTy, maxTy);
         applyTransformImmediate(z.scale, nextTx, nextTy);
       },
       onFinalize: () => {
         const z = zoomRef.current;
+        z.panInitialized = false;
         if (z.isPinching) return;
         if (z.scale <= 1.02) {
           if (z.tx !== 0 || z.ty !== 0) {
@@ -222,15 +388,15 @@ export function ImageViewerModal({
           }
           return;
         }
-        const { width, height } = stageSizeRef.current;
-        const clampedTx = clampPan(z.tx, z.scale, width);
-        const clampedTy = clampPan(z.ty, z.scale, height);
+        const { maxTx, maxTy } = getPanBounds(z.scale);
+        const clampedTx = clamp(z.tx, -maxTx, maxTx);
+        const clampedTy = clamp(z.ty, -maxTy, maxTy);
         if (clampedTx !== z.tx || clampedTy !== z.ty) {
           animateToTransform(z.scale, clampedTx, clampedTy);
         }
       },
     }),
-    [animateToTransform, applyTransformImmediate]
+    [animateToTransform, applyTransformImmediate, getPanBounds]
   );
 
   const doubleTapConfig = useMemo(
@@ -249,13 +415,14 @@ export function ImageViewerModal({
         } else {
           const fx = e.x - width / 2;
           const fy = e.y - height / 2;
-          const targetTx = clampPan(-fx * (DOUBLE_TAP_SCALE - 1), DOUBLE_TAP_SCALE, width);
-          const targetTy = clampPan(-fy * (DOUBLE_TAP_SCALE - 1), DOUBLE_TAP_SCALE, height);
+          const { maxTx, maxTy } = getPanBounds(DOUBLE_TAP_SCALE);
+          const targetTx = clamp(-fx * (DOUBLE_TAP_SCALE - 1), -maxTx, maxTx);
+          const targetTy = clamp(-fy * (DOUBLE_TAP_SCALE - 1), -maxTy, maxTy);
           animateToTransform(DOUBLE_TAP_SCALE, targetTx, targetTy);
         }
       },
     }),
-    [animateToTransform]
+    [animateToTransform, getPanBounds]
   );
 
   const singleTapConfig = useMemo(
@@ -283,43 +450,98 @@ export function ImageViewerModal({
   const transformComposed = useSimultaneousGestures(pinchGesture, panGesture);
   const viewerGesture = useSimultaneousGestures(transformComposed, tapComposed);
 
+  const showFeedback = useCallback(
+    (msg: string) => {
+      if (!mountedRef.current) return;
+      clearFeedbackTimer();
+      setFeedback(msg);
+      feedbackTimerRef.current = setTimeout(() => {
+        feedbackTimerRef.current = null;
+        if (mountedRef.current) {
+          setFeedback((cur) => (cur === msg ? null : cur));
+        }
+      }, 2200);
+    },
+    [clearFeedbackTimer]
+  );
+
   if (!url) return null;
 
-  const showFeedback = (msg: string) => {
-    setFeedback(msg);
-    setTimeout(() => {
-      setFeedback((cur) => (cur === msg ? null : cur));
-    }, 2200);
-  };
-
   const handleSaveGallery = async () => {
-    if (saving) return;
+    if (savingRef.current) return;
+    const targetUrl = url.trim();
+    if (!isAllowedImageSource(targetUrl)) {
+      showFeedback('不支持保存该来源的图片地址');
+      return;
+    }
+
+    const epoch = urlEpochRef.current;
+    savingRef.current = true;
     setSaving('gallery');
     try {
-      await saveImageToGalleryNative(url);
+      const hasPerm = await ensureLegacyGalleryWritePermission();
+      if (!mountedRef.current || urlEpochRef.current !== epoch) return;
+      if (!hasPerm) {
+        showFeedback('未授予存储权限，无法保存到相册');
+        return;
+      }
+      await saveImageToGalleryNative(targetUrl);
+      if (!mountedRef.current || urlEpochRef.current !== epoch) return;
       showFeedback('已保存到系统相册 (TiebaLiquid)');
     } catch (err) {
-      showFeedback(err instanceof Error ? err.message : '保存失败');
+      if (mountedRef.current && urlEpochRef.current === epoch) {
+        showFeedback(err instanceof Error ? err.message : '保存失败');
+      }
     } finally {
-      setSaving(null);
+      if (urlEpochRef.current === epoch) {
+        savingRef.current = false;
+        if (mountedRef.current) setSaving(null);
+      }
     }
   };
 
   const handleAddSticker = async () => {
-    if (saving) return;
+    if (savingRef.current) return;
+    const targetUrl = url.trim();
+    if (!isAllowedImageSource(targetUrl)) {
+      showFeedback('不支持收藏该来源的图片地址');
+      return;
+    }
+
+    const epoch = urlEpochRef.current;
+    savingRef.current = true;
     setSaving('sticker');
     try {
-      const res = await addFavoriteSticker(url);
+      const res = await addFavoriteSticker(targetUrl);
+      if (!mountedRef.current || urlEpochRef.current !== epoch) return;
       showFeedback(res.duplicate ? '已在收藏表情库中' : '已添加到 ❤️ 收藏表情库');
     } catch (err) {
-      showFeedback(err instanceof Error ? err.message : '添加失败');
+      if (mountedRef.current && urlEpochRef.current === epoch) {
+        showFeedback(err instanceof Error ? err.message : '添加失败');
+      }
     } finally {
-      setSaving(null);
+      if (urlEpochRef.current === epoch) {
+        savingRef.current = false;
+        if (mountedRef.current) setSaving(null);
+      }
     }
   };
 
+  const handleRetryImage = () => {
+    imgNaturalSizeRef.current = null;
+    setImgError(null);
+    setImgLoading(true);
+    setRetryNonce((n) => n + 1);
+  };
+
   return (
-    <Modal visible transparent animationType="fade" onRequestClose={onClose}>
+    <Modal
+      visible
+      transparent
+      animationType="fade"
+      statusBarTranslucent
+      onRequestClose={onClose}
+    >
       <GestureHandlerRootView style={styles.modalRoot}>
         <View style={styles.backdrop}>
           <GestureDetector gesture={viewerGesture}>
@@ -337,14 +559,63 @@ export function ImageViewerModal({
                 ]}
               >
                 <ExpoImage
+                  key={`${url}_${retryNonce}`}
                   source={{ uri: url }}
                   style={styles.img}
                   contentFit="contain"
                   cachePolicy="memory-disk"
+                  onLoad={(e) => {
+                    if (!mountedRef.current) return;
+                    setImgLoading(false);
+                    setImgError(null);
+                    if (e.source?.width > 0 && e.source?.height > 0) {
+                      imgNaturalSizeRef.current = {
+                        width: e.source.width,
+                        height: e.source.height,
+                      };
+                    }
+                  }}
+                  onError={() => {
+                    if (!mountedRef.current) return;
+                    setImgLoading(false);
+                    setImgError('图片加载失败，可能网络波动或原图已失效');
+                  }}
                 />
               </Animated.View>
             </View>
           </GestureDetector>
+
+          {imgLoading && !imgError ? (
+            <View pointerEvents="none" style={styles.statusOverlay}>
+              <View style={styles.statusCard}>
+                <ActivityIndicator size="large" color="#FFFFFF" />
+                <Text {...ANDROID_SAFE_TEXT_PROPS} style={styles.statusText}>
+                  正在加载原图…
+                </Text>
+              </View>
+            </View>
+          ) : null}
+
+          {imgError ? (
+            <View style={styles.statusOverlay}>
+              <View style={styles.statusCard}>
+                <Ionicons name="image-outline" size={32} color="rgba(255,255,255,0.8)" />
+                <Text {...ANDROID_SAFE_TEXT_PROPS} style={styles.statusText}>
+                  {imgError}
+                </Text>
+                <Pressable
+                  onPress={handleRetryImage}
+                  style={({ pressed }) => [
+                    styles.retryBtn,
+                    { opacity: pressed ? 0.72 : 1 },
+                  ]}
+                >
+                  <Ionicons name="refresh" size={14} color="#FFFFFF" />
+                  <Text style={styles.retryBtnText}>重新加载</Text>
+                </Pressable>
+              </View>
+            </View>
+          ) : null}
 
           {isZoomed ? (
             <Pressable
@@ -380,7 +651,7 @@ export function ImageViewerModal({
               onPress={handleSaveGallery}
               style={({ pressed }) => [
                 styles.actionPill,
-                { opacity: pressed ? 0.72 : 1 },
+                { opacity: pressed || saving ? 0.72 : 1 },
               ]}
             >
               {saving === 'gallery' ? (
@@ -396,7 +667,7 @@ export function ImageViewerModal({
               onPress={handleAddSticker}
               style={({ pressed }) => [
                 styles.actionPill,
-                { opacity: pressed ? 0.72 : 1 },
+                { opacity: pressed || saving ? 0.72 : 1 },
               ]}
             >
               {saving === 'sticker' ? (
@@ -423,6 +694,48 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     alignItems: 'center',
     overflow: 'hidden',
+  },
+  statusOverlay: {
+    position: 'absolute',
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 28,
+    zIndex: 8,
+  },
+  statusCard: {
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 10,
+    paddingHorizontal: 22,
+    paddingVertical: 18,
+    borderRadius: 18,
+    backgroundColor: 'rgba(15, 23, 42, 0.84)',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(255, 255, 255, 0.18)',
+  },
+  statusText: {
+    color: 'rgba(255, 255, 255, 0.9)',
+    fontSize: 13,
+    fontWeight: '600',
+    textAlign: 'center',
+    lineHeight: 19,
+  },
+  retryBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingHorizontal: 14,
+    paddingVertical: 7,
+    borderRadius: 16,
+    backgroundColor: 'rgba(255, 255, 255, 0.2)',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(255, 255, 255, 0.32)',
+    marginTop: 2,
+  },
+  retryBtnText: {
+    color: '#FFFFFF',
+    fontSize: 12.5,
+    fontWeight: '700',
   },
   resetZoomBtn: {
     position: 'absolute',
@@ -478,6 +791,7 @@ const styles = StyleSheet.create({
     backgroundColor: 'rgba(15, 23, 42, 0.88)',
     borderWidth: StyleSheet.hairlineWidth,
     borderColor: 'rgba(255,255,255,0.2)',
+    zIndex: 10,
   },
   feedbackText: {
     color: '#FFFFFF',
@@ -489,6 +803,7 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 12,
+    zIndex: 10,
   },
   actionPill: {
     flexDirection: 'row',

@@ -160,6 +160,7 @@ export interface TiebaSignSummary {
   alreadySigned: number;
   failed: number;
   skippedAlready?: number;
+  skippedUnavailable?: number;
   stoppedReason?: string;
   dayKey: string;
   updatedAt: number;

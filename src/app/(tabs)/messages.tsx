@@ -1,6 +1,6 @@
 import { Ionicons } from '@expo/vector-icons';
 import { Image as ExpoImage } from 'expo-image';
-import { useFocusEffect, useRouter } from 'expo-router';
+import { useRouter } from 'expo-router';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
@@ -17,13 +17,18 @@ import {
   RefreshControl as GHRefreshControl,
   usePanGesture,
 } from 'react-native-gesture-handler';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { ANDROID_SAFE_TEXT_PROPS } from '@/constants/textSafety';
 import { getCardShadow } from '@/constants/tiebaTheme';
 import { useApp } from '@/context/AppContext';
 import { useTabBarScroll } from '@/context/TabBarContext';
 import { tiebaApi } from '@/services/tiebaApi';
-import { formatTiebaTime, resolveCyclicSwipeIndex } from '@/services/tiebaHelpers';
+import {
+  formatTiebaTime,
+  matchesBlockedKeyword,
+  resolveCyclicSwipeIndex,
+} from '@/services/tiebaHelpers';
 import type { TiebaMessageItem } from '@/types/tieba';
 
 type MsgTab = 'reply' | 'at';
@@ -35,7 +40,16 @@ const MSG_TABS: Array<{ key: MsgTab; label: string }> = [
 
 export default function MessagesScreen() {
   const router = useRouter();
-  const { palette, session, msgReadTs, markMessagesRead, syncUnreadFromTimestamps } = useApp();
+  const insets = useSafeAreaInsets();
+  const {
+    palette,
+    session,
+    msgReadTs,
+    blockedAuthors,
+    blockedKeywords,
+    markMessagesRead,
+    syncUnreadFromTimestamps,
+  } = useApp();
   const { onScroll: handleTabBarScroll } = useTabBarScroll();
 
   const [activeTab, setActiveTab] = useState<MsgTab>('reply');
@@ -43,6 +57,21 @@ export default function MessagesScreen() {
   const [loading, setLoading] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [toastMsg, setToastMsg] = useState<string | null>(null);
+
+  const mountedRef = useRef(true);
+  const reqIdRef = useRef(0);
+  const itemsRef = useRef<TiebaMessageItem[]>([]);
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const toastSeqRef = useRef(0);
+
+  const sessionRef = useRef(session);
+  sessionRef.current = session;
+  const blockedAuthorsRef = useRef(blockedAuthors);
+  blockedAuthorsRef.current = blockedAuthors;
+  const blockedKeywordsRef = useRef(blockedKeywords);
+  blockedKeywordsRef.current = blockedKeywords;
+  const sessionKey = session ? `${session.uid || ''}:${session.bduss}` : '';
 
   const [trackWidth, setTrackWidth] = useState(0);
   const segX = useRef(new Animated.Value(0)).current;
@@ -57,6 +86,34 @@ export default function MessagesScreen() {
     ready: boolean;
   } | null>(null);
   const swipeHintRef = useRef<typeof swipeHint>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      reqIdRef.current += 1;
+      if (toastTimerRef.current) {
+        clearTimeout(toastTimerRef.current);
+        toastTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  const showToast = useCallback((msg: string) => {
+    if (!mountedRef.current) return;
+    if (toastTimerRef.current) {
+      clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = null;
+    }
+    const seq = ++toastSeqRef.current;
+    setToastMsg(msg);
+    toastTimerRef.current = setTimeout(() => {
+      toastTimerRef.current = null;
+      if (mountedRef.current && toastSeqRef.current === seq) {
+        setToastMsg(null);
+      }
+    }, 2400);
+  }, []);
 
   const activeIdx = MSG_TABS.findIndex((t) => t.key === activeTab);
   const segWidth = trackWidth > 6 ? (trackWidth - 6) / MSG_TABS.length : 0;
@@ -89,33 +146,76 @@ export default function MessagesScreen() {
 
   const loadData = useCallback(
     async (tab: MsgTab, isRefresh = false) => {
-      if (!session) return;
-      if (!isRefresh) setLoading(true);
+      const curSession = sessionRef.current;
+      if (!curSession) return;
+      const reqId = ++reqIdRef.current;
+      if (isRefresh) setRefreshing(true);
+      else setLoading(true);
       setErrorMsg(null);
       try {
-        const list = await tiebaApi.fetchMessages(session, tab, 1);
+        const list = await tiebaApi.fetchMessages(curSession, tab, 1);
+        if (!mountedRef.current || reqId !== reqIdRef.current) return;
+        itemsRef.current = list;
         setItems(list);
         if (tab === 'reply') {
-          syncUnreadFromTimestamps(list.map((m) => m.time));
+          const authorBlockSet = new Set(blockedAuthorsRef.current);
+          const kws = blockedKeywordsRef.current;
+          const visibleReplyTimes = list
+            .filter(
+              (m) =>
+                !(m.authorName && authorBlockSet.has(m.authorName)) &&
+                !matchesBlockedKeyword(m.content || '', kws) &&
+                !matchesBlockedKeyword(m.title || '', kws) &&
+                !matchesBlockedKeyword(m.forumName || '', kws)
+            )
+            .map((m) => m.time);
+          syncUnreadFromTimestamps(visibleReplyTimes);
         }
       } catch (err) {
-        setErrorMsg(err instanceof Error ? err.message : '加载消息失败');
+        if (!mountedRef.current || reqId !== reqIdRef.current) return;
+        const msg = err instanceof Error ? err.message : '加载消息失败';
+        setErrorMsg(msg);
+        if (isRefresh && itemsRef.current.length > 0) {
+          showToast(`刷新失败：${msg}`);
+        }
       } finally {
-        setLoading(false);
+        if (mountedRef.current && reqId === reqIdRef.current) {
+          setLoading(false);
+          setRefreshing(false);
+        }
       }
     },
-    [session, syncUnreadFromTimestamps]
+    [syncUnreadFromTimestamps, showToast]
   );
+
+  // Single driver effect: fires once per account/tab change (never double-fires on tab switch or item press)
+  useEffect(() => {
+    if (!sessionKey) {
+      reqIdRef.current += 1;
+      itemsRef.current = [];
+      setItems([]);
+      setErrorMsg(null);
+      setLoading(false);
+      setRefreshing(false);
+      return;
+    }
+    loadData(activeTab, false);
+  }, [sessionKey, activeTab, loadData]);
 
   const handleSwitchTab = useCallback(
     (nextTab: MsgTab, nextIdx: number, explicitDir?: 1 | -1) => {
       if (nextTab === activeTab) return;
       slideDirRef.current = explicitDir ?? (nextIdx >= activeIdx ? 1 : -1);
+      reqIdRef.current += 1;
+      itemsRef.current = [];
+      setItems([]);
+      setErrorMsg(null);
+      setRefreshing(false);
+      setLoading(true);
       setActiveTab(nextTab);
       animateSwitch();
-      loadData(nextTab, false);
     },
-    [activeTab, activeIdx, animateSwitch, loadData]
+    [activeTab, activeIdx, animateSwitch]
   );
 
   const swipeRef = useRef({ activeIdx, handleSwitchTab });
@@ -180,17 +280,26 @@ export default function MessagesScreen() {
 
   const swipeGesture = usePanGesture(swipePanConfig);
 
-  useFocusEffect(
-    useCallback(() => {
-      if (session) {
-        loadData(activeTab, false);
-      }
-    }, [session, activeTab, loadData])
+  const blockedAuthorSet = useMemo(() => new Set(blockedAuthors), [blockedAuthors]);
+
+  const visibleItems = useMemo(
+    () =>
+      items.filter(
+        (m) =>
+          !(m.authorName && blockedAuthorSet.has(m.authorName)) &&
+          !matchesBlockedKeyword(m.content || '', blockedKeywords) &&
+          !matchesBlockedKeyword(m.title || '', blockedKeywords) &&
+          !matchesBlockedKeyword(m.forumName || '', blockedKeywords)
+      ),
+    [items, blockedAuthorSet, blockedKeywords]
   );
+
+  const listBottomPadding = 96 + insets.bottom;
+  const toastBottomOffset = 84 + Math.max(10, insets.bottom + 6);
 
   if (!session) {
     return (
-      <View style={styles.center}>
+      <View style={[styles.center, { paddingBottom: listBottomPadding }]}>
         <View style={[styles.emptyCard, { backgroundColor: palette.card, borderColor: palette.glassBorder }]}>
           <Ionicons name="notifications-outline" size={40} color={palette.accent} />
           <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.emptyTitle, { color: palette.text }]}>
@@ -263,7 +372,7 @@ export default function MessagesScreen() {
         </View>
       </View>
 
-      {items.length > 0 ? (
+      {visibleItems.length > 0 ? (
         <View style={[styles.actionBar, { backgroundColor: palette.glassBg, borderBottomColor: palette.divider }]}>
           <Text
             {...ANDROID_SAFE_TEXT_PROPS}
@@ -309,7 +418,7 @@ export default function MessagesScreen() {
           ]}
         >
           {loading && items.length === 0 ? (
-            <View style={styles.center}>
+            <View style={[styles.center, { paddingBottom: listBottomPadding }]}>
               <View style={[styles.emptyCard, { backgroundColor: palette.card, borderColor: palette.glassBorder }]}>
                 <ActivityIndicator size="large" color={palette.accent} />
                 <Text style={{ color: palette.textSecondary, fontSize: 13.5 }}>正在加载通知…</Text>
@@ -317,19 +426,20 @@ export default function MessagesScreen() {
             </View>
           ) : (
             <GHFlatList
-              data={items}
+              data={visibleItems}
               keyExtractor={(item) => item.id}
-              contentContainerStyle={items.length === 0 ? styles.emptyList : styles.listContent}
+              contentContainerStyle={[
+                visibleItems.length === 0 ? styles.emptyList : styles.listContent,
+                { paddingBottom: listBottomPadding },
+              ]}
               overScrollMode="always"
               onScroll={handleTabBarScroll}
               scrollEventThrottle={16}
               refreshControl={
                 <GHRefreshControl
                   refreshing={refreshing}
-                  onRefresh={async () => {
-                    setRefreshing(true);
-                    await loadData(activeTab, true);
-                    setRefreshing(false);
+                  onRefresh={() => {
+                    loadData(activeTab, true);
                   }}
                   colors={[palette.accent]}
                   progressBackgroundColor={palette.surface}
@@ -419,6 +529,16 @@ export default function MessagesScreen() {
                     <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.emptyTitle, { color: palette.text }]}>
                       {errorMsg || (activeTab === 'reply' ? '暂时没有新的回复通知' : '暂时没有 @你的消息')}
                     </Text>
+                    {errorMsg ? (
+                      <Pressable
+                        onPress={() => loadData(activeTab, false)}
+                        style={[styles.retryBtn, { borderColor: palette.accent }]}
+                      >
+                        <Text style={{ color: palette.accent, fontWeight: '700', fontSize: 13 }}>
+                          重新加载
+                        </Text>
+                      </Pressable>
+                    ) : null}
                   </View>
                 </View>
               }
@@ -451,6 +571,20 @@ export default function MessagesScreen() {
             {swipeHint.direction === 1 ? (
               <Ionicons name="chevron-forward" size={16} color={swipeHint.ready ? palette.accent : palette.textSecondary} />
             ) : null}
+          </View>
+        </View>
+      ) : null}
+
+      {toastMsg ? (
+        <View pointerEvents="none" style={[styles.toastWrap, { bottom: toastBottomOffset }]}>
+          <View
+            style={[
+              styles.toastPill,
+              getCardShadow(palette, 'sm'),
+              { backgroundColor: palette.modalBg, borderColor: palette.glassBorder },
+            ]}
+          >
+            <Text style={{ fontSize: 12.5, fontWeight: '700', color: palette.text }}>{toastMsg}</Text>
           </View>
         </View>
       ) : null}
@@ -554,6 +688,12 @@ const styles = StyleSheet.create({
     fontSize: 13.5,
     fontWeight: '700',
   },
+  retryBtn: {
+    borderWidth: 1,
+    borderRadius: 12,
+    paddingHorizontal: 16,
+    paddingVertical: 7,
+  },
   msgCard: {
     marginHorizontal: 12,
     marginVertical: 5,
@@ -629,5 +769,18 @@ const styles = StyleSheet.create({
     fontSize: 12.5,
     fontWeight: '700',
     paddingHorizontal: 2,
+  },
+  toastWrap: {
+    position: 'absolute',
+    left: 16,
+    right: 16,
+    alignItems: 'center',
+    zIndex: 35,
+  },
+  toastPill: {
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+    borderRadius: 16,
+    borderWidth: 1,
   },
 });
