@@ -1627,17 +1627,21 @@ test('v1.3.0 tiebaApi protocol regression: nested error.errno, need_vcode, fetch
       }
     );
 
-    // 4. fetchTbs MUST reject is_login === 0 (never return stale tbs) & clear cache on logout/clearTbsCache
+    // 4. fetchTbs MUST use pure-HTTPS /c/s/login (never /dc/common/tbs which 301-downgrades to cleartext http://),
+    //    reject expired auth (error_code: '1' or user.id: '0'), and clear cache on expiry/clearTbsCache
     clearTbsCache();
     let tbsFetchCount = 0;
     const tbsResponses = [
-      { is_login: 1, tbs: 'tbs_fresh_1' },
-      { is_login: 0, tbs: 'tbs_must_never_be_used' },
-      { is_login: 1, tbs: 'tbs_fresh_2' },
-      { is_login: 1, tbs: 'tbs_fresh_3' },
+      { error_code: '0', user: { id: '717330327' }, anti: { tbs: 'tbs_fresh_1' } },
+      { error_code: '1', error_msg: '用户未登录或登录失败，请更换账号或重试' },
+      { error_code: '0', user: { id: '0' }, anti: { tbs: 'tbs_must_never_be_used' } },
+      { error_code: '0', user: { id: '717330327' }, anti: { tbs: 'tbs_fresh_2' } },
+      { error_code: '0', user: { id: '717330327' }, anti: { tbs: 'tbs_fresh_3' } },
     ];
     globalThis.fetch = (async (url: string | URL | Request) => {
-      assert.ok(String(url).includes('/dc/common/tbs'));
+      const urlStr = String(url);
+      assert.ok(urlStr.startsWith('https://c.tieba.baidu.com/c/s/login'));
+      assert.equal(urlStr.includes('/dc/common/tbs'), false);
       const payload = tbsResponses[tbsFetchCount++];
       return new Response(JSON.stringify(payload), { status: 200 });
     }) as typeof fetch;
@@ -1647,7 +1651,7 @@ test('v1.3.0 tiebaApi protocol regression: nested error.errno, need_vcode, fetch
     assert.equal(await tiebaApi.fetchTbs(session), 'tbs_fresh_1');
     assert.equal(tbsFetchCount, 1);
 
-    // forceRefresh hits is_login === 0 -> throws AUTH_EXPIRED and clears cache
+    // forceRefresh hits error_code '1' -> throws AUTH_EXPIRED and clears cache
     await assert.rejects(
       () => tiebaApi.fetchTbs(session, { forceRefresh: true }),
       (err: unknown) => {
@@ -1659,14 +1663,26 @@ test('v1.3.0 tiebaApi protocol regression: nested error.errno, need_vcode, fetch
     );
     assert.equal(tbsFetchCount, 2);
 
+    // Zero uid response also throws AUTH_EXPIRED and never caches tbs
+    await assert.rejects(
+      () => tiebaApi.fetchTbs(session),
+      (err: unknown) => {
+        assert.ok(err instanceof TiebaApiError);
+        assert.equal(err.code, 'AUTH_EXPIRED');
+        assert.equal(err.isAuthError, true);
+        return true;
+      }
+    );
+    assert.equal(tbsFetchCount, 3);
+
     // Next normal fetchTbs MUST NOT return expired 'tbs_fresh_1'; must re-fetch 'tbs_fresh_2'
     assert.equal(await tiebaApi.fetchTbs(session), 'tbs_fresh_2');
-    assert.equal(tbsFetchCount, 3);
+    assert.equal(tbsFetchCount, 4);
 
     // After explicit clearTbsCache(session), must re-fetch 'tbs_fresh_3'
     clearTbsCache(session);
     assert.equal(await tiebaApi.fetchTbs(session), 'tbs_fresh_3');
-    assert.equal(tbsFetchCount, 4);
+    assert.equal(tbsFetchCount, 5);
 
     // 5. replyToThread automatically refreshes tbs and retries once when server reports invalid tbs (110001)
     clearTbsCache();
@@ -1675,11 +1691,16 @@ test('v1.3.0 tiebaApi protocol regression: nested error.errno, need_vcode, fetch
     const seenReplyTbs: string[] = [];
     globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
       const urlStr = String(url);
-      if (urlStr.includes('/dc/common/tbs')) {
+      if (urlStr.startsWith('https://c.tieba.baidu.com/c/s/login')) {
         tbsSeq++;
-        return new Response(JSON.stringify({ is_login: 1, tbs: `tbs_retry_${tbsSeq}` }), {
-          status: 200,
-        });
+        return new Response(
+          JSON.stringify({
+            error_code: '0',
+            user: { id: '717330327' },
+            anti: { tbs: `tbs_retry_${tbsSeq}` },
+          }),
+          { status: 200 }
+        );
       }
       if (urlStr.includes('/c/c/post/add')) {
         replyAttempts++;
@@ -1708,6 +1729,44 @@ test('v1.3.0 tiebaApi protocol regression: nested error.errno, need_vcode, fetch
     assert.equal(replyRes.pid, '99887766');
     assert.equal(replyAttempts, 2);
     assert.deepEqual(seenReplyTbs, ['tbs_retry_1', 'tbs_retry_2']);
+
+    // 6. signAllBars completes over pure HTTPS (/c/s/login -> /c/c/forum/sign) without touching /dc/common/tbs
+    clearTbsCache();
+    const signSeenUrls: string[] = [];
+    globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      const urlStr = String(url);
+      signSeenUrls.push(urlStr);
+      assert.ok(urlStr.startsWith('https://c.tieba.baidu.com/'));
+      if (urlStr.startsWith('https://c.tieba.baidu.com/c/s/login')) {
+        return new Response(
+          JSON.stringify({
+            error_code: '0',
+            user: { id: '717330327' },
+            anti: { tbs: 'tbs_sign_ok' },
+          }),
+          { status: 200 }
+        );
+      }
+      if (urlStr.startsWith('https://c.tieba.baidu.com/c/c/forum/sign')) {
+        const params = new URLSearchParams(String(init?.body || ''));
+        assert.equal(params.get('tbs'), 'tbs_sign_ok');
+        return new Response(JSON.stringify({ error_code: '0', user_info: { is_sign_in: '1' } }), {
+          status: 200,
+        });
+      }
+      throw new Error(`Unexpected sign fetch URL: ${urlStr}`);
+    }) as typeof fetch;
+
+    const signSummary = await tiebaApi.signAllBars(session, [
+      { id: '1', name: 'steam', isLiked: true, isSigned: false },
+    ]);
+    assert.equal(signSummary.signed, 1);
+    assert.equal(signSummary.failed, 0);
+    assert.equal(signSummary.stoppedReason, undefined);
+    assert.deepEqual(signSeenUrls, [
+      'https://c.tieba.baidu.com/c/s/login',
+      'https://c.tieba.baidu.com/c/c/forum/sign',
+    ]);
   } finally {
     globalThis.fetch = originalFetch;
     clearTbsCache();

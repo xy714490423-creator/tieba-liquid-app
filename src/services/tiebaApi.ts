@@ -2349,56 +2349,44 @@ export const tiebaApi = {
     }
 
     const reqEpoch = tbsCacheEpoch;
-    const cookieHeader = session.stoken
-      ? `BDUSS=${session.bduss}; STOKEN=${session.stoken}`
-      : `BDUSS=${session.bduss}`;
 
-    const { res, text } = await fetchWithTimeout(
-      `${TIEBA_WEB_BASE}/dc/common/tbs`,
-      {
-        headers: {
-          Cookie: cookieHeader,
-          'User-Agent': 'Mozilla/5.0',
-          'Cache-Control': 'no-cache',
-        },
-        cache: 'no-store',
-      },
-      DEFAULT_FETCH_TIMEOUT_MS,
-      options?.signal
-    );
-
-    if (!res.ok) {
-      throw new TiebaApiError(`获取贴吧安全令牌失败 (HTTP ${res.status})`, {
-        code: String(res.status),
-        isAuthError: res.status === 401 || res.status === 403,
-      });
+    // Use the pure-HTTPS Tieba client endpoint (/c/s/login -> anti.tbs) instead of
+    // tieba.baidu.com/dc/common/tbs, which Baidu redirects via 301 to cleartext http://
+    // and gets blocked by Android's hardened network_security_config.
+    let payload: Record<string, unknown>;
+    try {
+      payload = await postTiebaClient(
+        '/c/s/login',
+        { bdusstoken: session.bduss },
+        session,
+        options?.signal
+      );
+    } catch (err) {
+      if (err instanceof TiebaApiError && err.isAuthError) {
+        clearTbsCache(session);
+        throw new TiebaApiError('登录状态已失效，请重新登录百度贴吧账号', {
+          code: 'AUTH_EXPIRED',
+          isAuthError: true,
+        });
+      }
+      throw err;
     }
 
-    const j = parseJsonObjectSafe(text);
-    if (!j) {
-      throw new TiebaApiError('贴吧安全令牌接口返回格式异常');
-    }
-
-    const rawIsLogin = j.is_login;
-    const isLoggedOut =
-      rawIsLogin === 0 || rawIsLogin === '0' || rawIsLogin === false;
-    const isLoggedIn =
-      rawIsLogin === 1 || rawIsLogin === '1' || rawIsLogin === true;
-
-    if (isLoggedOut) {
+    const user = asObj(payload.user);
+    const uid = String(user.id ?? '').trim();
+    if (!uid || uid === '0') {
       clearTbsCache(session);
       throw new TiebaApiError('登录状态已失效，请重新登录百度贴吧账号', {
         code: 'AUTH_EXPIRED',
         isAuthError: true,
       });
     }
-    if (!isLoggedIn) {
-      throw new TiebaApiError('贴吧安全令牌接口返回格式异常，请稍后重试');
-    }
 
+    const anti = asObj(payload.anti);
+    const rawTbs = anti.tbs ?? payload.tbs;
     const tbs =
-      typeof j.tbs === 'string' || typeof j.tbs === 'number'
-        ? String(j.tbs).trim()
+      typeof rawTbs === 'string' || typeof rawTbs === 'number'
+        ? String(rawTbs).trim()
         : '';
     if (!tbs) {
       throw new TiebaApiError('未能获取有效的贴吧安全令牌');

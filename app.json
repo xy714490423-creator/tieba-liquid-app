@@ -2,14 +2,14 @@
   "expo": {
     "name": "百度贴吧纯净版",
     "slug": "tieba-liquid-app",
-    "version": "1.3.0",
+    "version": "1.3.1",
     "orientation": "portrait",
     "icon": "./assets/images/icon.png",
     "scheme": "tiebaliquidapp",
     "userInterfaceStyle": "automatic",
     "android": {
       "package": "cn.tieba.liquidglass",
-      "versionCode": 18,
+      "versionCode": 19,
       "allowBackup": false,
       "adaptiveIcon": {
         "backgroundColor": "#C8EBFE",
